@@ -43,6 +43,10 @@ pub struct GlobalContext {
     /// Should all LLVM wrappers convert their arguments to a signed type
     #[serde(default)]
     pub auto_llvm_sign_conversion: bool,
+
+    /// Should SVE load/store tests be generated?
+    #[serde(default)]
+    pub generate_load_store_tests: bool,
 }
 
 /// Context of an intrinsic group
@@ -170,12 +174,9 @@ impl LocalContext {
                 self.input.typekind(*idx)
                     .map_or_else(err, |ty| {
                         let literal = if let Some(opts) = opts {
-                            #[allow(clippy::obfuscated_if_else)]
-                            opts.contains(ty.base_type().map(|bt| *bt.kind()).ok_or_else(|| {
+                            opts.prefix(ty.base_type().map(|bt| *bt.kind()).ok_or_else(|| {
                                 format!("cannot retrieve a type literal out of {ty}")
                             })?)
-                            .then(|| ty.type_kind())
-                            .unwrap_or_default()
                         } else {
                             ty.type_kind()
                         };
@@ -218,7 +219,7 @@ impl LocalContext {
             } => Ok(Expression::MacroCall(
                 "static_assert_range".to_string(),
                 format!(
-                    "{variable}, {min}, {max}",
+                    "{variable}, {min}..={max}",
                     min = range.start(),
                     max = range.end()
                 ),
@@ -246,7 +247,7 @@ impl LocalContext {
                             |bitsize| Ok(higher_limit / bitsize - 1))?;
                     Ok(Expression::MacroCall(
                         "static_assert_range".to_string(),
-                        format!("{variable}, 0, {max}"),
+                        format!("{variable}, 0..={max}"),
                     ))
                 } else {
                     Err(format!(

@@ -1,6 +1,8 @@
 use rustc_abi::{Align, Endian};
 
-use crate::spec::{Arch, SanitizerSet, StackProbeType, Target, TargetMetadata, base};
+use crate::spec::{
+    Arch, SanitizerSet, StackProbeType, StdCrate, StdSupport, Target, TargetMetadata, base,
+};
 
 pub(crate) fn target() -> Target {
     let mut base = base::linux_musl::opts();
@@ -13,6 +15,7 @@ pub(crate) fn target() -> Target {
     base.stack_probes = StackProbeType::Inline;
     base.supported_sanitizers =
         SanitizerSet::ADDRESS | SanitizerSet::LEAK | SanitizerSet::MEMORY | SanitizerSet::THREAD;
+    base.supports_fentry = true;
 
     Target {
         llvm_target: "s390x-unknown-linux-musl".into(),
@@ -21,6 +24,7 @@ pub(crate) fn target() -> Target {
             tier: Some(3),
             host_tools: Some(false),
             std: Some(true),
+            standard_library_support: StdSupport::from_crate(StdCrate::Std),
         },
         pointer_width: 64,
         data_layout: "E-S64-m:e-i1:8:16-i8:8:16-i64:64-f128:64-v128:64-a:8:16-n32:64".into(),

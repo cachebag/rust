@@ -28,9 +28,9 @@ dissimilar.workspace = true
 ide-completion.workspace = true
 indexmap.workspace = true
 itertools.workspace = true
-scip = "0.5.2"
-lsp-types = { version = "=0.95.0", features = ["proposed"] }
-parking_lot = "0.12.4"
+scip = "0.7.1"
+lsp-types = { version = "0.11.0", package = "gen-lsp-types", features = ["url"] }
+parking_lot = "0.13.0"
 xflags = "0.3.2"
 oorandom = "11.1.5"
 rayon.workspace = true
@@ -50,7 +50,6 @@ triomphe.workspace = true
 toml.workspace = true
 walkdir = "2.5.0"
 semver.workspace = true
-memchr = "2.7.5"
 cargo_metadata.workspace = true
 process-wrap.workspace = true
 dhat = { version = "0.3.3", optional = true }
@@ -78,13 +77,13 @@ paths.workspace = true
 ra-ap-rustc_type_ir.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.60", features = [
+windows-sys = { version = "0.61", features = [
   "Win32_System_Diagnostics_Debug",
   "Win32_System_Threading",
 ] }
 
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
-jemallocator = { version = "0.5.4", package = "tikv-jemallocator", optional = true }
+jemallocator = { version = "0.7.0", package = "tikv-jemallocator", features = ["stats"], optional = true }
 
 [dev-dependencies]
 expect-test = "1.5.1"
@@ -93,6 +92,8 @@ xshell.workspace = true
 test-utils.workspace = true
 test-fixture.workspace = true
 syntax-bridge.workspace = true
+
+intern = { path = "../intern", features = ["prevent-gc"] }
 
 [features]
 jemalloc = ["jemallocator", "profile/jemalloc"]

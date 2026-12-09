@@ -14,12 +14,13 @@
 
 #![crate_type = "lib"]
 #![no_core]
-#![feature(no_core, lang_items, repr_simd)]
+#![feature(no_core, lang_items)]
 
 extern crate minicore;
-use minicore::*;
 
 pub mod tests {
+    use minicore::simd::Simd;
+
     // regparm doesn't work for "fastcall" calling conv (only 2 inregs)
     // CHECK: @f1(i32 inreg noundef %_1, i32 inreg noundef %_2, i32 noundef %_3)
     #[no_mangle]
@@ -51,14 +52,15 @@ pub mod tests {
     #[no_mangle]
     pub extern "thiscall" fn f6(_: i32, _: i32, _: i32) {}
 
+    #[repr(C)]
     struct S1 {
         x1: i32,
     }
-    // regparm0: @f7(i32 noundef %_1, i32 noundef %_2, i32 noundef %_3, i32 noundef %_4)
-    // regparm1: @f7(i32 inreg noundef %_1, i32 noundef %_2, i32 noundef %_3, i32 noundef %_4)
-    // regparm2: @f7(i32 inreg noundef %_1, i32 inreg noundef %_2, i32 noundef %_3, i32 noundef %_4)
-    // regparm3: @f7(i32 inreg noundef %_1, i32 inreg noundef %_2, i32 inreg noundef %_3,
-    // regparm3-SAME: i32 noundef %_4)
+    // regparm0: @f7(i32 noundef %_1, i32 noundef %_2, ptr {{.*}} byval([4 x i8]) {{.*}} %_3, i32 noundef %_4)
+    // regparm1: @f7(i32 inreg noundef %_1, i32 noundef %_2, ptr {{.*}} byval([4 x i8]) {{.*}}  %_3, i32 noundef %_4)
+    // regparm2: @f7(i32 inreg noundef %_1, i32 inreg noundef %_2, ptr {{.*}} byval([4 x i8]) {{.*}} %_3, i32 noundef %_4)
+    // regparm3: @f7(i32 inreg noundef %_1, i32 inreg noundef %_2, ptr {{.*}} byval([4 x i8]) {{.*}} %_3,
+    // regparm3-SAME: i32 inreg noundef %_4)
     #[no_mangle]
     pub extern "C" fn f7(_: i32, _: i32, _: S1, _: i32) {}
 
@@ -75,31 +77,30 @@ pub mod tests {
     #[no_mangle]
     pub extern "C" fn f8(_: i32, _: i32, _: S2, _: i32) {}
 
-    // regparm0: @f9(i1 noundef zeroext %_1, i16 noundef signext %_2, i64 noundef %_3,
+    // regparm0: @f9(i1 noundef %_1, i16 noundef %_2, i64 noundef %_3,
     // regparm0-SAME: i128 noundef %_4)
-    // regparm1: @f9(i1 inreg noundef zeroext %_1, i16 noundef signext %_2, i64 noundef %_3,
+    // regparm1: @f9(i1 inreg noundef %_1, i16 noundef %_2, i64 noundef %_3,
     // regparm1-SAME: i128 noundef %_4)
-    // regparm2: @f9(i1 inreg noundef zeroext %_1, i16 inreg noundef signext %_2, i64 noundef %_3,
+    // regparm2: @f9(i1 inreg noundef %_1, i16 inreg noundef %_2, i64 noundef %_3,
     // regparm2-SAME: i128 noundef %_4)
-    // regparm3: @f9(i1 inreg noundef zeroext %_1, i16 inreg noundef signext %_2, i64 noundef %_3,
+    // regparm3: @f9(i1 inreg noundef %_1, i16 inreg noundef %_2, i64 noundef %_3,
     // regparm3-SAME: i128 noundef %_4)
     #[no_mangle]
     pub extern "C" fn f9(_: bool, _: i16, _: i64, _: u128) {}
 
-    // regparm0: @f10(float noundef %_1, double noundef %_2, i1 noundef zeroext %_3,
-    // regparm0-SAME: i16 noundef signext %_4)
-    // regparm1: @f10(float noundef %_1, double noundef %_2, i1 inreg noundef zeroext %_3,
-    // regparm1-SAME: i16 noundef signext %_4)
-    // regparm2: @f10(float noundef %_1, double noundef %_2, i1 inreg noundef zeroext %_3,
-    // regparm2-SAME: i16 inreg noundef signext %_4)
-    // regparm3: @f10(float noundef %_1, double noundef %_2, i1 inreg noundef zeroext %_3,
-    // regparm3-SAME: i16 inreg noundef signext %_4)
+    // regparm0: @f10(float noundef %_1, double noundef %_2, i1 noundef %_3,
+    // regparm0-SAME: i16 noundef %_4)
+    // regparm1: @f10(float noundef %_1, double noundef %_2, i1 inreg noundef %_3,
+    // regparm1-SAME: i16 noundef %_4)
+    // regparm2: @f10(float noundef %_1, double noundef %_2, i1 inreg noundef %_3,
+    // regparm2-SAME: i16 inreg noundef %_4)
+    // regparm3: @f10(float noundef %_1, double noundef %_2, i1 inreg noundef %_3,
+    // regparm3-SAME: i16 inreg noundef %_4)
     #[no_mangle]
     pub extern "C" fn f10(_: f32, _: f64, _: bool, _: i16) {}
 
     #[allow(non_camel_case_types)]
-    #[repr(simd)]
-    pub struct __m128([f32; 4]);
+    type __m128 = Simd<f32, 4>;
 
     // regparm0: @f11(i32 noundef %_1, <4 x float> %_2, i32 noundef %_3, i32 noundef %_4)
     // regparm1: @f11(i32 inreg noundef %_1, <4 x float> %_2, i32 noundef %_3, i32 noundef %_4)
@@ -111,8 +112,7 @@ pub mod tests {
     pub extern "C" fn f11(_: i32, _: __m128, _: i32, _: i32) {}
 
     #[allow(non_camel_case_types)]
-    #[repr(simd)]
-    pub struct __m256([f32; 8]);
+    type __m256 = Simd<f32, 8>;
 
     // regparm0: @f12(i32 noundef %_1, <8 x float> %_2, i32 noundef %_3, i32 noundef %_4)
     // regparm1: @f12(i32 inreg noundef %_1, <8 x float> %_2, i32 noundef %_3, i32 noundef %_4)

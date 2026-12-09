@@ -1,6 +1,5 @@
 //@ edition:2018
 //@ proc-macro: builtin-attrs.rs
-//@ ignore-backends: gcc
 #![feature(decl_macro)] //~ ERROR `feature` is ambiguous
 
 extern crate builtin_attrs;
@@ -20,11 +19,11 @@ fn bench() {}
 
 fn non_macro_expanded_location<#[repr(C)] T>() {
     //~^ ERROR `repr` is ambiguous
-    //~| ERROR attribute should be applied to a struct, enum, or union
+    //~| ERROR attribute cannot be used on
     match 0u8 {
         #[repr(C)]
         //~^ ERROR `repr` is ambiguous
-        //~| ERROR attribute should be applied to a struct, enum, or union
+        //~| ERROR attribute cannot be used on
         _ => {}
     }
 }

@@ -29,7 +29,7 @@ pub(super) fn check_impl_item<'tcx>(
         && first_arg_ty_opt
             .is_none_or(|first_arg_ty| method_config.self_kind.matches(cx, self_ty, first_arg_ty))
         && sig.header.is_safe()
-        && !sig.header.is_const()
+        && matches!(sig.header.constness, hir::Constness::NotConst)
         && !sig.header.is_async()
         && sig.header.abi == ExternAbi::Rust
         && method_config.lifetime_param_cond(impl_item)
@@ -112,7 +112,7 @@ const TRAIT_METHODS: [ShouldImplTraitCase; 30] = [
     ShouldImplTraitCase::new("std::clone::Clone",       sym::clone,      1,  SelfKind::Ref,    OutType::Any,  true,  Edition2015),
     ShouldImplTraitCase::new("std::cmp::Ord",           sym::cmp,        2,  SelfKind::Ref,    OutType::Any,  true,  Edition2015),
     ShouldImplTraitCase::new("std::default::Default",   kw::Default,     0,  SelfKind::No,     OutType::Any,  true,  Edition2015),
-    ShouldImplTraitCase::new("std::ops::Deref",         sym::deref,      1,  SelfKind::Ref,    OutType::Ref,  true,  Edition2015),
+    ShouldImplTraitCase::new("std::ops::Deref",         kw::Deref,       1,  SelfKind::Ref,    OutType::Ref,  true,  Edition2015),
     ShouldImplTraitCase::new("std::ops::DerefMut",      sym::deref_mut,  1,  SelfKind::RefMut, OutType::Ref,  true,  Edition2015),
     ShouldImplTraitCase::new("std::ops::Div",           sym::div,        2,  SelfKind::Value,  OutType::Any,  true,  Edition2015),
     ShouldImplTraitCase::new("std::ops::Drop",          sym::drop,       1,  SelfKind::RefMut, OutType::Unit, true,  Edition2015),
@@ -149,7 +149,7 @@ impl OutType {
             (Self::Unit, &FnRetTy::Return(ty)) if is_unit(ty) => true,
             (Self::Bool, &FnRetTy::Return(ty)) if is_bool(ty) => true,
             (Self::Any, &FnRetTy::Return(ty)) if !is_unit(ty) => true,
-            (Self::Ref, &FnRetTy::Return(ty)) => matches!(ty.kind, hir::TyKind::Ref(_, _)),
+            (Self::Ref, &FnRetTy::Return(ty)) => matches!(ty.kind, hir::TyKind::Ref(..)),
             _ => false,
         }
     }

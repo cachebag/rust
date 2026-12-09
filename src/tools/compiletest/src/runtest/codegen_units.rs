@@ -6,7 +6,7 @@ use crate::{errors, fatal};
 
 impl TestCx<'_> {
     pub(super) fn run_codegen_units_test(&self) {
-        assert!(self.revision.is_none(), "revisions not relevant here");
+        assert!(self.variant.revision.is_none(), "revisions not relevant here");
 
         let proc_res = self.compile_test(WillExecute::No, Emit::None);
 
@@ -14,12 +14,10 @@ impl TestCx<'_> {
             self.fatal_proc_rec("compilation failed!", &proc_res);
         }
 
-        self.check_no_compiler_crash(&proc_res, self.props.should_ice);
-
         const PREFIX: &str = "MONO_ITEM ";
         const CGU_MARKER: &str = "@@";
 
-        // Some MonoItems can contain {closure@/path/to/checkout/tests/codgen-units/test.rs}
+        // Some MonoItems can contain {closure@/path/to/checkout/tests/codegen-units/test.rs}
         // To prevent the current dir from leaking, we just replace the entire path to the test
         // file with TEST_PATH.
         let actual: Vec<MonoItem> = proc_res

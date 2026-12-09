@@ -8,6 +8,7 @@
 
 use std::error::Error;
 use std::hash::BuildHasherDefault;
+use std::str::FromStr;
 use std::{fmt, mem, ops};
 
 use cfg::{CfgOptions, HashableCfgOptions};
@@ -21,7 +22,10 @@ use span::Edition;
 use triomphe::Arc;
 use vfs::{AbsPathBuf, AnchoredPath, FileId, VfsPath, file_set::FileSet};
 
-use crate::{CrateWorkspaceData, EditionedFileId, FxIndexSet, RootQueryDb};
+use crate::{
+    CrateWorkspaceData, EditionedFileId, FxIndexSet, SourceDatabase, all_crates,
+    set_all_crates_with_durability,
+};
 
 pub type ProcMacroPaths =
     FxHashMap<CrateBuilderId, Result<(String, AbsPathBuf), ProcMacroLoadingError>>;
@@ -221,6 +225,7 @@ pub enum LangCrateOrigin {
     ProcMacro,
     Std,
     Test,
+    Dependency,
     Other,
 }
 
@@ -245,7 +250,7 @@ impl fmt::Display for LangCrateOrigin {
             LangCrateOrigin::ProcMacro => "proc_macro",
             LangCrateOrigin::Std => "std",
             LangCrateOrigin::Test => "test",
-            LangCrateOrigin::Other => "other",
+            LangCrateOrigin::Other | LangCrateOrigin::Dependency => "other",
         };
         f.write_str(text)
     }
@@ -253,9 +258,10 @@ impl fmt::Display for LangCrateOrigin {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CrateDisplayName {
-    // The name we use to display various paths (with `_`).
+    /// The name we use to display various paths (with `_`).
     crate_name: CrateName,
-    // The name as specified in Cargo.toml (with `-`).
+    /// The name as self-declared by the crate. For example, the name declared in the manifest of
+    /// the crate. This may contain dashes `-`.
     canonical_name: Symbol,
 }
 
@@ -295,6 +301,48 @@ impl CrateDisplayName {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TargetKind {
+    Bin,
+    /// Any kind of Cargo lib crate-type (dylib, rlib, proc-macro, ...).
+    Lib {
+        /// Is this target a proc-macro
+        is_proc_macro: bool,
+    },
+    Example,
+    Test,
+    Bench,
+    /// Cargo calls this kind `custom-build`
+    BuildScript,
+    Other,
+}
+
+impl TargetKind {
+    pub fn is_executable(self) -> bool {
+        matches!(self, TargetKind::Bin | TargetKind::Example)
+    }
+
+    pub fn is_proc_macro(self) -> bool {
+        matches!(self, TargetKind::Lib { is_proc_macro: true })
+    }
+
+    /// If this is a valid cargo target, returns the name cargo uses in command line arguments
+    /// and output, otherwise None.
+    /// <https://docs.rs/cargo_metadata/latest/cargo_metadata/enum.TargetKind.html>
+    pub fn as_cargo_target(self) -> Option<&'static str> {
+        match self {
+            TargetKind::Bin => Some("bin"),
+            TargetKind::Lib { is_proc_macro: true } => Some("proc-macro"),
+            TargetKind::Lib { is_proc_macro: false } => Some("lib"),
+            TargetKind::Example => Some("example"),
+            TargetKind::Test => Some("test"),
+            TargetKind::Bench => Some("bench"),
+            TargetKind::BuildScript => Some("custom-build"),
+            TargetKind::Other => None,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ReleaseChannel {
     Stable,
@@ -310,14 +358,17 @@ impl ReleaseChannel {
             ReleaseChannel::Nightly => "nightly",
         }
     }
+}
 
-    #[allow(clippy::should_implement_trait)]
-    pub fn from_str(str: &str) -> Option<Self> {
-        Some(match str {
+impl FromStr for ReleaseChannel {
+    type Err = ();
+
+    fn from_str(str: &str) -> Result<Self, Self::Err> {
+        Ok(match str {
             "" | "stable" => ReleaseChannel::Stable,
             "nightly" => ReleaseChannel::Nightly,
             _ if str.starts_with("beta") => ReleaseChannel::Beta,
-            _ => return None,
+            _ => return Err(()),
         })
     }
 }
@@ -353,7 +404,7 @@ pub struct CrateData<Id> {
     pub origin: CrateOrigin,
     /// Extra crate-level attributes, including the surrounding `#![]`.
     pub crate_attrs: Box<[Box<str>]>,
-    pub is_proc_macro: bool,
+    pub target_kind: TargetKind,
     /// The working directory to run proc-macros in invoked in the context of this crate.
     /// This is the workspace root of the cargo workspace for workspace members, the crate manifest
     /// dir otherwise.
@@ -443,7 +494,7 @@ impl BuiltDependency {
 
 pub type CratesIdMap = FxHashMap<CrateBuilderId, Crate>;
 
-#[salsa_macros::input]
+#[salsa::input]
 #[derive(Debug, PartialOrd, Ord)]
 pub struct Crate {
     #[returns(ref)]
@@ -489,13 +540,13 @@ impl Crate {
     /// including the crate itself.
     ///
     /// **Warning**: do not use this query in `hir-*` crates! It kills incrementality across crate metadata modifications.
-    pub fn transitive_rev_deps(self, db: &dyn RootQueryDb) -> Box<[Crate]> {
+    pub fn transitive_rev_deps(self, db: &dyn SourceDatabase) -> Box<[Crate]> {
         let mut worklist = vec![self];
         let mut rev_deps = FxHashSet::default();
         rev_deps.insert(self);
 
         let mut inverted_graph = FxHashMap::<_, Vec<_>>::default();
-        db.all_crates().iter().for_each(|&krate| {
+        all_crates(db).iter().for_each(|&krate| {
             krate
                 .data(db)
                 .dependencies
@@ -533,7 +584,7 @@ impl CrateGraphBuilder {
         mut env: Env,
         origin: CrateOrigin,
         crate_attrs: Vec<String>,
-        is_proc_macro: bool,
+        target_kind: TargetKind,
         proc_macro_cwd: Arc<AbsPathBuf>,
         ws_data: Arc<CrateWorkspaceData>,
     ) -> CrateBuilderId {
@@ -553,7 +604,7 @@ impl CrateGraphBuilder {
                 dependencies: Vec::new(),
                 origin,
                 crate_attrs: crate_attrs.into_boxed_slice(),
-                is_proc_macro,
+                target_kind,
                 proc_macro_cwd,
             },
             extra: ExtraCrateData { version, display_name, potential_cfg_options },
@@ -585,14 +636,14 @@ impl CrateGraphBuilder {
         Ok(())
     }
 
-    pub fn set_in_db(self, db: &mut dyn RootQueryDb) -> CratesIdMap {
+    pub fn set_in_db(self, db: &mut dyn SourceDatabase) -> CratesIdMap {
+        let old_all_crates = all_crates(db);
+
         // For some reason in some repositories we have duplicate crates, so we use a set and not `Vec`.
         // We use an `IndexSet` because the list needs to be topologically sorted.
         let mut all_crates = FxIndexSet::with_capacity_and_hasher(self.arena.len(), FxBuildHasher);
         let mut visited = FxHashMap::default();
         let mut visited_root_files = FxHashSet::default();
-
-        let old_all_crates = db.all_crates();
 
         let crates_map = db.crates_map();
         // salsa doesn't compare new input to old input to see if they are the same, so here we are doing all the work ourselves.
@@ -611,17 +662,14 @@ impl CrateGraphBuilder {
         if old_all_crates.len() != all_crates.len()
             || old_all_crates.iter().any(|&krate| !all_crates.contains(&krate))
         {
-            db.set_all_crates_with_durability(
-                Arc::new(Vec::from_iter(all_crates).into_boxed_slice()),
-                Durability::MEDIUM,
-            );
+            set_all_crates_with_durability(db, all_crates, Durability::MEDIUM);
         }
 
         return visited;
 
         fn go(
             graph: &CrateGraphBuilder,
-            db: &mut dyn RootQueryDb,
+            db: &mut dyn SourceDatabase,
             crates_map: &CratesMap,
             visited: &mut FxHashMap<CrateBuilderId, Crate>,
             visited_root_files: &mut FxHashSet<FileId>,
@@ -654,7 +702,7 @@ impl CrateGraphBuilder {
             let crate_data = BuiltCrateData {
                 dependencies,
                 edition: krate.basic.edition,
-                is_proc_macro: krate.basic.is_proc_macro,
+                target_kind: krate.basic.target_kind,
                 origin: krate.basic.origin.clone(),
                 crate_attrs: krate.basic.crate_attrs.clone(),
                 root_file_id: krate.basic.root_file_id,
@@ -741,7 +789,7 @@ impl CrateGraphBuilder {
         deps.into_iter()
     }
 
-    /// Returns all crates in the graph, sorted in topological order (ie. dependencies of a crate
+    /// Returns all crates in the graph, sorted in topological order (i.e. dependencies of a crate
     /// come before the crate itself).
     fn crates_in_topological_order(&self) -> Vec<CrateBuilderId> {
         let mut res = Vec::new();
@@ -869,7 +917,7 @@ impl CrateGraphBuilder {
 impl Crate {
     pub fn root_file_id(self, db: &dyn salsa::Database) -> EditionedFileId {
         let data = self.data(db);
-        EditionedFileId::new(db, data.root_file_id, data.edition, self)
+        EditionedFileId::new(db, data.root_file_id, data.edition)
     }
 }
 
@@ -928,6 +976,27 @@ impl<'a> IntoIterator for &'a Env {
     }
 }
 
+/// The crate graph had a cycle. This is typically a bug, and
+/// rust-analyzer logs a warning when it encounters a cycle. Generally
+/// rust-analyzer will continue working OK in the presence of cycle,
+/// but it's better to have an accurate crate graph.
+///
+/// ## dev-dependencies
+///
+/// Note that it's actually legal for a Cargo package (i.e. a thing
+/// with a `Cargo.toml`) to depend on itself in dev-dependencies. This
+/// can enable additional features, and is typically used when a
+/// project wants features to be enabled in tests. Dev-dependencies
+/// are not propagated, so they aren't visible to package that depend
+/// on this one.
+///
+/// <https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#development-dependencies>
+///
+/// However, rust-analyzer constructs its crate graph from Cargo
+/// metadata, so it can end up producing a cyclic crate graph from a
+/// well-formed package graph.
+///
+/// <https://github.com/rust-lang/rust-analyzer/issues/14167>
 #[derive(Debug)]
 pub struct CyclicDependenciesError {
     path: Vec<(CrateBuilderId, Option<CrateDisplayName>)>,
@@ -964,7 +1033,7 @@ mod tests {
     use triomphe::Arc;
     use vfs::AbsPathBuf;
 
-    use crate::{CrateWorkspaceData, DependencyBuilder};
+    use crate::{CrateWorkspaceData, DependencyBuilder, TargetKind};
 
     use super::{CrateGraphBuilder, CrateName, CrateOrigin, Edition::Edition2018, Env, FileId};
 
@@ -985,7 +1054,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -999,7 +1068,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1013,7 +1082,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1047,7 +1116,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1061,7 +1130,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1090,7 +1159,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1104,7 +1173,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1118,7 +1187,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1147,7 +1216,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );
@@ -1161,7 +1230,7 @@ mod tests {
             Env::default(),
             CrateOrigin::Local { repo: None, name: None },
             Vec::new(),
-            false,
+            TargetKind::Lib { is_proc_macro: false },
             Arc::new(AbsPathBuf::assert_utf8(std::env::current_dir().unwrap())),
             empty_ws_data(),
         );

@@ -1,10 +1,10 @@
-#![feature(min_generic_const_args)]
+#![feature(gca_min_const_items)]
 #![allow(incomplete_features)]
 
 // Issue 110549
 
 pub trait TraitWAssocConst {
-    #[type_const]
+    #[rustc_always_gca]
     const A: usize;
 }
 

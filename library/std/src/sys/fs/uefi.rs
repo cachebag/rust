@@ -6,7 +6,7 @@ use crate::fs::TryLockError;
 use crate::hash::Hash;
 use crate::io::{self, BorrowedCursor, IoSlice, IoSliceMut, SeekFrom};
 use crate::path::{Path, PathBuf};
-pub use crate::sys::fs::common::{Dir, copy, remove_dir_all};
+pub use crate::sys::fs::common::{Dir, ExtraHomeDirs, ExtraMediaDirs, copy, remove_dir_all};
 use crate::sys::pal::{helpers, unsupported};
 use crate::sys::time::SystemTime;
 
@@ -36,6 +36,7 @@ pub struct OpenOptions {
     append: bool,
     truncate: bool,
     create_new: bool,
+    pub(super) nofollow: bool,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -147,6 +148,14 @@ impl FileType {
     }
 }
 
+impl ReadDir {
+    pub fn dir(&self) -> io::Result<Dir> {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        Dir::open(&self.0.path(), &options)
+    }
+}
+
 impl fmt::Debug for ReadDir {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut b = f.debug_struct("ReadDir");
@@ -201,7 +210,7 @@ impl DirEntry {
 
 impl OpenOptions {
     pub fn new() -> OpenOptions {
-        OpenOptions { mode: 0, append: false, create_new: false, truncate: false }
+        OpenOptions { mode: 0, append: false, create_new: false, truncate: false, nofollow: false }
     }
 
     pub fn read(&mut self, read: bool) {
@@ -249,6 +258,10 @@ impl OpenOptions {
         }
     }
 
+    pub fn nofollow(&mut self, nofollow: bool) {
+        self.nofollow = nofollow;
+    }
+
     const fn is_mode_valid(&self) -> bool {
         // Valid Combinations: Read, Read/Write, Read/Write/Create
         self.mode == file::MODE_READ
@@ -263,11 +276,17 @@ impl File {
             return Err(io::const_error!(io::ErrorKind::InvalidInput, "Invalid open options"));
         }
 
-        if opts.create_new && exists(path)? {
+        let path = crate::path::absolute(path)?;
+
+        if opts.create_new && exists(&path)? {
             return Err(io::const_error!(io::ErrorKind::AlreadyExists, "File already exists"));
         }
 
-        let f = uefi_fs::File::from_path(path, opts.mode, 0).map(Self)?;
+        if opts.nofollow {
+            // Nothing to check here as UEFI does not support symlinks.
+        }
+
+        let f = uefi_fs::File::from_path(&path, opts.mode, 0).map(Self)?;
 
         if opts.truncate {
             f.truncate(0)?;
@@ -332,7 +351,7 @@ impl File {
         false
     }
 
-    pub fn read_buf(&self, cursor: BorrowedCursor<'_>) -> io::Result<()> {
+    pub fn read_buf(&self, cursor: BorrowedCursor<'_, u8>) -> io::Result<()> {
         crate::io::default_read_buf(|buf| self.read(buf), cursor)
     }
 
@@ -360,12 +379,7 @@ impl File {
         let off = match pos {
             SeekFrom::Start(p) => p,
             SeekFrom::End(p) => {
-                // Seeking to position 0xFFFFFFFFFFFFFFFF causes the current position to be set to the end of the file.
-                if p == 0 {
-                    0xFFFFFFFFFFFFFFFF
-                } else {
-                    self.file_attr()?.size().checked_add_signed(p).ok_or(NEG_OFF_ERR)?
-                }
+                self.file_attr()?.size().checked_add_signed(p).ok_or(NEG_OFF_ERR)?
             }
             SeekFrom::Current(p) => self.tell()?.checked_add_signed(p).ok_or(NEG_OFF_ERR)?,
         };
@@ -416,8 +430,7 @@ impl fmt::Debug for File {
 }
 
 pub fn readdir(p: &Path) -> io::Result<ReadDir> {
-    let path = crate::path::absolute(p)?;
-    let f = uefi_fs::File::from_path(&path, file::MODE_READ, 0)?;
+    let f = uefi_fs::File::from_path(p, file::MODE_READ, 0)?;
     let file_info = f.file_info()?;
     let file_attr = FileAttr::from_uefi(file_info);
 
@@ -449,11 +462,8 @@ pub fn unlink(p: &Path) -> io::Result<()> {
 /// 3. Construct the target path relative to the current disk root.
 /// 4. Set this target path as the file_name in the file_info structure.
 pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
-    let old_absolute = crate::path::absolute(old)?;
-    let new_absolute = crate::path::absolute(new)?;
-
-    let mut old_components = old_absolute.components();
-    let mut new_components = new_absolute.components();
+    let mut old_components = old.components();
+    let mut new_components = new.components();
 
     let Some(old_disk) = old_components.next() else {
         return Err(io::const_error!(io::ErrorKind::InvalidInput, "Old path is not valid"));
@@ -479,7 +489,16 @@ pub fn rename(old: &Path, new: &Path) -> io::Result<()> {
     f.set_file_info(new_info)
 }
 
+pub fn rename_noreplace(_old: &Path, _new: &Path) -> io::Result<()> {
+    unsupported()
+}
+
 pub fn set_perm(p: &Path, perm: FilePermissions) -> io::Result<()> {
+    // UEFI does not support symlinks
+    set_perm_nofollow(p, perm)
+}
+
+pub fn set_perm_nofollow(p: &Path, perm: FilePermissions) -> io::Result<()> {
     let f = uefi_fs::File::from_path(p, file::MODE_READ | file::MODE_WRITE, 0)?;
     set_perm_inner(&f, perm)
 }
@@ -538,7 +557,7 @@ pub fn lstat(p: &Path) -> io::Result<FileAttr> {
 }
 
 pub fn canonicalize(p: &Path) -> io::Result<PathBuf> {
-    crate::path::absolute(p)
+    Ok(p.to_path_buf())
 }
 
 fn set_perm_inner(f: &uefi_fs::File, perm: FilePermissions) -> io::Result<()> {
@@ -577,25 +596,29 @@ mod uefi_fs {
     use crate::ffi::OsString;
     use crate::io;
     use crate::os::uefi::ffi::OsStringExt;
-    use crate::path::Path;
+    use crate::path::{Path, PathBuf};
     use crate::ptr::NonNull;
     use crate::sys::pal::helpers::{self, UefiBox};
-    use crate::sys::time::{self, SystemTime};
+    use crate::sys::pal::system_time;
+    use crate::sys::time::SystemTime;
 
     pub(crate) struct File {
         protocol: NonNull<file::Protocol>,
-        path: crate::path::PathBuf,
+        path: PathBuf,
     }
+
+    // SAFETY: UEFI has no regular threads, and as per <https://github.com/rust-lang/rust/issues/133604>
+    // std does not support being invoked from "irregular threads" such as interrupt handlers or other
+    // CPU cores that run outside the scope of UEFI.
+    unsafe impl Send for File {}
 
     impl File {
         pub(crate) fn from_path(path: &Path, open_mode: u64, attr: u64) -> io::Result<Self> {
-            let absolute = crate::path::absolute(path)?;
-
-            let p = helpers::OwnedDevicePath::from_text(absolute.as_os_str())?;
+            let p = helpers::OwnedDevicePath::from_text(path.as_os_str())?;
             let (vol, mut path_remaining) = Self::open_volume_from_device_path(p.borrow())?;
 
             let protocol = Self::open(vol, &mut path_remaining, open_mode, attr)?;
-            Ok(Self { protocol, path: absolute })
+            Ok(Self { protocol, path: path.to_path_buf() })
         }
 
         /// Open Filesystem volume given a devicepath to the volume, or a file/directory in the
@@ -879,7 +902,7 @@ mod uefi_fs {
     /// conversion to SystemTime, we use the current time to get the timezone in such cases.
     pub(crate) fn uefi_to_systemtime(mut time: r_efi::efi::Time) -> Option<SystemTime> {
         time.timezone = if time.timezone == r_efi::efi::UNSPECIFIED_TIMEZONE {
-            time::system_time_internal::now().timezone
+            system_time::now().timezone
         } else {
             time.timezone
         };
@@ -888,7 +911,7 @@ mod uefi_fs {
 
     /// Convert to UEFI Time with the current timezone.
     pub(crate) fn systemtime_to_uefi(time: SystemTime) -> r_efi::efi::Time {
-        let now = time::system_time_internal::now();
+        let now = system_time::now();
         time.to_uefi_loose(now.timezone, now.daylight)
     }
 

@@ -4,15 +4,16 @@
 use std::collections::VecDeque;
 use std::iter;
 
-use rustc_data_structures::fx::{FxIndexMap, FxIndexSet, IndexEntry};
+use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet, IndexEntry};
 use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def_id::CRATE_DEF_ID;
-use rustc_infer::infer::DefineOpaqueTypes;
+use rustc_infer::infer::{DefineOpaqueTypes, RegionVariableOrigin};
 use rustc_middle::ty::{Region, RegionVid};
+use rustc_span::DUMMY_SP;
 use tracing::debug;
 
 use super::*;
-use crate::errors::UnableToConstructConstantValue;
+use crate::diagnostics::UnableToConstructConstantValue;
 use crate::infer::TypeFreshener;
 use crate::infer::region_constraints::{ConstraintKind, RegionConstraintData};
 use crate::regions::OutlivesEnvironmentBuildExt;
@@ -32,6 +33,7 @@ pub struct RegionDeps<'tcx> {
 }
 
 pub enum AutoTraitResult<A> {
+    NoImpl,
     ExplicitImpl,
     PositiveImpl(A),
     NegativeImpl,
@@ -79,16 +81,38 @@ impl<'tcx> AutoTraitFinder<'tcx> {
     ) -> AutoTraitResult<A> {
         let tcx = self.tcx;
 
+        // Without `#![feature(forget_trait)]`, assume absolutely all types are forget.
+        // Without `#![feature(move_trait)]`, assume absolutely all types are move.
+        if !tcx.features().forget_trait() && tcx.is_forget_trait(trait_did)
+            || !tcx.features().move_trait() && tcx.is_move_trait(trait_did)
+        {
+            let info = AutoTraitInfo {
+                full_user_env: typing_env.param_env,
+                region_data: Default::default(),
+                vid_to_region: Default::default(),
+            };
+            return AutoTraitResult::PositiveImpl(auto_trait_callback(info));
+        }
+
+        if tcx.next_trait_solver_globally() {
+            return self.find_auto_trait_generics_next_solver(
+                ty,
+                typing_env,
+                trait_did,
+                auto_trait_callback,
+            );
+        }
+
         let trait_ref = ty::TraitRef::new(tcx, trait_did, [ty]);
 
         let (infcx, orig_env) = tcx.infer_ctxt().build_with_typing_env(typing_env);
         let mut selcx = SelectionContext::new(&infcx);
-        for polarity in [ty::PredicatePolarity::Positive, ty::PredicatePolarity::Negative] {
+        for polarity in [ty::ClausePolarity::Positive, ty::ClausePolarity::Negative] {
             let result = selcx.select(&Obligation::new(
                 tcx,
                 ObligationCause::dummy(),
                 orig_env,
-                ty::TraitPredicate { trait_ref, polarity },
+                ty::TraitClause { trait_ref, polarity },
             ));
             if let Ok(Some(ImplSource::UserDefined(_))) = result {
                 debug!("find_auto_trait_generics({trait_ref:?}): manual impl found, bailing out");
@@ -157,19 +181,313 @@ impl<'tcx> AutoTraitFinder<'tcx> {
         let ocx = ObligationCtxt::new(&infcx);
         ocx.register_bound(ObligationCause::dummy(), full_env, ty, trait_did);
         let errors = ocx.evaluate_obligations_error_on_ambiguity();
-        if !errors.is_empty() {
+        if !errors.no_errors() {
             panic!("Unable to fulfill trait {trait_did:?} for '{ty:?}': {errors:?}");
         }
 
         let outlives_env = OutlivesEnvironment::new(&infcx, CRATE_DEF_ID, full_env, []);
-        let _ = infcx.process_registered_region_obligations(&outlives_env, |ty, _| Ok(ty));
+        let _ = infcx.process_registered_type_outlives_constraints(&outlives_env);
 
-        let region_data = infcx.inner.borrow_mut().unwrap_region_constraints().data().clone();
+        // FIXME(-Zassumptions-on-binders): Handle solver_data
+        let region_data =
+            infcx.inner.borrow_mut().unwrap_region_constraints().legacy_data().clone();
 
         let vid_to_region = self.map_vid_to_region(&region_data);
 
         let info = AutoTraitInfo { full_user_env, region_data, vid_to_region };
 
+        AutoTraitResult::PositiveImpl(auto_trait_callback(info))
+    }
+
+    fn find_auto_trait_generics_next_solver<A>(
+        &self,
+        ty: Ty<'tcx>,
+        typing_env: ty::TypingEnv<'tcx>,
+        trait_did: DefId,
+        mut auto_trait_callback: impl FnMut(AutoTraitInfo<'tcx>) -> A,
+    ) -> AutoTraitResult<A> {
+        // When the new solver is enabled globally we keep things deliberately
+        // simple. The precise auto-trait synthesis depends on old-solver
+        // internals, so here we only synthesize a simple field-based auto-trait
+        // impl for ADTs, primitives and some simple types such as tuples.
+        //
+        // If the self type is none of those we return `NoImpl` instead of trying
+        // to do anything fancy. To decide whether to emit a negative impl, we
+        // replace the ty's generic arguments with inference variables and
+        // check whether the auto trait can hold. A true error from that probe
+        // becomes a `NegativeImpl`, otherwise we continue on to emit the
+        // imprecise field-based impl.
+        //
+        // This keeps rustdoc from ICE-ing while `-Znext-solver=globally` is
+        // used for testing, even if the generated synthetic impls are less
+        // precise.
+        match ty.kind() {
+            // Uninteresting or shouldn't be encountered types.
+            // Perhaps we'd like to assert on the later, but since this is
+            // a makeshift hack so let's not break things.
+            ty::Foreign(_)
+            | ty::FnDef(_, _)
+            | ty::UnsafeBinder(_)
+            | ty::Dynamic(_, _)
+            | ty::Closure(_, _)
+            | ty::CoroutineClosure(_, _)
+            | ty::Coroutine(_, _)
+            | ty::CoroutineWitness(_, _)
+            | ty::Bound(_, _)
+            | ty::Placeholder(_)
+            | ty::Infer(_)
+            | ty::Error(_)
+            | ty::Param(_) => {
+                return AutoTraitResult::NoImpl;
+            }
+
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Adt(_, _)
+            | ty::Str
+            | ty::Array(_, _)
+            | ty::Pat(_, _)
+            | ty::Slice(_)
+            | ty::RawPtr(_, _)
+            | ty::Ref(_, _, _)
+            | ty::FnPtr(_, _)
+            | ty::Never
+            | ty::Tuple(_)
+            | ty::Alias(_, _) => {}
+
+            ty::View(..) => unimplemented!("FIXME: View type"),
+        }
+
+        let tcx = self.tcx;
+
+        let mut disqualifying_impl = None;
+        tcx.for_each_relevant_impl(trait_did, ty, |impl_def_id| {
+            disqualifying_impl = Some(impl_def_id);
+        });
+        if let Some(impl_def_id) = disqualifying_impl {
+            debug!(
+                "find_auto_trait_generics({:?}): possible manual impl {impl_def_id:?} found, bailing",
+                ty::TraitRef::new(tcx, trait_did, [ty]),
+            );
+            return AutoTraitResult::ExplicitImpl;
+        }
+
+        let (infcx, orig_env) = tcx.infer_ctxt().build_with_typing_env(typing_env);
+        let fresh_ty = if !ty.has_param() {
+            ty
+        } else {
+            // We manually instantiate the generic args with inference variables
+            // here to also trivially handle builtin types.
+            let mut tys = FxHashMap::default();
+            let mut regions = FxHashMap::default();
+            let mut consts = FxHashMap::default();
+            ty.fold_with(&mut ty::BottomUpFolder {
+                tcx,
+                ty_op: |ty| {
+                    let ty::Param(_) = ty.kind() else {
+                        return ty;
+                    };
+                    *tys.entry(ty).or_insert_with(|| infcx.next_ty_var(DUMMY_SP))
+                },
+                lt_op: |lt| {
+                    let ty::ReEarlyParam(param) = lt.kind() else {
+                        return lt;
+                    };
+                    *regions.entry(lt).or_insert_with(|| {
+                        infcx.next_region_var(RegionVariableOrigin::RegionParameterDefinition(
+                            DUMMY_SP, param.name,
+                        ))
+                    })
+                },
+                ct_op: |ct| {
+                    let ty::ConstKind::Param(_) = ct.kind() else {
+                        return ct;
+                    };
+                    *consts.entry(ct).or_insert_with(|| infcx.next_const_var(DUMMY_SP))
+                },
+            })
+        };
+        let ocx = ObligationCtxt::new(&infcx);
+        ocx.register_bound(ObligationCause::dummy(), orig_env, fresh_ty, trait_did);
+        let errors = ocx.try_evaluate_obligations();
+        if !errors.no_errors() {
+            return AutoTraitResult::NegativeImpl;
+        }
+
+        /// Gather types that needs to be the RHS of the where bounds for auto trait impls,
+        /// by recursing into each field type. This is a recursive function rather than a
+        /// `TypeVisitor` because we have to look into nested fields.
+        fn gather_constituent_tys<'tcx>(
+            tcx: TyCtxt<'tcx>,
+            ty: Ty<'tcx>,
+            trait_did: DefId,
+            constituents: &mut Vec<Ty<'tcx>>,
+            visited: &mut FxHashSet<Ty<'tcx>>,
+            depth: usize,
+        ) {
+            if !tcx.recursion_limit().value_within_limit(depth) {
+                return;
+            }
+
+            if !visited.insert(ty) {
+                return;
+            }
+
+            let depth = depth + 1;
+
+            // If the type has any explicit impl for the trait, we just add a
+            // `where {type}: Trait` bound instead of recursing into its nested fields.
+            let mut has_disqualifying_impl = false;
+            tcx.for_each_relevant_impl(trait_did, ty, |_| {
+                has_disqualifying_impl = true;
+            });
+            if has_disqualifying_impl {
+                constituents.push(ty);
+                return;
+            }
+
+            match ty.kind() {
+                ty::Param(_) => {
+                    constituents.push(ty);
+                }
+
+                // Primitive types which don't need to consider generics
+                ty::Bool
+                | ty::Char
+                | ty::Int(_)
+                | ty::Uint(_)
+                | ty::Float(_)
+                | ty::Never
+                | ty::Str
+                | ty::FnPtr(_, _) => {}
+
+                ty::Adt(adt_def, args) => {
+                    // For `PhantomData<T>`, we pass `T`.
+                    if adt_def.is_phantom_data() {
+                        gather_constituent_tys(
+                            tcx,
+                            args.type_at(0),
+                            trait_did,
+                            constituents,
+                            visited,
+                            depth,
+                        );
+                        return;
+                    }
+
+                    for field_ty in
+                        adt_def.all_fields().map(|field| field.ty(tcx, args).skip_norm_wip())
+                    {
+                        gather_constituent_tys(
+                            tcx,
+                            field_ty,
+                            trait_did,
+                            constituents,
+                            visited,
+                            depth,
+                        );
+                    }
+                }
+
+                ty::RawPtr(elem, _) | ty::Ref(_, elem, _) => {
+                    gather_constituent_tys(tcx, elem, trait_did, constituents, visited, depth);
+                }
+
+                ty::Array(elem, _) | ty::Pat(elem, _) | ty::Slice(elem) => {
+                    gather_constituent_tys(tcx, elem, trait_did, constituents, visited, depth);
+                }
+                ty::Tuple(tys) => {
+                    for elem in tys {
+                        gather_constituent_tys(tcx, elem, trait_did, constituents, visited, depth);
+                    }
+                }
+
+                // Aliases can be mentioned in fields
+                ty::Alias(_, _) => {
+                    constituents.push(ty);
+                }
+
+                ty::Foreign(_)
+                | ty::FnDef(_, _)
+                | ty::UnsafeBinder(_)
+                | ty::Dynamic(_, _)
+                | ty::Closure(_, _)
+                | ty::CoroutineClosure(_, _)
+                | ty::Coroutine(_, _)
+                | ty::CoroutineWitness(_, _)
+                | ty::Bound(_, _)
+                | ty::Placeholder(_)
+                | ty::Infer(_)
+                | ty::Error(_) => {}
+
+                ty::View(..) => unimplemented!("FIXME: View type"),
+            }
+        }
+
+        let mut constituent_tys = vec![];
+        gather_constituent_tys(
+            tcx,
+            ty,
+            trait_did,
+            &mut constituent_tys,
+            &mut Default::default(),
+            0,
+        );
+
+        let full_user_env: Vec<_> = orig_env
+            .caller_bounds()
+            .all_clauses_interned(tcx)
+            .iter()
+            .chain(constituent_tys.into_iter().map(|constituent_ty| {
+                ty::TraitClause {
+                    trait_ref: ty::TraitRef::new(tcx, trait_did, [constituent_ty]),
+                    polarity: ty::ClausePolarity::Positive,
+                }
+                .upcast(tcx)
+            }))
+            .collect();
+        let full_user_env = if full_user_env.has_aliases() {
+            // We already have `normalize_param_env_or_error` and this does
+            // the similar thing. But we cannot use it because..
+            //
+            // - `normalize_param_env_or_error` elaborates the clauses but
+            //   we don't want to do that here.
+            // - Instead of erroring, we'd like to just fallback to
+            //   unnormalized clauses.
+            //
+            // And `normalize_param_env_or_error` normalizes outlives clauses
+            // separately to avoid lots of inferred otlives predicates on
+            // assoc types causing problems but we don't need to do that because
+            // we don't elaborate the clauses to be normalized.
+            let elaborated_env: Vec<_> =
+                util::elaborate(tcx, full_user_env.iter().copied()).collect();
+            let elaborated_env = ty::set_type_aliases_to_rigid(tcx, elaborated_env);
+            let elaborated_env =
+                ty::ParamEnv::new(tcx, set_projection_term_to_non_rigid(tcx, elaborated_env));
+            let infcx = tcx.infer_ctxt().ignoring_regions().build(TypingMode::non_body_analysis());
+            let ocx = ObligationCtxt::new(&infcx);
+            let normalized = ocx.normalize(
+                &ObligationCause::dummy(),
+                elaborated_env,
+                Unnormalized::new_wip(full_user_env.clone()),
+            );
+
+            let errors = ocx.evaluate_obligations_error_on_ambiguity();
+            let normalized = infcx.deeply_resolve_ignoring_regions(normalized);
+
+            if errors.has_errors() || normalized.has_infer() { full_user_env } else { normalized }
+        } else {
+            full_user_env
+        };
+
+        let info = AutoTraitInfo {
+            full_user_env: ty::ParamEnv::new(tcx, full_user_env),
+            region_data: RegionConstraintData::default(),
+            vid_to_region: FxIndexMap::default(),
+        };
         AutoTraitResult::PositiveImpl(auto_trait_callback(info))
     }
 
@@ -226,24 +544,26 @@ impl<'tcx> AutoTraitFinder<'tcx> {
         // Don't try to process any nested obligations involving predicates
         // that are already in the `ParamEnv` (modulo regions): we already
         // know that they must hold.
-        for predicate in param_env.caller_bounds() {
-            fresh_preds.insert(self.clean_pred(infcx, predicate.as_predicate()));
+        for clause in param_env.caller_bounds().all_clauses_interned(infcx.tcx).iter() {
+            fresh_preds.insert(self.clean_pred(infcx, clause.as_predicate()));
         }
 
         let mut select = SelectionContext::new(infcx);
 
         let mut already_visited = UnordSet::new();
         let mut predicates = VecDeque::new();
-        predicates.push_back(ty::Binder::dummy(ty::TraitPredicate {
+        predicates.push_back(ty::Binder::dummy(ty::TraitClause {
             trait_ref: ty::TraitRef::new(infcx.tcx, trait_did, [ty]),
 
             // Auto traits are positive
-            polarity: ty::PredicatePolarity::Positive,
+            polarity: ty::ClausePolarity::Positive,
         }));
 
-        let computed_preds = param_env.caller_bounds().iter().map(|c| c.as_predicate());
-        let mut user_computed_preds: FxIndexSet<_> =
-            user_env.caller_bounds().iter().map(|c| c.as_predicate()).collect();
+        let computed_clauses =
+            param_env.caller_bounds().all_clauses_interned(infcx.tcx).iter().collect::<Vec<_>>();
+        let mut user_computed_clauses: FxIndexSet<_> =
+            user_env.caller_bounds().all_clauses_interned(infcx.tcx).iter().collect();
+        let mut prev_user_computed_clauses = None::<FxIndexSet<_>>;
 
         let mut new_env = param_env;
         let dummy_cause = ObligationCause::dummy();
@@ -253,9 +573,9 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                 continue;
             }
 
-            // Call `infcx.resolve_vars_if_possible` to see if we can
+            // Call `infcx.deeply_resolve_ignoring_regions` to see if we can
             // get rid of any inference variables.
-            let obligation = infcx.resolve_vars_if_possible(Obligation::new(
+            let obligation = infcx.deeply_resolve_ignoring_regions(Obligation::new(
                 tcx,
                 dummy_cause.clone(),
                 new_env,
@@ -288,7 +608,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                     if !self.evaluate_nested_obligations(
                         ty,
                         obligations,
-                        &mut user_computed_preds,
+                        &mut user_computed_clauses,
                         fresh_preds,
                         &mut predicates,
                         &mut select,
@@ -300,7 +620,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                 Err(SelectionError::Unimplemented) => {
                     if self.is_param_no_infer(pred.skip_binder().trait_ref.args) {
                         already_visited.remove(&pred);
-                        self.add_user_pred(&mut user_computed_preds, pred.upcast(self.tcx));
+                        self.add_user_clause(&mut user_computed_clauses, pred.upcast(self.tcx));
                         predicates.push_back(pred);
                     } else {
                         debug!(
@@ -316,16 +636,24 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                 _ => panic!("Unexpected error for '{ty:?}': {result:?}"),
             };
 
-            let normalized_preds =
-                elaborate(tcx, computed_preds.clone().chain(user_computed_preds.iter().cloned()));
-            new_env = ty::ParamEnv::new(
-                tcx.mk_clauses_from_iter(normalized_preds.filter_map(|p| p.as_clause())),
+            // `computed_clauses` doesn't change, only `user_computed_clauses` does.
+            // except not always! If it didn't, we can stop here.
+            if prev_user_computed_clauses
+                .as_ref()
+                .is_some_and(|prev| prev == &user_computed_clauses)
+            {
+                continue;
+            }
+            prev_user_computed_clauses = Some(user_computed_clauses.clone());
+
+            let normalized_preds = elaborate(
+                tcx,
+                computed_clauses.iter().copied().chain(user_computed_clauses.iter().cloned()),
             );
+            new_env = ty::ParamEnv::new(tcx, normalized_preds);
         }
 
-        let final_user_env = ty::ParamEnv::new(
-            tcx.mk_clauses_from_iter(user_computed_preds.into_iter().filter_map(|p| p.as_clause())),
-        );
+        let final_user_env = ty::ParamEnv::new(tcx, user_computed_clauses.into_iter());
         debug!(
             "evaluate_nested_obligations(ty={:?}, trait_did={:?}): succeeded with '{:?}' \
              '{:?}'",
@@ -358,25 +686,23 @@ impl<'tcx> AutoTraitFinder<'tcx> {
     /// under which a type implements an auto trait. A trait predicate involving
     /// a HRTB means that the type needs to work with any choice of lifetime,
     /// not just one specific lifetime (e.g., `'static`).
-    fn add_user_pred(
+    fn add_user_clause(
         &self,
-        user_computed_preds: &mut FxIndexSet<ty::Predicate<'tcx>>,
-        new_pred: ty::Predicate<'tcx>,
+        user_computed_clauses: &mut FxIndexSet<ty::Clause<'tcx>>,
+        new_clause: ty::Clause<'tcx>,
     ) {
         let mut should_add_new = true;
-        user_computed_preds.retain(|&old_pred| {
-            if let (
-                ty::PredicateKind::Clause(ty::ClauseKind::Trait(new_trait)),
-                ty::PredicateKind::Clause(ty::ClauseKind::Trait(old_trait)),
-            ) = (new_pred.kind().skip_binder(), old_pred.kind().skip_binder())
+        user_computed_clauses.retain(|&old_clause| {
+            if let (ty::ClauseKind::Trait(new_trait), ty::ClauseKind::Trait(old_trait)) =
+                (new_clause.kind().skip_binder(), old_clause.kind().skip_binder())
             {
                 if new_trait.def_id() == old_trait.def_id() {
                     let new_args = new_trait.trait_ref.args;
                     let old_args = old_trait.trait_ref.args;
 
-                    if !new_args.types().eq(old_args.types()) {
+                    if !new_args.terms().eq(old_args.terms()) {
                         // We can't compare lifetimes if the types are different,
-                        // so skip checking `old_pred`.
+                        // so skip checking `old_clause`.
                         return true;
                     }
 
@@ -405,13 +731,13 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                                 // variable).
                                 //
                                 // In both cases, we want to remove the old predicate,
-                                // from `user_computed_preds`, and replace it with the new
+                                // from `user_computed_clauses`, and replace it with the new
                                 // one. Having both the old and the new
                                 // predicate in a `ParamEnv` would confuse `SelectionContext`.
                                 //
                                 // We're currently in the predicate passed to 'retain',
                                 // so we return `false` to remove the old predicate from
-                                // `user_computed_preds`.
+                                // `user_computed_clauses`.
                                 return false;
                             }
                             (_, ty::ReBound(_, _)) | (ty::ReVar(_), _) => {
@@ -427,8 +753,8 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                                 // predicate has some other type of region.
                                 //
                                 // We want to leave the old
-                                // predicate in `user_computed_preds`, and skip adding
-                                // new_pred to `user_computed_params`.
+                                // predicate in `user_computed_clauses`, and skip adding
+                                // new_clause to `user_computed_params`.
                                 should_add_new = false
                             }
                             _ => {}
@@ -440,7 +766,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
         });
 
         if should_add_new {
-            user_computed_preds.insert(new_pred);
+            user_computed_clauses.insert(new_clause);
         }
     }
 
@@ -453,7 +779,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
         let mut vid_map = FxIndexMap::<RegionTarget<'cx>, RegionDeps<'cx>>::default();
         let mut finished_map = FxIndexMap::default();
 
-        for (c, _) in &regions.constraints {
+        for c in regions.constraints.iter().flat_map(|(c, _)| c.iter_outlives()) {
             match c.kind {
                 ConstraintKind::VarSubVar => {
                     let sub_vid = c.sub.as_var();
@@ -488,6 +814,10 @@ impl<'tcx> AutoTraitFinder<'tcx> {
 
                     let deps2 = vid_map.entry(RegionTarget::Region(c.sup)).or_default();
                     deps2.smaller.insert(RegionTarget::Region(c.sub));
+                }
+
+                ConstraintKind::VarEqVar | ConstraintKind::VarEqReg | ConstraintKind::RegEqReg => {
+                    unreachable!()
                 }
             }
         }
@@ -539,21 +869,23 @@ impl<'tcx> AutoTraitFinder<'tcx> {
         finished_map
     }
 
-    fn is_param_no_infer(&self, args: GenericArgsRef<'tcx>) -> bool {
-        self.is_of_param(args.type_at(0)) && !args.types().any(|t| t.has_infer_types())
+    fn is_param_no_infer(&self, args: GenericArgs<'tcx>) -> bool {
+        self.is_of_param(args.type_at(0)) && !args.terms().any(|t| t.has_infer_types())
     }
 
     pub fn is_of_param(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Param(_) => true,
-            ty::Alias(ty::Projection, p) => self.is_of_param(p.self_ty()),
+            ty::Alias(_, p @ ty::AliasTy { kind: ty::Projection { .. }, .. }) => {
+                self.is_of_param(p.self_ty())
+            }
             _ => false,
         }
     }
 
-    fn is_self_referential_projection(&self, p: ty::PolyProjectionPredicate<'tcx>) -> bool {
+    fn is_self_referential_projection(&self, p: ty::PolyProjectionClause<'tcx>) -> bool {
         if let Some(ty) = p.term().skip_binder().as_type() {
-            matches!(ty.kind(), ty::Alias(ty::Projection, proj) if proj == &p.skip_binder().projection_term.expect_ty(self.tcx))
+            matches!(ty.kind(), ty::Alias(_, proj @ ty::AliasTy { kind: ty::Projection { .. }, .. }) if proj == p.skip_binder().projection_term.expect_ty())
         } else {
             false
         }
@@ -563,9 +895,9 @@ impl<'tcx> AutoTraitFinder<'tcx> {
         &self,
         ty: Ty<'_>,
         nested: impl Iterator<Item = PredicateObligation<'tcx>>,
-        computed_preds: &mut FxIndexSet<ty::Predicate<'tcx>>,
+        computed_clauses: &mut FxIndexSet<ty::Clause<'tcx>>,
         fresh_preds: &mut FxIndexSet<ty::Predicate<'tcx>>,
-        predicates: &mut VecDeque<ty::PolyTraitPredicate<'tcx>>,
+        predicates: &mut VecDeque<ty::PolyTraitClause<'tcx>>,
         selcx: &mut SelectionContext<'_, 'tcx>,
     ) -> bool {
         let dummy_cause = ObligationCause::dummy();
@@ -575,7 +907,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                 fresh_preds.insert(self.clean_pred(selcx.infcx, obligation.predicate));
 
             // Resolve any inference variables that we can, to help selection succeed
-            let predicate = selcx.infcx.resolve_vars_if_possible(obligation.predicate);
+            let predicate = selcx.infcx.deeply_resolve_ignoring_regions(obligation.predicate);
 
             // We only add a predicate as a user-displayable bound if
             // it involves a generic parameter, and doesn't contain
@@ -599,6 +931,12 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                     // if possible.
                     predicates.push_back(bound_predicate.rebind(p));
                 }
+                ty::PredicateKind::Clause(ty::ClauseKind::HostEffect(c)) => {
+                    let p = bound_predicate.rebind(c);
+                    if self.is_param_no_infer(p.skip_binder().trait_ref.args) && is_new_pred {
+                        self.add_user_clause(computed_clauses, predicate.expect_clause());
+                    }
+                }
                 ty::PredicateKind::Clause(ty::ClauseKind::Projection(p)) => {
                     let p = bound_predicate.rebind(p);
                     debug!(
@@ -617,7 +955,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                     {
                         debug!(
                             "evaluate_nested_obligations: adding projection predicate \
-                            to computed_preds: {:?}",
+                            to computed_clauses: {:?}",
                             predicate
                         );
 
@@ -637,7 +975,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                                  predicate equating a type with itself! Skipping"
                             );
                         } else {
-                            self.add_user_pred(computed_preds, predicate);
+                            self.add_user_clause(computed_clauses, predicate.expect_clause());
                         }
                     }
 
@@ -706,7 +1044,7 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                                 if !self.evaluate_nested_obligations(
                                     ty,
                                     v.into_iter(),
-                                    computed_preds,
+                                    computed_clauses,
                                     fresh_preds,
                                     predicates,
                                     selcx,
@@ -732,7 +1070,11 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                 ty::PredicateKind::Clause(ty::ClauseKind::RegionOutlives(binder)) => {
                     let binder = bound_predicate.rebind(binder);
                     selcx.infcx.enter_forall(binder, |pred| {
-                        selcx.infcx.register_region_outlives_constraint(pred, &dummy_cause);
+                        selcx.infcx.register_region_outlives_constraint(
+                            pred,
+                            ty::VisibleForLeakCheck::Yes,
+                            &dummy_cause,
+                        );
                     });
                 }
                 ty::PredicateKind::Clause(ty::ClauseKind::TypeOutlives(binder)) => {
@@ -748,30 +1090,27 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                                 &dummy_cause,
                             );
                         }
-                        (Some(ty::OutlivesPredicate(t_a, r_b)), _) => {
-                            selcx.infcx.register_type_outlives_constraint(
-                                t_a,
-                                r_b,
-                                &dummy_cause,
-                            );
+                        (Some(ty::OutlivesClause(t_a, r_b)), _) => {
+                            selcx.infcx.register_type_outlives_constraint(t_a, r_b, &dummy_cause);
                         }
                         _ => {}
                     };
                 }
                 ty::PredicateKind::ConstEquate(c1, c2) => {
                     let evaluate = |c: ty::Const<'tcx>| {
-                        if let ty::ConstKind::Unevaluated(unevaluated) = c.kind() {
+                        if let ty::ConstKind::Alias(_, alias_const) = c.kind() {
                             let ct = super::try_evaluate_const(
                                 selcx.infcx,
                                 c,
                                 obligation.param_env,
+                                |ty| Ok::<_, !>(ty.skip_norm_wip()),
                             );
 
                             if let Err(EvaluateConstErr::InvalidConstParamTy(_)) = ct {
-                                self.tcx.dcx().emit_err(UnableToConstructConstantValue {
-                                    span: self.tcx.def_span(unevaluated.def),
-                                    unevaluated,
-                                });
+                                let span = alias_const.kind.def_span(self.tcx);
+                                self.tcx
+                                    .dcx()
+                                    .emit_err(UnableToConstructConstantValue { span, alias_const });
                             }
 
                             ct
@@ -782,8 +1121,13 @@ impl<'tcx> AutoTraitFinder<'tcx> {
 
                     match (evaluate(c1), evaluate(c2)) {
                         (Ok(c1), Ok(c2)) => {
-                            match selcx.infcx.at(&obligation.cause, obligation.param_env).eq(DefineOpaqueTypes::Yes,c1, c2)
-                            {
+                            match selcx.infcx.eq_raw(
+                                &obligation.cause,
+                                obligation.param_env,
+                                DefineOpaqueTypes::Yes,
+                                c1,
+                                c2,
+                            ) {
                                 Ok(_) => (),
                                 Err(_) => return false,
                             }
@@ -798,16 +1142,17 @@ impl<'tcx> AutoTraitFinder<'tcx> {
                 // the `ParamEnv`.
                 ty::PredicateKind::Clause(ty::ClauseKind::WellFormed(..))
                 | ty::PredicateKind::Clause(ty::ClauseKind::ConstArgHasType(..))
-                | ty::PredicateKind::NormalizesTo(..)
-                | ty::PredicateKind::AliasRelate(..)
+                | ty::PredicateKind::SelectAssocCandidate(..)
                 | ty::PredicateKind::DynCompatible(..)
                 | ty::PredicateKind::Subtype(..)
-                // FIXME(generic_const_exprs): you can absolutely add this as a where clauses
-                | ty::PredicateKind::Clause(ty::ClauseKind::ConstEvaluatable(..))
                 | ty::PredicateKind::Coerce(..)
-                | ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature(_))
-                | ty::PredicateKind::Clause(ty::ClauseKind::HostEffect(..)) => {}
+                | ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature(_)) => {}
                 ty::PredicateKind::Ambiguous => return false,
+
+                // FIXME(generic_const_exprs): you can absolutely add this as a where clauses
+                ty::PredicateKind::Clause(ty::ClauseKind::ConstEvaluatable(..)) => return false,
+
+                ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(_)) => unreachable!(),
             };
         }
         true

@@ -7,7 +7,6 @@
 //@ [e2024] edition: 2024
 //@ run-pass
 
-#![feature(if_let_guard)]
 #![deny(rust_2024_compatibility)]
 
 use core::{cell::RefCell, ops::Drop};
@@ -19,7 +18,7 @@ fn main() {
         // binding declaration order, and they're dropped in the arm's scope.
         match [o.log(6), o.log(5)] {
             // Partially move from the guard temporary to test drops both for temps and the binding.
-            [_x, _y] if let [_, _z, _] = [o.log(4), o.log(2), o.log(3)]
+            [_x, _y] if let [_, _z, _] = [o.log(3), o.log(2), o.log(4)]
                 && true => { let _a = o.log(1); }
             _ => unreachable!(),
         }

@@ -5,10 +5,9 @@
 //! There are various `Emitter` implementations that generate different output formats such as
 //! JSON and human readable output.
 //!
-//! The output types are defined in `rustc_session::config::ErrorOutputType`.
+//! The output types are defined in `rustc_session::output::ErrorOutputType`.
 
 use std::borrow::Cow;
-use std::error::Report;
 use std::io::prelude::*;
 use std::io::{self, IsTerminal};
 use std::iter;
@@ -18,22 +17,23 @@ use anstream::{AutoStream, ColorChoice};
 use anstyle::{AnsiColor, Effects};
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_data_structures::sync::DynSend;
-use rustc_error_messages::FluentArgs;
+use rustc_error_messages::DiagArgMap;
 use rustc_span::hygiene::{ExpnKind, MacroKind};
 use rustc_span::source_map::SourceMap;
 use rustc_span::{FileName, SourceFile, Span};
 use tracing::{debug, warn};
 
-use crate::registry::Registry;
+use crate::formatting::format_diag_message;
 use crate::timings::TimingRecord;
-use crate::translation::Translator;
 use crate::{
-    CodeSuggestion, DiagInner, DiagMessage, Level, MultiSpan, Style, Subdiag, SuggestionStyle,
+    CodeSuggestion, DiagInner, DiagMessage, Level, MultiSpan, Style, Subdiag, Sublevel,
+    SuggestionStyle,
 };
 
 /// Describes the way the content of the `rendered` field of the json output is generated
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HumanReadableErrorType {
+    pub no_graphics: bool,
     pub short: bool,
     pub unicode: bool,
 }
@@ -54,7 +54,7 @@ pub type DynEmitter = dyn Emitter + DynSend;
 /// Emitter trait for emitting errors and other structured information.
 pub trait Emitter {
     /// Emit a structured diagnostic.
-    fn emit_diagnostic(&mut self, diag: DiagInner, registry: &Registry);
+    fn emit_diagnostic(&mut self, diag: DiagInner);
 
     /// Emit a notification that an artifact has been output.
     /// Currently only supported for the JSON format.
@@ -66,7 +66,7 @@ pub trait Emitter {
 
     /// Emit a report about future breakage.
     /// Currently only supported for the JSON format.
-    fn emit_future_breakage_report(&mut self, _diags: Vec<DiagInner>, _registry: &Registry) {}
+    fn emit_future_breakage_report(&mut self, _diags: Vec<DiagInner>) {}
 
     /// Emit list of unused externs.
     /// Currently only supported for the JSON format.
@@ -89,8 +89,6 @@ pub trait Emitter {
 
     fn source_map(&self) -> Option<&SourceMap>;
 
-    fn translator(&self) -> &Translator;
-
     /// Formats the substitutions of the primary_span
     ///
     /// There are a lot of conditions to this method, but in short:
@@ -106,14 +104,10 @@ pub trait Emitter {
         &self,
         primary_span: &mut MultiSpan,
         suggestions: &mut Vec<CodeSuggestion>,
-        fluent_args: &FluentArgs<'_>,
+        fluent_args: &DiagArgMap,
     ) {
         if let Some((sugg, rest)) = suggestions.split_first() {
-            let msg = self
-                .translator()
-                .translate_message(&sugg.msg, fluent_args)
-                .map_err(Report::new)
-                .unwrap();
+            let msg = format_diag_message(&sugg.msg, fluent_args);
             if rest.is_empty()
                // ^ if there is only one suggestion
                // don't display multi-suggestions as labels
@@ -173,8 +167,8 @@ pub trait Emitter {
         let has_macro_spans: Vec<_> = iter::once(&*span)
             .chain(children.iter().map(|child| &child.span))
             .flat_map(|span| span.primary_spans())
-            .flat_map(|sp| sp.macro_backtrace())
-            .filter_map(|expn_data| {
+            .flat_map(|sp| sp.macro_backtrace().map(move |expn_data| (sp, expn_data)))
+            .filter_map(|(sp, expn_data)| {
                 match expn_data.kind {
                     ExpnKind::Root => None,
 
@@ -183,7 +177,16 @@ pub trait Emitter {
                     ExpnKind::Desugaring(..) | ExpnKind::AstPass(..) => None,
 
                     ExpnKind::Macro(macro_kind, name) => {
-                        Some((macro_kind, name, expn_data.hide_backtrace))
+                        let same_line = sp
+                            .overlaps(expn_data.def_site)
+                            .then(|| expn_data.def_site.with_hi(sp.lo()));
+                        Some((
+                            macro_kind,
+                            name,
+                            expn_data.diagnostic_opaque,
+                            expn_data.def_site,
+                            same_line,
+                        ))
                     }
                 }
             })
@@ -195,30 +198,49 @@ pub trait Emitter {
 
         self.render_multispans_macro_backtrace(span, children, backtrace);
 
-        if !backtrace {
-            // Skip builtin macros, as their expansion isn't relevant to the end user. This includes
-            // actual intrinsics, like `asm!`.
-            if let Some((macro_kind, name, _)) = has_macro_spans.first()
-                && let Some((_, _, false)) = has_macro_spans.last()
+        if !backtrace
+            // Skip macros annotated with `#[diagnostic::opaque]`. Builtin macros are "opaque" too.
+            && let Some((macro_kind, name, _, sp, same_line_span)) = has_macro_spans.first()
+            && let Some((_, _, false, _, _)) = has_macro_spans.last()
+        {
+            // Mark the actual macro this originates from
+            let and_then = if let Some((macro_kind, last_name, _, _, _)) = has_macro_spans.last()
+                && last_name != name
             {
-                // Mark the actual macro this originates from
-                let and_then = if let Some((macro_kind, last_name, _)) = has_macro_spans.last()
-                    && last_name != name
-                {
-                    let descr = macro_kind.descr();
-                    format!(" which comes from the expansion of the {descr} `{last_name}`")
-                } else {
-                    "".to_string()
-                };
-
                 let descr = macro_kind.descr();
-                let msg = format!(
-                    "this {level} originates in the {descr} `{name}`{and_then} \
-                    (in Nightly builds, run with -Z macro-backtrace for more info)",
-                );
+                format!(" which comes from the expansion of the {descr} `{last_name}`")
+            } else {
+                "".to_string()
+            };
 
+            let descr = macro_kind.descr();
+            let msg = format!("this {level} originates in the {descr} `{name}`{and_then}");
+
+            if let Some(source_map) = self.source_map() {
+                if source_map.is_imported(*sp) || same_line_span.is_none() {
+                    let msg = format!(
+                        "{msg} (in Nightly builds, run with -Z macro-backtrace for more info)"
+                    );
+                    children.push(Subdiag {
+                        level: Sublevel::Note,
+                        messages: vec![(DiagMessage::from(msg), Style::NoStyle)],
+                        span: MultiSpan::new(),
+                    });
+                } else if let Some(def) = same_line_span
+                    && source_map.is_multiline(*def)
+                    && !and_then.is_empty()
+                {
+                    // We only point at the macro definition when it is not on the same line as the
+                    // error produced and there are more levels of macro nesting.
+                    span.push_span_label(*sp, msg);
+                } else {
+                    // We point at the macro def line, but without an underline or message, we
+                    // leave it implied.
+                    span.push_span_context(sp.shrink_to_lo());
+                }
+            } else {
                 children.push(Subdiag {
-                    level: Level::Note,
+                    level: Sublevel::Note,
                     messages: vec![(DiagMessage::from(msg), Style::NoStyle)],
                     span: MultiSpan::new(),
                 });
@@ -295,7 +317,7 @@ pub trait Emitter {
                         ExpnKind::Macro(MacroKind::Bang, _) => "this macro invocation".into(),
                         ExpnKind::Root => "the crate root".into(),
                         ExpnKind::AstPass(kind) => kind.descr().into(),
-                        ExpnKind::Desugaring(kind) => {
+                        ExpnKind::Desugaring(kind, ..) => {
                             format!("this {} desugaring", kind.descr()).into()
                         }
                     };
@@ -342,6 +364,13 @@ pub trait Emitter {
     // we move these spans from the external macros to their corresponding use site.
     fn fix_multispan_in_extern_macros(&self, span: &mut MultiSpan) {
         let Some(source_map) = self.source_map() else { return };
+        let should_hide = |span| {
+            source_map.is_imported(span) || {
+                let expn = span.ctxt().outer_expn_data();
+                expn.diagnostic_opaque && matches!(expn.kind, ExpnKind::Macro(MacroKind::Bang, _))
+            }
+        };
+
         // First, find all the spans in external macros and point instead at their use site.
         let replacements: Vec<(Span, Span)> = span
             .primary_spans()
@@ -349,11 +378,11 @@ pub trait Emitter {
             .copied()
             .chain(span.span_labels().iter().map(|sp_label| sp_label.span))
             .filter_map(|sp| {
-                if !sp.is_dummy() && source_map.is_imported(sp) {
+                if !sp.is_dummy() && should_hide(sp) {
                     let mut span = sp;
                     while let Some(callsite) = span.parent_callsite() {
                         span = callsite;
-                        if !source_map.is_imported(span) {
+                        if !should_hide(span) {
                             return Some((sp, span));
                         }
                     }
@@ -380,30 +409,20 @@ impl Emitter for EmitterWithNote {
         None
     }
 
-    fn emit_diagnostic(&mut self, mut diag: DiagInner, registry: &Registry) {
-        diag.sub(Level::Note, self.note.clone(), MultiSpan::new());
-        self.emitter.emit_diagnostic(diag, registry);
-    }
-
-    fn translator(&self) -> &Translator {
-        self.emitter.translator()
+    fn emit_diagnostic(&mut self, mut diag: DiagInner) {
+        diag.sub(Sublevel::Note, self.note.clone(), MultiSpan::new());
+        self.emitter.emit_diagnostic(diag);
     }
 }
 
-pub struct SilentEmitter {
-    pub translator: Translator,
-}
+pub struct SilentEmitter;
 
 impl Emitter for SilentEmitter {
     fn source_map(&self) -> Option<&SourceMap> {
         None
     }
 
-    fn emit_diagnostic(&mut self, _diag: DiagInner, _registry: &Registry) {}
-
-    fn translator(&self) -> &Translator {
-        &self.translator
-    }
+    fn emit_diagnostic(&mut self, _diag: DiagInner) {}
 }
 
 /// Maximum number of suggestions to be shown
@@ -567,34 +586,11 @@ pub fn get_stderr_color_choice(color: ColorConfig, stderr: &std::io::Stderr) -> 
     if matches!(choice, ColorChoice::Auto) { AutoStream::choice(stderr) } else { choice }
 }
 
-/// On Windows, BRIGHT_BLUE is hard to read on black. Use cyan instead.
-///
-/// See #36178.
-const BRIGHT_BLUE: anstyle::Style = if cfg!(windows) {
-    AnsiColor::BrightCyan.on_default()
-} else {
-    AnsiColor::BrightBlue.on_default()
-};
-
 impl Style {
-    pub(crate) fn anstyle(&self, lvl: Level) -> anstyle::Style {
+    pub(crate) fn anstyle(&self) -> anstyle::Style {
         match self {
-            Style::Addition => AnsiColor::BrightGreen.on_default(),
-            Style::Removal => AnsiColor::BrightRed.on_default(),
-            Style::LineAndColumn => anstyle::Style::new(),
-            Style::LineNumber => BRIGHT_BLUE.effects(Effects::BOLD),
-            Style::Quotation => anstyle::Style::new(),
-            Style::MainHeaderMsg => if cfg!(windows) {
-                AnsiColor::BrightWhite.on_default()
-            } else {
-                anstyle::Style::new()
-            }
-            .effects(Effects::BOLD),
-            Style::UnderlinePrimary | Style::LabelPrimary => lvl.color().effects(Effects::BOLD),
-            Style::UnderlineSecondary | Style::LabelSecondary => BRIGHT_BLUE.effects(Effects::BOLD),
-            Style::HeaderMsg | Style::NoStyle => anstyle::Style::new(),
-            Style::Level(lvl) => lvl.color().effects(Effects::BOLD),
-            Style::Highlight => AnsiColor::Magenta.on_default().effects(Effects::BOLD),
+            Style::NoStyle => anstyle::Style::new(),
+            Style::Highlight => AnsiColor::BrightCyan.on_default().effects(Effects::BOLD),
         }
     }
 }

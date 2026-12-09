@@ -1,17 +1,15 @@
 //! See docs in build/expr/mod.rs
 
-use std::iter;
+use std::{assert_matches, iter};
 
 use rustc_abi::{FIRST_VARIANT, FieldIdx, VariantIdx};
-use rustc_data_structures::assert_matches;
 use rustc_hir::def_id::LocalDefId;
 use rustc_middle::hir::place::{Projection as HirProjection, ProjectionKind as HirProjectionKind};
 use rustc_middle::mir::AssertKind::BoundsCheck;
 use rustc_middle::mir::*;
 use rustc_middle::thir::*;
 use rustc_middle::ty::{self, AdtDef, CanonicalUserTypeAnnotation, Ty, Variance};
-use rustc_middle::{bug, span_bug};
-use rustc_span::Span;
+use rustc_span::{Span, bug, span_bug};
 use tracing::{debug, instrument, trace};
 
 use crate::builder::ForGuard::{OutsideGuard, RefWithinGuard};
@@ -89,6 +87,7 @@ fn convert_to_hir_projections_and_truncate_for_capture(
     for mir_projection in mir_projections {
         let hir_projection = match mir_projection {
             ProjectionElem::Deref => HirProjectionKind::Deref,
+            ProjectionElem::PhantomDeref => continue,
             ProjectionElem::Field(field, _) => {
                 let variant = variant.unwrap_or(FIRST_VARIANT);
                 HirProjectionKind::Field(*field, variant)
@@ -112,6 +111,7 @@ fn convert_to_hir_projections_and_truncate_for_capture(
                 // We can stop here as arrays are captured completely.
                 break;
             }
+            ProjectionElem::Wrap(..) => bug!("`Wrap` projections should not occur before borrowck"),
         };
         variant = None;
         hir_projections.push(hir_projection);
@@ -430,6 +430,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         match expr.kind {
             ExprKind::Scope { region_scope, hir_id, value } => {
                 this.in_scope((region_scope, source_info), LintLevel::Explicit(hir_id), |this| {
+                    this.push_coverage_point_for_expr(block, source_info, hir_id);
                     this.expr_as_place(block, value, mutability, fake_borrow_temps)
                 })
             }
@@ -439,7 +440,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                     unpack!(block = this.expr_as_place(block, lhs, mutability, fake_borrow_temps,));
                 if let ty::Adt(adt_def, _) = lhs_expr.ty.kind() {
                     if adt_def.is_enum() {
-                        place_builder = place_builder.downcast(*adt_def, variant_index);
+                        place_builder = place_builder.downcast(adt_def, variant_index);
                     }
                 }
                 block.and(place_builder.field(name, expr.ty))
@@ -552,9 +553,8 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             | ExprKind::Unary { .. }
             | ExprKind::Binary { .. }
             | ExprKind::LogicalOp { .. }
-            | ExprKind::Box { .. }
             | ExprKind::Cast { .. }
-            | ExprKind::Use { .. }
+            | ExprKind::ValueExpr { .. }
             | ExprKind::NeverToAny { .. }
             | ExprKind::PointerCoercion { .. }
             | ExprKind::Repeat { .. }
@@ -585,6 +585,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             | ExprKind::ThreadLocalRef(_)
             | ExprKind::Call { .. }
             | ExprKind::ByUse { .. }
+            // A reborrow is an rvalue. If a place is needed for it, materialize
+            // the rvalue in a temporary instead of treating the reborrow
+            // expression itself as an assignable place.
+            | ExprKind::Reborrow { .. }
             | ExprKind::WrapUnsafeBinder { .. } => {
                 // these are not places, so we need to make a temporary.
                 debug_assert!(!matches!(Category::of(&expr.kind), Some(Category::Place)));
@@ -679,7 +683,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 // though. FIXME: Do we really *need* to count this as a use?
                 // Could partial array tracking work off something else instead?
                 self.cfg.push_fake_read(block, source_info, FakeReadCause::ForIndex, place);
-                let const_ = Const::Ty(self.tcx.types.usize, *len_const);
+                let const_ = Const::Ty(self.tcx.types.usize, len_const);
                 Operand::Constant(Box::new(ConstOperand { span, user_ty: None, const_ }))
             }
             ty::Slice(_elem_ty) => {
@@ -800,11 +804,13 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                         }
                     }
                     ProjectionElem::Field(..)
+                    | ProjectionElem::PhantomDeref
                     | ProjectionElem::Downcast(..)
                     | ProjectionElem::OpaqueCast(..)
                     | ProjectionElem::ConstantIndex { .. }
                     | ProjectionElem::Subslice { .. }
-                    | ProjectionElem::UnwrapUnsafeBinder(_) => (),
+                    | ProjectionElem::UnwrapUnsafeBinder(_)
+                    | ProjectionElem::Wrap(_) => (),
                 }
             }
         }

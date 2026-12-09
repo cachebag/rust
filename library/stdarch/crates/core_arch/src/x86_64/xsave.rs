@@ -6,7 +6,7 @@
 use stdarch_test::assert_instr;
 
 #[allow(improper_ctypes)]
-unsafe extern "C" {
+unsafe extern "llvm-intrinsic" {
     #[link_name = "llvm.x86.xsave64"]
     fn xsave64(p: *mut u8, hi: u32, lo: u32);
     #[link_name = "llvm.x86.xrstor64"]
@@ -31,6 +31,21 @@ unsafe extern "C" {
 /// Intel® 64 and IA-32 Architectures Software Developer’s Manual, Volume 1.
 ///
 /// [Intel's documentation](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_xsave64)
+///
+/// # Safety
+///
+/// - `mem_addr` must meet the [pointer safety requirements](crate::ptr#safety)
+///   for writing the whole `XSAVE` area required by `save_mask` and
+///   `XCR0`, and for reading the `XSTATE_BV` field in its header.
+/// - `mem_addr` must be 64-byte aligned.
+/// - The `XSTATE_BV` field (the 8 bytes at offset 512 in the `XSAVE` area)
+///   must be initialized. Its bits outside `save_mask & XCR0` are preserved.
+///
+/// The saved features are the ones requested in `save_mask` and also
+/// enabled in `XCR0`, the extended control register that records which
+/// processor state features are enabled.
+/// The area includes a 512-byte legacy region, a 64-byte header, and an
+/// extended region whose size depends on the enabled features.
 #[inline]
 #[target_feature(enable = "xsave")]
 #[cfg_attr(test, assert_instr(xsave64))]
@@ -64,6 +79,21 @@ pub unsafe fn _xrstor64(mem_addr: *const u8, rs_mask: u64) {
 /// be equal to or better than using the `XSAVE64` instruction.
 ///
 /// [Intel's documentation](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_xsaveopt64)
+///
+/// # Safety
+///
+/// - `mem_addr` must meet the [pointer safety requirements](crate::ptr#safety)
+///   for writing the whole `XSAVE` area required by `save_mask` and
+///   `XCR0`, and for reading the `XSTATE_BV` field in its header.
+/// - `mem_addr` must be 64-byte aligned.
+/// - The `XSTATE_BV` field (the 8 bytes at offset 512 in the `XSAVE` area)
+///   must be initialized. Its bits outside `save_mask & XCR0` are preserved.
+///
+/// The saved features are the ones requested in `save_mask` and also
+/// enabled in `XCR0`, the extended control register that records which
+/// processor state features are enabled.
+/// The area includes a 512-byte legacy region, a 64-byte header, and an
+/// extended region whose size depends on the enabled features.
 #[inline]
 #[target_feature(enable = "xsave,xsaveopt")]
 #[cfg_attr(test, assert_instr(xsaveopt64))]
@@ -80,6 +110,19 @@ pub unsafe fn _xsaveopt64(mem_addr: *mut u8, save_mask: u64) {
 /// and `XCR0`. `mem_addr` must be aligned on a 64-byte boundary.
 ///
 /// [Intel's documentation](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_xsavec64)
+///
+/// # Safety
+///
+/// - `mem_addr` must meet the [pointer safety requirements](crate::ptr#safety)
+///   for writing the whole `XSAVE` area required by `save_mask` and
+///   `XCR0`.
+/// - `mem_addr` must be 64-byte aligned.
+///
+/// The saved features are the ones requested in `save_mask` and also
+/// enabled in `XCR0`, the extended control register that records which
+/// processor state features are enabled.
+/// The area includes a 512-byte legacy region, a 64-byte header, and an
+/// extended region whose size depends on the enabled features.
 #[inline]
 #[target_feature(enable = "xsave,xsavec")]
 #[cfg_attr(test, assert_instr(xsavec64))]
@@ -97,6 +140,19 @@ pub unsafe fn _xsavec64(mem_addr: *mut u8, save_mask: u64) {
 /// and `XCR0`. `mem_addr` must be aligned on a 64-byte boundary.
 ///
 /// [Intel's documentation](https://www.intel.com/content/www/us/en/docs/intrinsics-guide/index.html#text=_xsaves64)
+///
+/// # Safety
+///
+/// - `mem_addr` must meet the [pointer safety requirements](crate::ptr#safety)
+///   for writing the whole `XSAVE` area required by `save_mask` and
+///   `XCR0 | IA32_XSS`.
+/// - `mem_addr` must be 64-byte aligned.
+///
+/// The saved features are the ones requested in `save_mask` and enabled in
+/// either `XCR0` or `IA32_XSS`, which control user and supervisor state
+/// components, respectively.
+/// The area includes a 512-byte legacy region, a 64-byte header, and an
+/// extended region whose size depends on the enabled features.
 #[inline]
 #[target_feature(enable = "xsave,xsaves")]
 #[cfg_attr(test, assert_instr(xsaves64))]
@@ -132,37 +188,43 @@ mod tests {
 
     #[simd_test(enable = "xsave")]
     #[cfg_attr(miri, ignore)] // Register saving/restoring is not supported in Miri
-    unsafe fn test_xsave64() {
+    fn test_xsave64() {
         let m = 0xFFFFFFFFFFFFFFFF_u64; //< all registers
         let mut a = XsaveArea::new();
         let mut b = XsaveArea::new();
 
-        _xsave64(a.ptr(), m);
-        _xrstor64(a.ptr(), m);
-        _xsave64(b.ptr(), m);
+        unsafe {
+            _xsave64(a.ptr(), m);
+            _xrstor64(a.ptr(), m);
+            _xsave64(b.ptr(), m);
+        }
     }
 
     #[simd_test(enable = "xsave,xsaveopt")]
     #[cfg_attr(miri, ignore)] // Register saving/restoring is not supported in Miri
-    unsafe fn test_xsaveopt64() {
+    fn test_xsaveopt64() {
         let m = 0xFFFFFFFFFFFFFFFF_u64; //< all registers
         let mut a = XsaveArea::new();
         let mut b = XsaveArea::new();
 
-        _xsaveopt64(a.ptr(), m);
-        _xrstor64(a.ptr(), m);
-        _xsaveopt64(b.ptr(), m);
+        unsafe {
+            _xsaveopt64(a.ptr(), m);
+            _xrstor64(a.ptr(), m);
+            _xsaveopt64(b.ptr(), m);
+        }
     }
 
     #[simd_test(enable = "xsave,xsavec")]
     #[cfg_attr(miri, ignore)] // Register saving/restoring is not supported in Miri
-    unsafe fn test_xsavec64() {
+    fn test_xsavec64() {
         let m = 0xFFFFFFFFFFFFFFFF_u64; //< all registers
         let mut a = XsaveArea::new();
         let mut b = XsaveArea::new();
 
-        _xsavec64(a.ptr(), m);
-        _xrstor64(a.ptr(), m);
-        _xsavec64(b.ptr(), m);
+        unsafe {
+            _xsavec64(a.ptr(), m);
+            _xrstor64(a.ptr(), m);
+            _xsavec64(b.ptr(), m);
+        }
     }
 }

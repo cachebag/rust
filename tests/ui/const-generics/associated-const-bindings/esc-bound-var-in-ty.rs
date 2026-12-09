@@ -1,14 +1,15 @@
 // Detect and reject escaping late-bound generic params in
 // the type of assoc consts used in an equality bound.
 #![feature(
-    min_generic_const_args,
+    adt_const_params,
+    gca_min_const_items,
     unsized_const_params,
-    generic_const_parameter_types,
+    generic_const_parameter_types
 )]
 #![allow(incomplete_features)]
 
 trait Trait<'a> {
-    #[type_const]
+    #[rustc_always_gca]
     const K: &'a ();
 }
 

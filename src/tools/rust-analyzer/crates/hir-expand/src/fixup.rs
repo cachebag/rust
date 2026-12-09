@@ -14,11 +14,11 @@ use syntax::{
     match_ast,
 };
 use syntax_bridge::DocCommentDesugarMode;
-use triomphe::Arc;
+use thin_vec::ThinVec;
 use tt::{Spacing, TransformTtAction, transform_tt};
 
 use crate::{
-    span_map::SpanMapRef,
+    span_map::SpanMap,
     tt::{self, Ident, Leaf, Punct, TopSubtree},
 };
 
@@ -35,8 +35,7 @@ pub(crate) struct SyntaxFixups {
 /// This is the information needed to reverse the fixups.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SyntaxFixupUndoInfo {
-    // FIXME: ThinArc<[Subtree]>
-    original: Option<Arc<Box<[TopSubtree]>>>,
+    original: Option<ThinVec<TopSubtree>>,
 }
 
 impl SyntaxFixupUndoInfo {
@@ -51,7 +50,7 @@ const FIXUP_DUMMY_RANGE: TextRange = TextRange::empty(TextSize::new(0));
 const FIXUP_DUMMY_RANGE_END: TextSize = TextSize::new(!0);
 
 pub(crate) fn fixup_syntax(
-    span_map: SpanMapRef<'_>,
+    span_map: SpanMap<'_>,
     node: &SyntaxNode,
     call_site: Span,
     mode: DocCommentDesugarMode,
@@ -59,7 +58,7 @@ pub(crate) fn fixup_syntax(
     let mut append = FxHashMap::<SyntaxElement, _>::default();
     let mut remove = FxHashSet::<SyntaxElement>::default();
     let mut preorder = node.preorder();
-    let mut original = Vec::new();
+    let mut original = ThinVec::new();
     let dummy_range = FIXUP_DUMMY_RANGE;
     let fake_span = |range| {
         let span = span_map.span_for_range(range);
@@ -88,7 +87,7 @@ pub(crate) fn fixup_syntax(
                     anchor: SpanAnchor { ast_id: FIXUP_DUMMY_AST_ID, ..span.anchor },
                     ctx: span.ctx,
                 },
-                is_raw: tt::IdentIsRaw::No,
+                kind: tt::IdentKind::Normal,
             });
             append.insert(node.clone().into(), vec![replacement]);
             preorder.skip_subtree();
@@ -104,7 +103,7 @@ pub(crate) fn fixup_syntax(
                             Leaf::Ident(Ident {
                                 sym: sym::__ra_fixup,
                                 span: fake_span(node_range),
-                                is_raw: tt::IdentIsRaw::No
+                                kind: tt::IdentKind::Normal
                             }),
                         ]);
                     }
@@ -143,7 +142,7 @@ pub(crate) fn fixup_syntax(
                             Leaf::Ident(Ident {
                                 sym: sym::__ra_fixup,
                                 span: fake_span(node_range),
-                                is_raw: tt::IdentIsRaw::No
+                                kind: tt::IdentKind::Normal
                             }),
                         ]);
                     }
@@ -173,7 +172,7 @@ pub(crate) fn fixup_syntax(
                             Leaf::Ident(Ident {
                                 sym: sym::__ra_fixup,
                                 span: fake_span(node_range),
-                                is_raw: tt::IdentIsRaw::No
+                                kind: tt::IdentKind::Normal
                             }),
                         ]);
                     }
@@ -208,7 +207,6 @@ pub(crate) fn fixup_syntax(
                         ]);
                     }
                 },
-                // FIXME: foo::
                 ast::MatchExpr(it) => {
                     if it.expr().is_none() {
                         let match_token = match it.match_token() {
@@ -219,7 +217,7 @@ pub(crate) fn fixup_syntax(
                             Leaf::Ident(Ident {
                                 sym: sym::__ra_fixup,
                                 span: fake_span(node_range),
-                                is_raw: tt::IdentIsRaw::No
+                                kind: tt::IdentKind::Normal
                             }),
                         ]);
                     }
@@ -253,7 +251,7 @@ pub(crate) fn fixup_syntax(
                         Leaf::Ident(Ident {
                             sym,
                             span: fake_span(node_range),
-                            is_raw: tt::IdentIsRaw::No
+                            kind: tt::IdentKind::Normal
                         }),
                     );
 
@@ -286,7 +284,7 @@ pub(crate) fn fixup_syntax(
                                 Leaf::Ident(Ident {
                                     sym: sym::__ra_fixup,
                                     span: fake_span(node_range),
-                                    is_raw: tt::IdentIsRaw::No
+                                    kind: tt::IdentKind::Normal
                                 })
                             ]);
                         }
@@ -298,7 +296,7 @@ pub(crate) fn fixup_syntax(
                                 Leaf::Ident(Ident {
                                     sym: sym::__ra_fixup,
                                     span: fake_span(node_range),
-                                    is_raw: tt::IdentIsRaw::No
+                                    kind: tt::IdentKind::Normal
                                 })
                             ]);
                         }
@@ -309,7 +307,7 @@ pub(crate) fn fixup_syntax(
                             Leaf::Ident(Ident {
                                 sym: sym::__ra_fixup,
                                 span: fake_span(node_range),
-                                is_raw: tt::IdentIsRaw::No
+                                kind: tt::IdentKind::Normal
                             })
                         ]);
                     }
@@ -318,13 +316,12 @@ pub(crate) fn fixup_syntax(
             }
         }
     }
+    original.shrink_to_fit();
     let needs_fixups = !append.is_empty() || !original.is_empty();
     SyntaxFixups {
         append,
         remove,
-        undo_info: SyntaxFixupUndoInfo {
-            original: needs_fixups.then(|| Arc::new(original.into_boxed_slice())),
-        },
+        undo_info: SyntaxFixupUndoInfo { original: needs_fixups.then_some(original) },
     }
 }
 
@@ -341,12 +338,11 @@ fn has_error_to_handle(node: &SyntaxNode) -> bool {
 }
 
 pub(crate) fn reverse_fixups(tt: &mut TopSubtree, undo_info: &SyntaxFixupUndoInfo) {
-    let Some(undo_info) = undo_info.original.as_deref() else { return };
+    let Some(undo_info) = &undo_info.original else { return };
     let undo_info = &**undo_info;
     let top_subtree = tt.top_subtree();
     let open_span = top_subtree.delimiter.open;
     let close_span = top_subtree.delimiter.close;
-    #[allow(deprecated)]
     if never!(
         close_span.anchor.ast_id == FIXUP_DUMMY_AST_ID
             || open_span.anchor.ast_id == FIXUP_DUMMY_AST_ID
@@ -403,7 +399,6 @@ mod tests {
     use span::{Edition, EditionedFileId, FileId};
     use syntax::TextRange;
     use syntax_bridge::DocCommentDesugarMode;
-    use triomphe::Arc;
 
     use crate::{
         fixup::reverse_fixups,
@@ -423,9 +418,11 @@ mod tests {
     }
 
     fn check_subtree_eq(a: &tt::TopSubtree, b: &tt::TopSubtree) -> bool {
-        let a = a.view().as_token_trees().iter_flat_tokens();
-        let b = b.view().as_token_trees().iter_flat_tokens();
-        a.len() == b.len() && std::iter::zip(a, b).all(|(a, b)| check_tt_eq(&a, &b))
+        let a = a.view().as_token_trees();
+        let b = b.view().as_token_trees();
+        a.len() == b.len()
+            && std::iter::zip(a.iter_flat_tokens(), b.iter_flat_tokens())
+                .all(|(a, b)| check_tt_eq(&a, &b))
     }
 
     fn check_tt_eq(a: &tt::TokenTree, b: &tt::TokenTree) -> bool {
@@ -441,19 +438,19 @@ mod tests {
     #[track_caller]
     fn check(#[rust_analyzer::rust_fixture] ra_fixture: &str, mut expect: Expect) {
         let parsed = syntax::SourceFile::parse(ra_fixture, span::Edition::CURRENT);
-        let span_map = SpanMap::RealSpanMap(Arc::new(RealSpanMap::absolute(EditionedFileId::new(
+        let span_map = SpanMap::RealSpanMap(&RealSpanMap::absolute(EditionedFileId::new(
             FileId::from_raw(0),
             Edition::CURRENT,
-        ))));
+        )));
         let fixups = super::fixup_syntax(
-            span_map.as_ref(),
+            span_map,
             &parsed.syntax_node(),
             span_map.span_for_range(TextRange::empty(0.into())),
             DocCommentDesugarMode::Mbe,
         );
         let mut tt = syntax_bridge::syntax_node_to_token_tree_modified(
             &parsed.syntax_node(),
-            span_map.as_ref(),
+            span_map,
             fixups.append,
             fixups.remove,
             span_map.span_for_range(TextRange::empty(0.into())),
@@ -495,7 +492,7 @@ mod tests {
         // modulo token IDs and `Punct`s' spacing.
         let original_as_tt = syntax_bridge::syntax_node_to_token_tree(
             &parsed.syntax_node(),
-            span_map.as_ref(),
+            span_map,
             span_map.span_for_range(TextRange::empty(0.into())),
             DocCommentDesugarMode::Mbe,
         );

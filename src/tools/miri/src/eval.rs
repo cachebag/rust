@@ -6,20 +6,24 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::task::Poll;
-use std::{iter, thread};
+use std::{iter, mem, thread};
 
 use rustc_abi::ExternAbi;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
+use rustc_errors::FatalErrorMarker;
 use rustc_hir::def::Namespace;
-use rustc_hir::def_id::DefId;
+use rustc_hir::def_id::{DefId, LOCAL_CRATE};
+use rustc_hir_analysis::check::check_function_signature;
+use rustc_middle::middle::exported_symbols::ExportedSymbol;
+use rustc_middle::traits::{ObligationCause, ObligationCauseCode};
 use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv, LayoutCx};
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_session::config::EntryFnType;
 use rustc_target::spec::Os;
 
 use crate::concurrency::GenmcCtx;
-use crate::concurrency::thread::TlsAllocAction;
 use crate::diagnostics::report_leaks;
+use crate::helpers::is_no_core;
 use crate::shims::{global_ctor, tls};
 use crate::*;
 
@@ -29,10 +33,60 @@ pub enum MiriEntryFnType {
     Rustc(EntryFnType),
 }
 
-/// When the main thread would exit, we will yield to any other thread that is ready to execute.
+/// Finds the entry point Miri should execute.
+///
+/// Public because this is used by Priroda.
+pub fn entry_fn(tcx: TyCtxt<'_>) -> (DefId, MiriEntryFnType) {
+    if let Some((def_id, entry_type)) = tcx.entry_fn(()) {
+        return (def_id, MiriEntryFnType::Rustc(entry_type));
+    }
+    // Look for a symbol in the local crate named `miri_start`, and treat that as the entry point.
+    let sym = tcx.exported_non_generic_symbols(LOCAL_CRATE).iter().find_map(|(sym, _)| {
+        if sym.symbol_name_for_local_instance(tcx).name == "miri_start" { Some(sym) } else { None }
+    });
+    if let Some(ExportedSymbol::NonGeneric(id)) = sym {
+        let start_def_id = id.expect_local();
+        let start_span = tcx.def_span(start_def_id);
+
+        let expected_sig = ty::Binder::dummy(tcx.mk_fn_sig_safe_rust_abi(
+            [tcx.types.isize, Ty::new_imm_ptr(tcx, Ty::new_imm_ptr(tcx, tcx.types.u8))],
+            tcx.types.isize,
+        ));
+
+        let correct_func_sig = check_function_signature(
+            tcx,
+            ObligationCause::new(start_span, start_def_id, ObligationCauseCode::Misc),
+            *id,
+            expected_sig,
+        )
+        .is_ok();
+
+        if correct_func_sig {
+            (*id, MiriEntryFnType::MiriStart)
+        } else {
+            tcx.dcx().fatal(
+                "`miri_start` must have the following signature:\n\
+                fn miri_start(argc: isize, argv: *const *const u8) -> isize",
+            );
+        }
+    } else {
+        tcx.dcx().fatal(
+            "Miri can only run programs that have a main function.\n\
+            Alternatively, you can export a `miri_start` function:\n\
+            \n\
+            #[cfg(miri)]\n\
+            #[unsafe(no_mangle)]\n\
+            fn miri_start(argc: isize, argv: *const *const u8) -> isize {\
+            \n    // Call the actual start function that your project implements, based on your target's conventions.\n\
+            }"
+        );
+    }
+}
+
+/// When the program exits, we will yield to any other thread that is ready to execute.
 /// But we must only do that a finite number of times, or a background thread running `loop {}`
 /// will hang the program.
-const MAIN_THREAD_YIELDS_AT_SHUTDOWN: u32 = 256;
+const THREAD_YIELDS_AT_EXIT: u32 = 256;
 
 /// Configuration needed to spawn a Miri instance.
 #[derive(Clone)]
@@ -56,6 +110,8 @@ pub struct MiriConfig {
     pub set_env_vars: FxHashMap<String, String>,
     /// Command-line arguments passed to the interpreted program.
     pub args: Vec<String>,
+    /// The binary we pretend to be.
+    pub current_exe: Option<PathBuf>,
     /// The seed to use when non-determinism or randomness are required (e.g. ptr-to-int cast, `getrandom()`).
     pub seed: Option<u64>,
     /// The stacked borrows pointer ids to report about.
@@ -107,16 +163,16 @@ pub struct MiriConfig {
     pub address_reuse_cross_thread_rate: f64,
     /// Round Robin scheduling with no preemption.
     pub fixed_scheduling: bool,
-    /// Always prefer the intrinsic fallback body over the native Miri implementation.
-    pub force_intrinsic_fallback: bool,
     /// Whether floating-point operations can behave non-deterministically.
     pub float_nondet: bool,
     /// Whether floating-point operations can have a non-deterministic rounding error.
     pub float_rounding_error: FloatRoundingErrorMode,
-    /// Whether Miri artifically introduces short reads/writes on file descriptors.
+    /// Whether Miri artificially introduces short reads/writes on file descriptors.
     pub short_fd_operations: bool,
     /// A list of crates that are considered user-relevant.
     pub user_relevant_crates: Vec<String>,
+    /// Whether to error when encountering an unknown weak symbol, `dlsym`, or syscall.
+    pub error_on_unknown_optional_symbols: bool,
 }
 
 impl Default for MiriConfig {
@@ -131,6 +187,7 @@ impl Default for MiriConfig {
             forwarded_env_vars: vec![],
             set_env_vars: FxHashMap::default(),
             args: vec![],
+            current_exe: None,
             seed: None,
             tracked_pointer_tags: FxHashSet::default(),
             tracked_alloc_ids: FxHashSet::default(),
@@ -155,12 +212,97 @@ impl Default for MiriConfig {
             address_reuse_rate: 0.5,
             address_reuse_cross_thread_rate: 0.1,
             fixed_scheduling: false,
-            force_intrinsic_fallback: false,
             float_nondet: true,
             float_rounding_error: FloatRoundingErrorMode::Random,
             short_fd_operations: true,
             user_relevant_crates: vec![],
+            error_on_unknown_optional_symbols: false,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ExitType {
+    MainThreadFinish,
+    ExitCalled,
+}
+
+/// A state machine that's run when the program is exiting.
+#[derive(Debug)]
+pub struct ProgramExitHandler<'tcx> {
+    state: ProgramExitState<'tcx>,
+    exit_code: i32,
+    exit_type: ExitType,
+}
+#[derive(Debug)]
+enum ProgramExitState<'tcx> {
+    TlsDtors(tls::TlsDtorsState<'tcx>),
+    Yield { remaining: u32 },
+    Done,
+    Unreachable,
+}
+
+impl<'tcx> ProgramExitHandler<'tcx> {
+    pub fn new(exit_code: i32, exit_type: ExitType) -> Self {
+        Self {
+            state: ProgramExitState::TlsDtors(tls::TlsDtorsState::new_for_exit()),
+            exit_code,
+            exit_type,
+        }
+    }
+    pub fn on_stack_empty(&mut self, ecx: &mut MiriInterpCx<'tcx>) -> InterpResult<'tcx, Poll<()>> {
+        use ProgramExitState::*;
+        match &mut self.state {
+            TlsDtors(state) =>
+                match state.on_stack_empty(ecx)? {
+                    Poll::Pending => {} // just keep going
+                    Poll::Ready(()) => {
+                        if ecx.machine.data_race.as_genmc_ref().is_some() {
+                            // In GenMC mode, we don't yield at the end of the main thread. Instead,
+                            // the `GenmcCtx` will ensure that unfinished threads get a chance to
+                            // run at this point.
+                            self.state = Done;
+                        } else {
+                            // Give background threads a chance to finish by yielding the main
+                            // thread a couple of times.
+                            self.state = Yield { remaining: THREAD_YIELDS_AT_EXIT };
+                        }
+                    }
+                },
+            Yield { remaining } =>
+                match remaining.checked_sub(1) {
+                    None => self.state = Done,
+                    Some(new_remaining) => {
+                        *remaining = new_remaining;
+                        ecx.yield_active_thread();
+                    }
+                },
+            Done => {
+                // Terminate this thread in the scheduler.
+                ecx.terminate_active_thread(/* for_exit */ true)?;
+
+                // We cannot come back.
+                self.state = Unreachable;
+
+                // In GenMC mode, we do not immediately stop execution on exit.
+                if let Some(genmc_ctx) = ecx.machine.data_race.as_genmc_ref() {
+                    // If there's no error, execution will continue (on another thread).
+                    genmc_ctx.handle_exit(
+                        ecx.machine.threads.active_thread(),
+                        self.exit_code,
+                        self.exit_type,
+                    )?;
+                } else {
+                    // Stop interpreter loop.
+                    throw_machine_stop!(TerminationInfo::Exit {
+                        exit_code: self.exit_code,
+                        leak_check: matches!(self.exit_type, ExitType::MainThreadFinish),
+                    });
+                }
+            }
+            Unreachable => unreachable!(),
+        }
+        interp_ok(Poll::Pending)
     }
 }
 
@@ -177,93 +319,48 @@ enum MainThreadState<'tcx> {
         argv: ImmTy<'tcx>,
     },
     Running,
-    TlsDtors(tls::TlsDtorsState<'tcx>),
-    Yield {
-        remaining: u32,
-    },
-    Done,
+    Exiting(ProgramExitHandler<'tcx>),
 }
 
 impl<'tcx> MainThreadState<'tcx> {
     fn on_main_stack_empty(
         &mut self,
-        this: &mut MiriInterpCx<'tcx>,
+        ecx: &mut MiriInterpCx<'tcx>,
     ) -> InterpResult<'tcx, Poll<()>> {
         use MainThreadState::*;
         match self {
             GlobalCtors { ctor_state, entry_id, entry_type, argc, argv } => {
-                match ctor_state.on_stack_empty(this)? {
+                match ctor_state.on_stack_empty(ecx)? {
                     Poll::Pending => {} // just keep going
                     Poll::Ready(()) => {
-                        call_main(this, *entry_id, *entry_type, argc.clone(), argv.clone())?;
+                        call_main(ecx, *entry_id, *entry_type, argc.clone(), argv.clone())?;
                         *self = Running;
                     }
                 }
             }
             Running => {
-                *self = TlsDtors(Default::default());
-            }
-            TlsDtors(state) =>
-                match state.on_stack_empty(this)? {
-                    Poll::Pending => {} // just keep going
-                    Poll::Ready(()) => {
-                        if this.machine.data_race.as_genmc_ref().is_some() {
-                            // In GenMC mode, we don't yield at the end of the main thread.
-                            // Instead, the `GenmcCtx` will ensure that unfinished threads get a chance to run at this point.
-                            *self = Done;
-                        } else {
-                            // Give background threads a chance to finish by yielding the main thread a
-                            // couple of times -- but only if we would also preempt threads randomly.
-                            if this.machine.preemption_rate > 0.0 {
-                                // There is a non-zero chance they will yield back to us often enough to
-                                // make Miri terminate eventually.
-                                *self = Yield { remaining: MAIN_THREAD_YIELDS_AT_SHUTDOWN };
-                            } else {
-                                // The other threads did not get preempted, so no need to yield back to
-                                // them.
-                                *self = Done;
-                            }
-                        }
-                    }
-                },
-            Yield { remaining } =>
-                match remaining.checked_sub(1) {
-                    None => *self = Done,
-                    Some(new_remaining) => {
-                        *remaining = new_remaining;
-                        this.yield_active_thread();
-                    }
-                },
-            Done => {
-                // Figure out exit code.
-                let ret_place = this.machine.main_fn_ret_place.clone().unwrap();
-                let exit_code = this.read_target_isize(&ret_place)?;
-                // Rust uses `isize` but the underlying type of an exit code is `i32`.
-                // Do a saturating cast.
-                let exit_code = i32::try_from(exit_code).unwrap_or(if exit_code >= 0 {
-                    i32::MAX
-                } else {
-                    i32::MIN
-                });
-                // Deal with our thread-local memory. We do *not* want to actually free it, instead we consider TLS
-                // to be like a global `static`, so that all memory reached by it is considered to "not leak".
-                this.terminate_active_thread(TlsAllocAction::Leak)?;
+                // Main code is done, the program is exiting.
 
-                // In GenMC mode, we do not immediately stop execution on main thread exit.
-                if let Some(genmc_ctx) = this.machine.data_race.as_genmc_ref() {
-                    // If there's no error, execution will continue (on another thread).
-                    genmc_ctx.handle_exit(
-                        ThreadId::MAIN_THREAD,
-                        exit_code,
-                        crate::concurrency::ExitType::MainThreadFinish,
-                    )?;
-                } else {
-                    // Stop interpreter loop.
-                    throw_machine_stop!(TerminationInfo::Exit {
-                        code: exit_code,
-                        leak_check: true
-                    });
+                // This is like a call to `exit`. Ensure `exit` gets called at most once.
+                let old_exit = mem::replace(&mut ecx.machine.exit_called, true);
+                if old_exit {
+                    throw_ub_format!("`exit` called more than once");
                 }
+
+                // Figure out exit code.
+                let ret_place = ecx.machine.main_fn_ret_place.clone().unwrap();
+                let exit_code = ecx.read_target_isize(&ret_place)?;
+                // Rust uses `isize` but the underlying type of an exit code is `i32`.
+                let Ok(exit_code) = i32::try_from(exit_code) else {
+                    throw_ub_format!(
+                        "lang_start item return an exit code that does not fit into `i32`"
+                    );
+                };
+                *self = Exiting(ProgramExitHandler::new(exit_code, ExitType::MainThreadFinish));
+            }
+            Exiting(state) => {
+                // This is a sink state, we stay here forever.
+                return state.on_stack_empty(ecx);
             }
         }
         interp_ok(Poll::Pending)
@@ -288,14 +385,20 @@ pub fn create_ecx<'tcx>(
         MiriMachine::new(config, layout_cx, genmc_ctx),
     );
 
-    // Make sure we have MIR. We check MIR for some stable monomorphic function in libcore.
-    let sentinel =
-        helpers::try_resolve_path(tcx, &["core", "ascii", "escape_default"], Namespace::ValueNS);
-    if !matches!(sentinel, Some(s) if tcx.is_mir_available(s.def.def_id())) {
-        tcx.dcx().fatal(
-            "the current sysroot was built without `-Zalways-encode-mir`, or libcore seems missing.\n\
-            Note that directly invoking the `miri` binary is not supported; please use `cargo miri` instead."
+    // Make sure we have MIR. We check MIR for some stable monomorphic function in libcore. However,
+    // if the current crate is #![no_core] it's fine to be missing the usual items from libcore.
+    if !is_no_core(tcx) {
+        let sentinel = helpers::try_resolve_path(
+            tcx,
+            &["core", "ascii", "escape_default"],
+            Namespace::ValueNS,
         );
+        if !matches!(sentinel, Some(s) if tcx.is_mir_available(s.def.def_id())) {
+            tcx.dcx().fatal(
+                "the current sysroot was built without `-Zalways-encode-mir`, or libcore seems missing.\n\
+                Note that directly invoking the `miri` binary is not supported; please use `cargo miri` instead."
+            );
+        }
     }
 
     // Compute argc and argv from `config.args`.
@@ -303,7 +406,8 @@ pub fn create_ecx<'tcx>(
         ImmTy::from_int(i64::try_from(config.args.len()).unwrap(), ecx.machine.layouts.isize);
     let argv = {
         // Put each argument in memory, collect pointers.
-        let mut argvs = Vec::<Immediate<Provenance>>::with_capacity(config.args.len());
+        let mut argvs =
+            Vec::<Immediate<Provenance>>::with_capacity(config.args.len().strict_add(1));
         for arg in config.args.iter() {
             // Make space for `0` terminator.
             let size = u64::try_from(arg.len()).unwrap().strict_add(1);
@@ -314,6 +418,8 @@ pub fn create_ecx<'tcx>(
             ecx.mark_immutable(&arg_place);
             argvs.push(arg_place.to_ref(&ecx));
         }
+        // Add trailing null.
+        argvs.push(Immediate::Scalar(Scalar::null_ptr(&ecx)));
         // Make an array with all these pointers, in the Miri memory.
         let u8_ptr_type = Ty::new_imm_ptr(tcx, tcx.types.u8);
         let u8_ptr_ptr_type = Ty::new_imm_ptr(tcx, u8_ptr_type);
@@ -400,11 +506,13 @@ fn call_main<'tcx>(
     // Call start function.
     match entry_type {
         MiriEntryFnType::Rustc(EntryFnType::Main { .. }) => {
+            let entry_sig = tcx.fn_sig(entry_id).no_bound_vars().unwrap();
+            let main_ret_ty = entry_sig.output();
+            let main_ret_ty = main_ret_ty.no_bound_vars().unwrap();
+
             let start_id = tcx.lang_items().start_fn().unwrap_or_else(|| {
                 tcx.dcx().fatal("could not find start lang item");
             });
-            let main_ret_ty = tcx.fn_sig(entry_id).no_bound_vars().unwrap().output();
-            let main_ret_ty = main_ret_ty.no_bound_vars().unwrap();
             let start_instance = ty::Instance::try_resolve(
                 tcx,
                 ecx.typing_env(),
@@ -426,8 +534,7 @@ fn call_main<'tcx>(
                 &[
                     ImmTy::from_scalar(
                         Scalar::from_pointer(main_ptr, ecx),
-                        // FIXME use a proper fn ptr type
-                        ecx.machine.layouts.const_raw_ptr,
+                        ecx.layout_of(Ty::new_fn_ptr(tcx, entry_sig)).unwrap(),
                     ),
                     argc,
                     argv,
@@ -452,8 +559,8 @@ fn call_main<'tcx>(
 }
 
 /// Evaluates the entry function specified by `entry_id`.
-/// Returns `Some(return_code)` if program execution completed.
-/// Returns `None` if an evaluation error occurred.
+/// Returns `Ok(())` if program execution completed with exit code 0.
+/// Returns `Err(code)` if an evaluation error occurred or the program returned a non-0 exit code.
 pub fn eval_entry<'tcx>(
     tcx: TyCtxt<'tcx>,
     entry_id: DefId,
@@ -477,7 +584,11 @@ pub fn eval_entry<'tcx>(
     let res: thread::Result<InterpResult<'_, !>> =
         panic::catch_unwind(AssertUnwindSafe(|| ecx.run_threads()));
     let res = res.unwrap_or_else(|panic_payload| {
-        ecx.handle_ice();
+        // rustc "handles" some errors by unwinding with FatalErrorMarker
+        // (after emitting suitable diagnostics), so do not treat those as ICEs.
+        if !panic_payload.is::<FatalErrorMarker>() {
+            ecx.handle_ice();
+        }
         panic::resume_unwind(panic_payload)
     });
     // Obtain the result of the execution. This is always an `Err`, but that doesn't necessarily

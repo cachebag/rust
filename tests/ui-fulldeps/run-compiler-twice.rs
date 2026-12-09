@@ -18,7 +18,8 @@ extern crate rustc_span;
 use std::path::{Path, PathBuf};
 
 use rustc_interface::{Linker, interface};
-use rustc_session::config::{Input, Options, OutFileName, OutputType, OutputTypes, Sysroot};
+use rustc_session::config::{Input, Options, OutFileName, Sysroot};
+use rustc_session::output::{OutputType, OutputTypes};
 use rustc_span::FileName;
 
 fn main() {
@@ -64,24 +65,24 @@ fn compile(code: String, output: PathBuf, sysroot: Sysroot, linker: Option<&Path
         output_dir: None,
         ice_file: None,
         file_loader: None,
-        locale_resources: Vec::new(),
         lint_caps: Default::default(),
         psess_created: None,
-        hash_untracked_state: None,
+        track_state: None,
         register_lints: None,
         override_queries: None,
         extra_symbols: Vec::new(),
         make_codegen_backend: None,
-        registry: rustc_driver::diagnostics_registry(),
         using_internal_features: &rustc_driver::USING_INTERNAL_FEATURES,
     };
 
     interface::run_compiler(config, |compiler| {
         let krate = rustc_interface::passes::parse(&compiler.sess);
-        let linker = rustc_interface::create_and_enter_global_ctxt(&compiler, krate, |tcx| {
-            let _ = tcx.analysis(());
-            Linker::codegen_and_build_linker(tcx, &*compiler.codegen_backend)
-        });
-        linker.link(&compiler.sess, &*compiler.codegen_backend);
+        let (linker, incr_comp_session) =
+            rustc_interface::create_and_enter_global_ctxt(&compiler, krate, |tcx| {
+                let _ = rustc_interface::passes::full_analysis(tcx);
+                let metadata = rustc_interface::passes::finish_and_emit_metadata(tcx);
+                Linker::codegen_and_build_linker(tcx, &*compiler.codegen_backend, metadata)
+            });
+        linker.link(&compiler.sess, incr_comp_session, &*compiler.codegen_backend);
     });
 }

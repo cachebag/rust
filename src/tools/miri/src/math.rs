@@ -1,12 +1,71 @@
 use std::ops::Neg;
-use std::{f32, f64};
 
-use rand::Rng as _;
-use rustc_apfloat::Float;
-use rustc_apfloat::ieee::{DoubleS, IeeeFloat, Semantics, SingleS};
+use rand::RngExt;
+use rustc_apfloat::ieee::{DoubleS, HalfS, IeeeFloat, Semantics, SingleS};
+use rustc_apfloat::{Float, FloatConvert};
 use rustc_middle::ty::{self, FloatTy, ScalarInt};
 
 use crate::*;
+
+/// Convert a softfloat type to its corresponding hostfloat type.
+pub trait ToHost {
+    type HostFloat;
+    fn to_host(self) -> Self::HostFloat;
+}
+
+/// Convert a hostfloat type to its corresponding softfloat type.
+pub trait ToSoft {
+    type SoftFloat;
+    fn to_soft(self) -> Self::SoftFloat;
+}
+
+impl ToHost for rustc_apfloat::ieee::Double {
+    type HostFloat = f64;
+
+    fn to_host(self) -> Self::HostFloat {
+        f64::from_bits(self.to_bits().try_into().unwrap())
+    }
+}
+
+impl ToSoft for f64 {
+    type SoftFloat = rustc_apfloat::ieee::Double;
+
+    fn to_soft(self) -> Self::SoftFloat {
+        Float::from_bits(self.to_bits().into())
+    }
+}
+
+impl ToHost for rustc_apfloat::ieee::Single {
+    type HostFloat = f32;
+
+    fn to_host(self) -> Self::HostFloat {
+        f32::from_bits(self.to_bits().try_into().unwrap())
+    }
+}
+
+impl ToSoft for f32 {
+    type SoftFloat = rustc_apfloat::ieee::Single;
+
+    fn to_soft(self) -> Self::SoftFloat {
+        Float::from_bits(self.to_bits().into())
+    }
+}
+
+impl ToHost for rustc_apfloat::ieee::Half {
+    type HostFloat = f16;
+
+    fn to_host(self) -> Self::HostFloat {
+        f16::from_bits(self.to_bits().try_into().unwrap())
+    }
+}
+
+impl ToSoft for f16 {
+    type SoftFloat = rustc_apfloat::ieee::Half;
+
+    fn to_soft(self) -> Self::SoftFloat {
+        Float::from_bits(self.to_bits().into())
+    }
+}
 
 /// Disturbes a floating-point result by a relative error in the range (-2^scale, 2^scale).
 pub(crate) fn apply_random_float_error<F: rustc_apfloat::Float>(
@@ -108,8 +167,25 @@ pub(crate) fn apply_random_float_error_to_imm<'tcx>(
     interp_ok(ImmTy::from_scalar_int(res, val.layout))
 }
 
+/// Remove `f16`/`f32`/`f64`/`f128` suffix, if any.
+///
+/// Also strip trailing `f` (indicates "float"), with an exception for "erf" to avoid
+/// removing that `f`.
+fn strip_float_suffix(intrinsic_name: &str) -> &str {
+    let name = intrinsic_name
+        .strip_suffix("f16")
+        .or_else(|| intrinsic_name.strip_suffix("f32"))
+        .or_else(|| intrinsic_name.strip_suffix("f64"))
+        .or_else(|| intrinsic_name.strip_suffix("f128"))
+        .unwrap_or(intrinsic_name);
+
+    if name == "erf" { name } else { name.strip_suffix("f").unwrap_or(name) }
+}
+
 /// Given a floating-point operation and a floating-point value, clamps the result to the output
-/// range of the given operation according to the C standard, if any.
+/// range of the given operation according to the C standard ([C23 Section 7.12]), if any.
+///
+/// [C23 Section 7.12]: https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3220.pdf#section.7.12
 pub(crate) fn clamp_float_value<S: Semantics>(
     intrinsic_name: &str,
     val: IeeeFloat<S>,
@@ -123,61 +199,56 @@ where
     let pi = IeeeFloat::<S>::pi();
     let pi_over_2 = (pi / two).value;
 
-    match intrinsic_name {
+    match strip_float_suffix(intrinsic_name) {
         // sin, cos, tanh: [-1, 1]
-        #[rustfmt::skip]
-        | "sinf32"
-        | "sinf64"
-        | "cosf32"
-        | "cosf64"
-        | "tanhf"
-        | "tanh"
-         => val.clamp(one.neg(), one),
+        "sin" | "cos" | "tanh" => val.clamp(one.neg(), one),
 
         // exp: [0, +INF)
-        "expf32" | "exp2f32" | "expf64" | "exp2f64" => val.maximum(zero),
+        "exp" | "exp2" => val.maximum(zero),
 
         // cosh: [1, +INF)
-        "coshf" | "cosh" => val.maximum(one),
+        "cosh" => val.maximum(one),
 
         // acos: [0, π]
-        "acosf" | "acos" => val.clamp(zero, pi),
+        "acos" => val.clamp(zero, pi),
 
-        // asin: [-π, +π]
-        "asinf" | "asin" => val.clamp(pi.neg(), pi),
+        // asin: [-π/2, +π/2]
+        "asin" => val.clamp(pi_over_2.neg(), pi_over_2),
 
-        // atan: (-π/2, +π/2)
-        "atanf" | "atan" => val.clamp(pi_over_2.neg(), pi_over_2),
+        // atan: [-π/2, +π/2]
+        "atan" => val.clamp(pi_over_2.neg(), pi_over_2),
 
-        // erfc: (-1, 1)
-        "erff" | "erf" => val.clamp(one.neg(), one),
+        // erfc: [-1, 1]
+        "erf" => val.clamp(one.neg(), one),
 
-        // erfc: (0, 2)
-        "erfcf" | "erfc" => val.clamp(zero, two),
+        // erfc: [0, 2]
+        "erfc" => val.clamp(zero, two),
 
         // atan2(y, x): arctan(y/x) in [−π, +π]
-        "atan2f" | "atan2" => val.clamp(pi.neg(), pi),
+        "atan2" => val.clamp(pi.neg(), pi),
 
         _ => val,
     }
 }
 
 /// For the intrinsics:
-/// - sinf32, sinf64, sinhf, sinh
-/// - cosf32, cosf64, coshf, cosh
+/// - sin, sinhf, sinh
+/// - cos, coshf, cosh
 /// - tanhf, tanh, atanf, atan, atan2f, atan2
-/// - expf32, expf64, exp2f32, exp2f64
-/// - logf32, logf64, log2f32, log2f64, log10f32, log10f64
-/// - powf32, powf64
+/// - exp, exp2
+/// - log, log2, log10
+/// - powf
 /// - erff, erf, erfcf, erfc
 /// - hypotf, hypot
 ///
 /// # Return
 ///
 /// Returns `Some(output)` if the `intrinsic` results in a defined fixed `output` specified in the C standard
-/// (specifically, C23 annex F.10)  when given `args` as arguments. Outputs that are unaffected by a relative error
+/// (specifically, [C23 annex F.10])  when given `args` as arguments. Outputs that are unaffected by a relative error
 /// (such as INF and zero) are not handled here, they are assumed to be handled by the underlying
 /// implementation. Returns `None` if no specific value is guaranteed.
+///
+/// [C23 annex F.10]: https://www.open-std.org/jtc1/sc22/wg14/www/docs/n3220.pdf#section.13.10
 ///
 /// # Note
 ///
@@ -202,7 +273,7 @@ pub(crate) fn fixed_float_value<S: Semantics>(
 where
     IeeeFloat<S>: IeeeExt,
 {
-    let this = ecx.eval_context_mut();
+    let ecx = ecx.eval_context_mut();
     let one = IeeeFloat::<S>::one();
     let two = IeeeFloat::<S>::two();
     let three = IeeeFloat::<S>::three();
@@ -210,15 +281,7 @@ where
     let pi_over_2 = (pi / two).value;
     let pi_over_4 = (pi_over_2 / two).value;
 
-    // Remove `f32`/`f64` suffix, if any.
-    let name = intrinsic_name
-        .strip_suffix("f32")
-        .or_else(|| intrinsic_name.strip_suffix("f64"))
-        .unwrap_or(intrinsic_name);
-    // Also strip trailing `f` (indicates "float"), with an exception for "erf" to avoid
-    // removing that `f`.
-    let name = if name == "erf" { name } else { name.strip_suffix("f").unwrap_or(name) };
-    Some(match (name, args) {
+    Some(match (strip_float_suffix(intrinsic_name), args) {
         // cos(±0) and cosh(±0)= 1
         ("cos" | "cosh", [input]) if input.is_zero() => one,
 
@@ -241,10 +304,13 @@ where
         // `_hypot` is the Windows name for this.
         ("_hypot" | "hypot", [x, y]) if !x.is_nan() && y.is_zero() => x.abs(),
 
+        // atan2 has many cases, but NaNs are excluded from all of them. It's easiest
+        // to handle that upfront.
+        ("atan2", [x, y]) if x.is_nan() || y.is_nan() => return None,
+
         // atan2(±0,−0) = ±π.
         // atan2(±0, y) = ±π for y < 0.
-        // Must check for non NaN because `y.is_negative()` also applies to NaN.
-        ("atan2", [x, y]) if (x.is_zero() && (y.is_negative() && !y.is_nan())) => pi.copy_sign(*x),
+        ("atan2", [x, y]) if (x.is_zero() && y.is_negative()) => pi.copy_sign(*x),
 
         // atan2(±x,−∞) = ±π for finite x > 0.
         ("atan2", [x, y]) if (!x.is_zero() && !x.is_infinite()) && y.is_neg_infinity() =>
@@ -262,30 +328,29 @@ where
         ("atan2", [x, y]) if x.is_infinite() && y.is_pos_infinity() => pi_over_4.copy_sign(*x),
 
         // atan2(±∞, y) returns ±π/2 for finite y.
-        ("atan2", [x, y]) if x.is_infinite() && (!y.is_infinite() && !y.is_nan()) =>
-            pi_over_2.copy_sign(*x),
+        ("atan2", [x, y]) if x.is_infinite() && !y.is_infinite() => pi_over_2.copy_sign(*x),
 
         // (-1)^(±INF) = 1
         ("pow", [base, exp]) if *base == -one && exp.is_infinite() => one,
 
         // 1^y = 1 for any y, even a NaN
         ("pow", [base, exp]) if *base == one => {
-            let rng = this.machine.rng.get_mut();
+            let rng = ecx.machine.rng.get_mut();
             // SNaN exponents get special treatment: they might return 1, or a NaN.
             // This is non-deterministic because LLVM can treat SNaN as QNaN, and because
             // implementation behavior differs between glibc and musl.
-            let return_nan = exp.is_signaling() && this.machine.float_nondet && rng.random();
-            if return_nan { this.generate_nan(args) } else { one }
+            let return_nan = exp.is_signaling() && ecx.machine.float_nondet && rng.random();
+            if return_nan { ecx.generate_nan(args) } else { one }
         }
 
         // x^(±0) = 1 for any x, even a NaN
         ("pow", [base, exp]) if exp.is_zero() => {
-            let rng = this.machine.rng.get_mut();
+            let rng = ecx.machine.rng.get_mut();
             // SNaN bases get special treatment: they might return 1, or a NaN.
             // This is non-deterministic because LLVM can treat SNaN as QNaN, and because
             // implementation behavior differs between glibc and musl.
-            let return_nan = base.is_signaling() && this.machine.float_nondet && rng.random();
-            if return_nan { this.generate_nan(args) } else { one }
+            let return_nan = base.is_signaling() && ecx.machine.float_nondet && rng.random();
+            if return_nan { ecx.generate_nan(args) } else { one }
         }
 
         // There are a lot of cases for fixed outputs according to the C Standard, but these are
@@ -400,6 +465,129 @@ pub(crate) fn sqrt<F: Float>(x: F) -> F {
     }
 }
 
+pub fn sqrt_op<'tcx, F: Float + FloatConvert<F> + Into<Scalar>>(
+    ecx: &mut MiriInterpCx<'tcx>,
+    f: &OpTy<'tcx>,
+    dest: &PlaceTy<'tcx>,
+) -> InterpResult<'tcx> {
+    let f: F = ecx.read_scalar(f)?.to_float()?;
+    // Sqrt is specified to be fully precise.
+    let res = math::sqrt(f);
+    let res = ecx.adjust_nan(res, &[f]);
+    ecx.write_scalar(res, dest)
+}
+
+pub trait HostFloatOperation {
+    fn host_sin(self) -> Self;
+    fn host_cos(self) -> Self;
+    fn host_exp(self) -> Self;
+    fn host_exp2(self) -> Self;
+    fn host_log(self) -> Self;
+    fn host_log10(self) -> Self;
+    fn host_log2(self) -> Self;
+    fn host_powf(self, y: Self) -> Self;
+    fn host_powi(self, y: i32) -> Self;
+}
+
+macro_rules! impl_float_host_operations {
+    ($ty:ty) => {
+        impl HostFloatOperation for $ty {
+            fn host_sin(self) -> Self {
+                self.to_host().sin().to_soft()
+            }
+            fn host_cos(self) -> Self {
+                self.to_host().cos().to_soft()
+            }
+            fn host_exp(self) -> Self {
+                self.to_host().exp().to_soft()
+            }
+            fn host_exp2(self) -> Self {
+                self.to_host().exp2().to_soft()
+            }
+            fn host_log(self) -> Self {
+                self.to_host().ln().to_soft()
+            }
+            fn host_log10(self) -> Self {
+                self.to_host().log10().to_soft()
+            }
+            fn host_log2(self) -> Self {
+                self.to_host().log2().to_soft()
+            }
+            fn host_powf(self, y: Self) -> Self {
+                self.to_host().powf(y.to_host()).to_soft()
+            }
+            fn host_powi(self, y: i32) -> Self {
+                self.to_host().powi(y).to_soft()
+            }
+        }
+    };
+}
+
+impl_float_host_operations!(IeeeFloat<HalfS>);
+impl_float_host_operations!(IeeeFloat<SingleS>);
+impl_float_host_operations!(IeeeFloat<DoubleS>);
+
+#[derive(Debug, Clone, Copy)]
+pub enum HostUnaryFloatOp {
+    Sin,
+    Cos,
+    Exp,
+    Exp2,
+    Log,
+    Log10,
+    Log2,
+}
+
+pub fn host_unary_float_op<'tcx, S: Semantics>(
+    ecx: &mut MiriInterpCx<'tcx>,
+    f: &OpTy<'tcx>,
+    op: HostUnaryFloatOp,
+    dest: &PlaceTy<'tcx>,
+) -> InterpResult<'tcx>
+where
+    IeeeFloat<S>: HostFloatOperation + IeeeExt + Float + Into<Scalar>,
+{
+    use HostFloatOperation;
+
+    let f: IeeeFloat<S> = ecx.read_scalar(f)?.to_float()?;
+
+    // The fixed-value and clamping functions need the name as a string.
+    let name = match op {
+        HostUnaryFloatOp::Sin => "sin",
+        HostUnaryFloatOp::Cos => "cos",
+        HostUnaryFloatOp::Exp => "exp",
+        HostUnaryFloatOp::Exp2 => "exp2",
+        HostUnaryFloatOp::Log => "log",
+        HostUnaryFloatOp::Log10 => "log10",
+        HostUnaryFloatOp::Log2 => "log2",
+    };
+    let res = math::fixed_float_value(ecx, name, &[f]).unwrap_or_else(|| {
+        // Using host floats (but it's fine, these operations do not have
+        // guaranteed precision).
+        let res = match op {
+            HostUnaryFloatOp::Sin => f.host_sin(),
+            HostUnaryFloatOp::Cos => f.host_cos(),
+            HostUnaryFloatOp::Exp => f.host_exp(),
+            HostUnaryFloatOp::Exp2 => f.host_exp2(),
+            HostUnaryFloatOp::Log => f.host_log(),
+            HostUnaryFloatOp::Log10 => f.host_log10(),
+            HostUnaryFloatOp::Log2 => f.host_log2(),
+        };
+
+        // Apply a relative error of 4ULP to introduce some non-determinism
+        // simulating imprecise implementations and optimizations.
+        let res = math::apply_random_float_error_ulp(ecx, res, 4);
+
+        // Clamp the result to the guaranteed range of this function according to the C standard,
+        // if any.
+        math::clamp_float_value(name, res)
+    });
+
+    let res = ecx.adjust_nan(res, &[f]);
+    ecx.write_scalar(res, dest)?;
+    interp_ok(())
+}
+
 /// Extend functionality of `rustc_apfloat` softfloats for IEEE float types.
 pub trait IeeeExt: rustc_apfloat::Float {
     // Some values we use:
@@ -433,12 +621,13 @@ macro_rules! impl_ieee_pi {
             #[inline]
             fn pi() -> Self {
                 // We take the value from the standard library as the most reasonable source for an exact π here.
-                Self::from_bits($float_ty::consts::PI.to_bits().into())
+                Self::from_bits(core::$float_ty::consts::PI.to_bits().into())
             }
         }
     };
 }
 
+impl_ieee_pi!(f16, HalfS);
 impl_ieee_pi!(f32, SingleS);
 impl_ieee_pi!(f64, DoubleS);
 

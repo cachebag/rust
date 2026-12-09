@@ -2,15 +2,14 @@ use std::num::Saturating;
 
 use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_then;
-use clippy_utils::is_from_proc_macro;
 use clippy_utils::macros::macro_backtrace;
 use clippy_utils::source::snippet;
+use clippy_utils::{is_from_proc_macro, sym};
 use rustc_hir::{Expr, ExprKind, Item, ItemKind, Node};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty;
-use rustc_middle::ty::layout::LayoutOf;
-use rustc_session::impl_lint_pass;
-use rustc_span::{Span, sym};
+use rustc_middle::ty::layout::LayoutOf as _;
+use rustc_span::Span;
 
 declare_clippy_lint! {
     /// ### What it does
@@ -28,6 +27,8 @@ declare_clippy_lint! {
     pedantic,
     "allocating large arrays on stack may cause stack overflow"
 }
+
+impl_lint_pass!(LargeStackArrays => [LARGE_STACK_ARRAYS]);
 
 pub struct LargeStackArrays {
     maximum_allowed_size: u64,
@@ -61,8 +62,6 @@ impl LargeStackArrays {
     }
 }
 
-impl_lint_pass!(LargeStackArrays => [LARGE_STACK_ARRAYS]);
-
 impl<'tcx> LateLintPass<'tcx> for LargeStackArrays {
     fn check_item(&mut self, _: &LateContext<'tcx>, item: &'tcx Item<'tcx>) {
         if matches!(item.kind, ItemKind::Static(..) | ItemKind::Const(..)) {
@@ -82,7 +81,7 @@ impl<'tcx> LateLintPass<'tcx> for LargeStackArrays {
             && !self.is_from_vec_macro(cx, expr.span)
             && let ty::Array(element_type, cst) = cx.typeck_results().expr_ty(expr).kind()
             && let Some(element_count) = cst.try_to_target_usize(cx.tcx)
-            && let Ok(element_size) = cx.layout_of(*element_type).map(|l| l.size.bytes())
+            && let Ok(element_size) = cx.layout_of(element_type).map(|l| l.size.bytes())
             && !cx.tcx.hir_parent_iter(expr.hir_id).any(|(_, node)| {
                 matches!(
                     node,

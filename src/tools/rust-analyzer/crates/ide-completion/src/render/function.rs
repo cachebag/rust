@@ -27,7 +27,7 @@ enum FuncKind<'ctx> {
 }
 
 pub(crate) fn render_fn(
-    ctx: RenderContext<'_>,
+    ctx: RenderContext<'_, '_>,
     path_ctx: &PathCompletionCtx<'_>,
     local_name: Option<hir::Name>,
     func: hir::Function,
@@ -37,7 +37,7 @@ pub(crate) fn render_fn(
 }
 
 pub(crate) fn render_method(
-    ctx: RenderContext<'_>,
+    ctx: RenderContext<'_, '_>,
     dot_access: &DotAccess<'_>,
     receiver: Option<SmolStr>,
     local_name: Option<hir::Name>,
@@ -48,7 +48,7 @@ pub(crate) fn render_method(
 }
 
 fn render(
-    ctx @ RenderContext { completion, .. }: RenderContext<'_>,
+    ctx @ RenderContext { completion, .. }: RenderContext<'_, '_>,
     local_name: Option<hir::Name>,
     func: hir::Function,
     func_kind: FuncKind<'_>,
@@ -76,7 +76,7 @@ fn render(
         completion.edition,
     );
 
-    let ret_type = func.ret_type(db);
+    let ret_type = ctx.completion.rebase_ty(&func.ret_type(db));
     let assoc_item = func.as_assoc_item(db);
 
     let trait_info =
@@ -101,12 +101,13 @@ fn render(
         }
         _ => (false, false, None),
     };
-    let complete_call_parens = cap
-        .filter(|_| !has_call_parens)
-        .and_then(|cap| Some((cap, params(ctx.completion, func, &func_kind, has_dot_receiver)?)));
+    let complete_call_parens = cap.filter(|_| !has_call_parens).and_then(|cap| {
+        Some((cap, params(ctx.completion, func, &func_kind, has_dot_receiver, &ret_type)?))
+    });
 
     let function = assoc_item
         .and_then(|assoc_item| assoc_item.implementing_ty(db))
+        .map(|self_type| ctx.completion.rebase_ty(&self_type))
         .map(|self_type| compute_return_type_match(db, &ctx, self_type, &ret_type))
         .map(|return_type| CompletionRelevanceFn {
             has_params: has_self_param || func.num_params(db) > 0,
@@ -118,9 +119,9 @@ fn render(
         type_match: if has_call_parens || complete_call_parens.is_some() {
             compute_type_match(completion, &ret_type)
         } else {
-            compute_type_match(completion, &func.ty(db))
+            compute_type_match(completion, &ctx.completion.rebase_ty(&func.ty(db)))
         },
-        exact_name_match: compute_exact_name_match(completion, &call),
+        exact_name_match: compute_exact_name_match(completion, name.as_str()),
         function,
         trait_: trait_info,
         is_skipping_completion: matches!(func_kind, FuncKind::Method(_, Some(_))),
@@ -132,10 +133,10 @@ fn render(
             super::path_ref_match(completion, path_ctx, &ret_type, &mut item);
         }
         FuncKind::Method(DotAccess { receiver: Some(receiver), .. }, _) => {
-            if let Some(original_expr) = completion.sema.original_ast_node(receiver.clone())
+            if let Some(original_expr) = completion.sema.original_range_opt(receiver.syntax())
                 && let Some(ref_mode) = compute_ref_match(completion, &ret_type)
             {
-                item.ref_match(ref_mode, original_expr.syntax().text_range().start());
+                item.ref_match(ref_mode, original_expr.range.start());
             }
         }
         _ => (),
@@ -147,7 +148,7 @@ fn render(
         detail(ctx.completion, func)
     };
     item.set_documentation(ctx.docs(func))
-        .set_deprecated(ctx.is_deprecated(func) || ctx.is_deprecated_assoc_item(func))
+        .set_deprecated(ctx.is_deprecated(func, func.as_assoc_item(db)))
         .detail(detail)
         .lookup_by(name.as_str().to_smolstr());
 
@@ -161,6 +162,7 @@ fn render(
             self_param,
             params,
             &ret_type,
+            func,
         );
     }
 
@@ -183,7 +185,7 @@ fn render(
 
 fn compute_return_type_match(
     db: &dyn HirDatabase,
-    ctx: &RenderContext<'_>,
+    ctx: &RenderContext<'_, '_>,
     self_type: hir::Type<'_>,
     ret_type: &hir::Type<'_>,
 ) -> CompletionRelevanceReturnType {
@@ -210,18 +212,30 @@ fn compute_return_type_match(
 
 pub(super) fn add_call_parens<'b>(
     builder: &'b mut Builder,
-    ctx: &CompletionContext<'_>,
+    ctx: &CompletionContext<'_, '_>,
     cap: SnippetCap,
     name: SmolStr,
     escaped_name: SmolStr,
     self_param: Option<hir::SelfParam>,
     params: Vec<hir::Param<'_>>,
     ret_type: &hir::Type<'_>,
+    func: hir::Function,
 ) -> &'b mut Builder {
     cov_mark::hit!(inserts_parens_for_function_calls);
 
     let (mut snippet, label_suffix) = if self_param.is_none() && params.is_empty() {
-        (format!("{escaped_name}()$0"), "()")
+        let snippet = if ctx.config.enable_turbofish
+            && let gen_params = hir::GenericDef::Function(func).type_or_const_params(ctx.db)
+            && gen_params.iter().any(|it| it.as_type_param(ctx.db).is_some())
+            && !ret_type.contains_unknown()
+        {
+            // Return type not contained any generic param, so can't infer param
+            // `fn size_of<T>() -> usize` -> `size_of::<$1>()$0`
+            format!("{escaped_name}::<$1>()$0")
+        } else {
+            format!("{escaped_name}()$0")
+        };
+        (snippet, "()")
     } else {
         builder.trigger_call_info();
         let snippet = if let Some(CallableSnippets::FillArguments) = ctx.config.callable {
@@ -232,7 +246,11 @@ pub(super) fn add_call_parens<'b>(
                         Some(n) => {
                             let smol_str = n.display_no_db(ctx.edition).to_smolstr();
                             let text = smol_str.as_str().trim_start_matches('_');
-                            let ref_ = ref_of_param(ctx, text, param.ty());
+                            let ref_ = ref_of_param(
+                                ctx,
+                                text,
+                                &param.ty().instantiate_with_errors(ctx.db),
+                            );
                             f(&format_args!("${{{}:{ref_}{text}}}", index + offset))
                         }
                         None => {
@@ -286,22 +304,24 @@ pub(super) fn add_call_parens<'b>(
     builder.label(SmolStr::from_iter([&name, label_suffix])).insert_snippet(cap, snippet)
 }
 
-fn ref_of_param(ctx: &CompletionContext<'_>, arg: &str, ty: &hir::Type<'_>) -> &'static str {
-    if let Some(derefed_ty) = ty.remove_ref() {
+fn ref_of_param(ctx: &CompletionContext<'_, '_>, arg: &str, ty: &hir::Type<'_>) -> &'static str {
+    if let Some((_, mutability)) = ty.as_reference() {
+        let ref_prefix = if mutability.is_mut() { "&mut " } else { "&" };
+
         for (name, local) in ctx.locals.iter().sorted_by_key(|&(k, _)| k.clone()) {
             if name.as_str() == arg {
-                return if local.ty(ctx.db) == derefed_ty {
-                    if ty.is_mutable_reference() { "&mut " } else { "&" }
-                } else {
-                    ""
-                };
+                let local_ty = local.ty(ctx.db);
+                let added_ref = local_ty.add_reference(ctx.db, mutability);
+                let needs_ref =
+                    !local_ty.could_coerce_to(ctx.db, ty) && added_ref.could_coerce_to(ctx.db, ty);
+                return if needs_ref { ref_prefix } else { "" };
             }
         }
     }
     ""
 }
 
-fn detail(ctx: &CompletionContext<'_>, func: hir::Function) -> String {
+fn detail(ctx: &CompletionContext<'_, '_>, func: hir::Function) -> String {
     let mut ret_ty = func.ret_type(ctx.db);
     let mut detail = String::new();
 
@@ -327,12 +347,12 @@ fn detail(ctx: &CompletionContext<'_>, func: hir::Function) -> String {
     detail
 }
 
-fn detail_full(ctx: &CompletionContext<'_>, func: hir::Function) -> String {
+fn detail_full(ctx: &CompletionContext<'_, '_>, func: hir::Function) -> String {
     let signature = format!("{}", func.display(ctx.db, ctx.display_target));
     let mut detail = String::with_capacity(signature.len());
 
     for segment in signature.split_whitespace() {
-        if !detail.is_empty() {
+        if !detail.is_empty() && !detail.ends_with('(') && !segment.starts_with(')') {
             detail.push(' ');
         }
 
@@ -342,7 +362,7 @@ fn detail_full(ctx: &CompletionContext<'_>, func: hir::Function) -> String {
     detail
 }
 
-fn params_display(ctx: &CompletionContext<'_>, detail: &mut String, func: hir::Function) {
+fn params_display(ctx: &CompletionContext<'_, '_>, detail: &mut String, func: hir::Function) {
     if let Some(self_param) = func.self_param(ctx.db) {
         format_to!(detail, "{}", self_param.display(ctx.db, ctx.display_target));
         let assoc_fn_params = func.assoc_fn_params(ctx.db);
@@ -368,20 +388,32 @@ fn params_display(ctx: &CompletionContext<'_>, detail: &mut String, func: hir::F
 }
 
 fn params<'db>(
-    ctx: &CompletionContext<'db>,
+    ctx: &CompletionContext<'_, 'db>,
     func: hir::Function,
     func_kind: &FuncKind<'_>,
     has_dot_receiver: bool,
+    ret_type: &hir::Type<'_>,
 ) -> Option<(Option<hir::SelfParam>, Vec<hir::Param<'db>>)> {
     ctx.config.callable.as_ref()?;
 
     // Don't add parentheses if the expected type is a function reference with the same signature.
-    if let Some(expected) = ctx.expected_type.as_ref().filter(|e| e.is_fn())
+    if let Some(expected) = ctx.expected.ty.as_ref().filter(|e| e.is_fn())
         && let Some(expected) = expected.as_callable(ctx.db)
         && let Some(completed) = func.ty(ctx.db).as_callable(ctx.db)
         && expected.sig() == completed.sig()
     {
         cov_mark::hit!(no_call_parens_if_fn_ptr_needed);
+        return None;
+    }
+    // Handle generic signature, do not use FnSig::eq
+    if ctx.expected.ty.as_ref().is_none_or(|it| it.is_unknown()) // only process generic expected
+        && let Some(expected) = &ctx.expected.func
+        && let Some(completed) = func.ty(ctx.db).as_callable(ctx.db)
+        && expected.n_params() == completed.n_params()
+        && ctx.rebase_ty(&expected.return_type(ctx.db)).could_unify_with(ctx.db, ret_type)
+        && !completed.return_type(ctx.db).impls_fnonce(ctx.db)
+    {
+        cov_mark::hit!(no_call_parens_if_ty_with_fn_bounds);
         return None;
     }
 
@@ -472,7 +504,7 @@ fn bar(s: &S) {
             r#"
 struct S {}
 impl S {
-    fn foo(&self, x: i32) {
+    fn foo(&self, x: i32, y: &i32) {
         $0
     }
 }
@@ -480,8 +512,8 @@ impl S {
             r#"
 struct S {}
 impl S {
-    fn foo(&self, x: i32) {
-        self.foo(${1:x});$0
+    fn foo(&self, x: i32, y: &i32) {
+        self.foo(${1:x}, ${2:y});$0
     }
 }
 "#,
@@ -558,6 +590,24 @@ struct Foo {}
 fn ref_arg(x: &Foo) {}
 fn main() {
     let x = Foo {};
+    ref_arg(${1:&x});$0
+}
+"#,
+        );
+        check_edit(
+            "ref_arg",
+            r#"
+//- minicore: coerce_unsized
+fn ref_arg(x: &[i32]) {}
+fn main() {
+    let x = [2];
+    ref_ar$0
+}
+"#,
+            r#"
+fn ref_arg(x: &[i32]) {}
+fn main() {
+    let x = [2];
     ref_arg(${1:&x});$0
 }
 "#,
@@ -678,7 +728,7 @@ fn main() {
     fn complete_fn_param() {
         // has mut kw
         check_edit(
-            "mut bar: u32",
+            "bar: u32",
             r#"
 fn f(foo: (), mut bar: u32) {}
 fn g(foo: (), mut ba$0)
@@ -689,9 +739,34 @@ fn g(foo: (), mut bar: u32)
 "#,
         );
 
-        // has type param
+        // has unmatched mut kw
+        check_edit(
+            "bar: u32",
+            r#"
+fn f(foo: (), bar: u32) {}
+fn g(foo: (), mut ba$0)
+"#,
+            r#"
+fn f(foo: (), bar: u32) {}
+fn g(foo: (), mut bar: u32)
+"#,
+        );
+
         check_edit(
             "mut bar: u32",
+            r#"
+fn f(foo: (), mut bar: u32) {}
+fn g(foo: (), ba$0)
+"#,
+            r#"
+fn f(foo: (), mut bar: u32) {}
+fn g(foo: (), mut bar: u32)
+"#,
+        );
+
+        // has type param
+        check_edit(
+            "bar: u32",
             r#"
 fn g(foo: (), mut ba$0: u32)
 fn f(foo: (), mut bar: u32) {}
@@ -707,7 +782,7 @@ fn f(foo: (), mut bar: u32) {}
     fn complete_fn_mut_param_add_comma() {
         // add leading and trailing comma
         check_edit(
-            ", mut bar: u32,",
+            "bar: u32",
             r#"
 fn f(foo: (), mut bar: u32) {}
 fn g(foo: ()mut ba$0 baz: ())
@@ -746,7 +821,7 @@ fn g(foo: (), #[baz = "qux"] mut bar: u32)
         );
 
         check_edit(
-            r#", #[baz = "qux"] mut bar: u32"#,
+            r#"#[baz = "qux"] mut bar: u32"#,
             r#"
 fn f(foo: (), #[baz = "qux"] mut bar: u32) {}
 fn g(foo: ()#[baz = "qux"] mut ba$0)
@@ -904,6 +979,158 @@ fn foo() {}
 fn baz(_: impl FnOnce()) {}
 fn bar() {
     baz(foo()$0);
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn no_semicolon_in_array() {
+        check_edit(
+            r#"foo"#,
+            r#"
+fn foo() {}
+fn bar() {
+    let _ = [fo$0];
+}
+"#,
+            r#"
+fn foo() {}
+fn bar() {
+    let _ = [foo()$0];
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn no_semicolon_in_match() {
+        check_edit(
+            r#"foo"#,
+            r#"
+fn foo() {}
+fn bar() {
+    match fo$0 {}
+}
+"#,
+            r#"
+fn foo() {}
+fn bar() {
+    match foo()$0 {}
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn turbofish() {
+        check_edit(
+            "size_of",
+            r#"
+//- minicore: size_of
+fn main() {
+    si$0
+}
+"#,
+            r#"
+fn main() {
+    size_of::<$1>()$0
+}
+"#,
+        );
+        check_edit_with_config(
+            CompletionConfig { enable_turbofish: false, ..TEST_CONFIG },
+            "size_of",
+            r#"
+//- minicore: size_of
+fn main() {
+    si$0
+}
+"#,
+            r#"
+fn main() {
+    size_of()$0
+}
+"#,
+        );
+        check_edit(
+            "new",
+            r#"
+struct Layout;
+impl Layout {
+    pub const fn new<T>() -> Self {
+        Self
+    }
+}
+fn main() {
+    Layout::$0
+}
+"#,
+            r#"
+struct Layout;
+impl Layout {
+    pub const fn new<T>() -> Self {
+        Self
+    }
+}
+fn main() {
+    Layout::new::<$1>()$0
+}
+"#,
+        );
+        check_edit(
+            "handle",
+            r#"
+//- minicore: result
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<(), E> {
+    }
+}
+fn main() {
+    State.$0
+}
+"#,
+            r#"
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<(), E> {
+    }
+}
+fn main() {
+    State.handle::<$1>()$0
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn no_turbofish() {
+        check_edit(
+            "handle",
+            r#"
+//- minicore: result
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<T, E> {
+    }
+}
+fn main() {
+    State.$0
+}
+"#,
+            r#"
+struct State;
+enum E { E }
+impl State {
+    fn handle<T>(&mut self) -> Result<T, E> {
+    }
+}
+fn main() {
+    State.handle()$0
 }
 "#,
         );

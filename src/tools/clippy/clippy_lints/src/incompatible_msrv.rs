@@ -2,12 +2,11 @@ use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::msrvs::Msrv;
 use clippy_utils::{is_in_const_context, is_in_test, sym};
+use rustc_attr_ir::{RustcVersion, StabilityLevel, StableSince, find_attr};
 use rustc_data_structures::fx::FxHashMap;
-use rustc_hir::attrs::AttributeKind;
-use rustc_hir::{self as hir, AmbigArg, Expr, ExprKind, HirId, RustcVersion, StabilityLevel, StableSince, find_attr};
-use rustc_lint::{LateContext, LateLintPass};
+use rustc_hir::{self as hir, AmbigArg, Expr, ExprKind, HirId};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 use rustc_middle::ty::{self, TyCtxt};
-use rustc_session::impl_lint_pass;
 use rustc_span::def_id::{CrateNum, DefId};
 use rustc_span::{ExpnKind, Span};
 
@@ -72,6 +71,8 @@ declare_clippy_lint! {
     "ensures that all items used in the crate are available for the current MSRV"
 }
 
+impl_lint_pass!(IncompatibleMsrv => [INCOMPATIBLE_MSRV]);
+
 #[derive(Clone, Copy)]
 enum Availability {
     FeatureEnabled,
@@ -114,12 +115,10 @@ pub struct IncompatibleMsrv {
     called_path: Option<HirId>,
 }
 
-impl_lint_pass!(IncompatibleMsrv => [INCOMPATIBLE_MSRV]);
-
 impl IncompatibleMsrv {
     pub fn new(tcx: TyCtxt<'_>, conf: &'static Conf) -> Self {
         Self {
-            msrv: conf.msrv,
+            msrv: conf.msrv.into(),
             availability_cache: FxHashMap::default(),
             check_in_tests: conf.check_incompatible_msrv_in_tests,
             std_crates: StdCrates::new(tcx),
@@ -184,7 +183,7 @@ impl IncompatibleMsrv {
             match expn.kind {
                 // FIXME(@Jarcho): Check that the actual desugaring or std macro is supported by the
                 // current MSRV. Note that nested expansions need to be handled as well.
-                ExpnKind::AstPass(_) | ExpnKind::Desugaring(_) => return,
+                ExpnKind::AstPass(_) | ExpnKind::Desugaring(..) => return,
                 ExpnKind::Macro(..) if expn.macro_def_id.is_some_and(|did| self.std_crates.contains(did.krate)) => {
                     return;
                 },
@@ -194,10 +193,11 @@ impl IncompatibleMsrv {
             }
         }
 
-        if (self.check_in_tests || !is_in_test(cx.tcx, node))
-            && let Some(current) = self.msrv.current(cx)
+        // Check `is_in_test` last as it walks the HIR parent chain.
+        if let Some(current) = self.msrv.current(cx)
             && let Availability::Since(version) = self.get_def_id_availability(cx.tcx, def_id, needs_const)
             && version > current
+            && (self.check_in_tests || !is_in_test(cx.tcx, node))
         {
             span_lint_and_then(
                 cx,
@@ -230,7 +230,7 @@ impl<'tcx> LateLintPass<'tcx> for IncompatibleMsrv {
                 let needs_const = is_in_const_context(cx);
                 let def_id = if let Some(def_id) = cx.qpath_res(&qpath, callee.hir_id).opt_def_id() {
                     def_id
-                } else if needs_const && let ty::FnDef(def_id, _) = *cx.typeck_results().expr_ty(callee).kind() {
+                } else if needs_const && let ty::FnDef(def_id, _) = cx.typeck_results().expr_ty(callee).kind() {
                     // Edge case where a function is first assigned then called.
                     // We previously would have warned for the non-const MSRV, when
                     // checking the path, but now that it's called the const MSRV
@@ -268,10 +268,7 @@ impl<'tcx> LateLintPass<'tcx> for IncompatibleMsrv {
 /// Heuristic checking if the node `hir_id` is under a `#[cfg()]` or `#[cfg_attr()]`
 /// attribute.
 fn is_under_cfg_attribute(cx: &LateContext<'_>, hir_id: HirId) -> bool {
-    cx.tcx.hir_parent_id_iter(hir_id).any(|id| {
-        find_attr!(
-            cx.tcx.hir_attrs(id),
-            AttributeKind::CfgTrace(..) | AttributeKind::CfgAttrTrace
-        )
-    })
+    cx.tcx
+        .hir_parent_id_iter(hir_id)
+        .any(|id| find_attr!(cx.tcx, id, CfgTrace(..) | CfgAttrTrace(..)))
 }

@@ -32,7 +32,7 @@ use crate::assist_context::{AssistContext, Assists};
 //     let country = Countries::Lesotho;
 // }
 // ```
-pub(crate) fn generate_enum_variant(acc: &mut Assists, ctx: &AssistContext<'_>) -> Option<()> {
+pub(crate) fn generate_enum_variant(acc: &mut Assists, ctx: &AssistContext<'_, '_>) -> Option<()> {
     let path: ast::Path = ctx.find_node_at_offset()?;
     let parent = PathParent::new(&path)?;
 
@@ -47,10 +47,13 @@ pub(crate) fn generate_enum_variant(acc: &mut Assists, ctx: &AssistContext<'_>) 
         return None;
     }
 
-    let Some(hir::PathResolution::Def(hir::ModuleDef::Adt(hir::Adt::Enum(e)))) =
-        ctx.sema.resolve_path(&path.qualifier()?)
-    else {
-        return None;
+    let e = match ctx.sema.resolve_path(&path.qualifier()?)? {
+        hir::PathResolution::Def(hir::ModuleDef::Adt(hir::Adt::Enum(e))) => e,
+        hir::PathResolution::SelfType(impl_) => {
+            let hir::Adt::Enum(e) = impl_.self_ty(ctx.db()).as_adt()? else { return None };
+            e
+        }
+        _ => return None,
     };
 
     let target = path.syntax().text_range();
@@ -59,12 +62,12 @@ pub(crate) fn generate_enum_variant(acc: &mut Assists, ctx: &AssistContext<'_>) 
     let InRealFile { file_id, value: enum_node } = e.source(db)?.original_ast_node_rooted(db)?;
 
     acc.add(AssistId::generate("generate_enum_variant"), "Generate variant", target, |builder| {
-        let mut editor = builder.make_editor(enum_node.syntax());
-        let make = SyntaxFactory::with_mappings();
-        let field_list = parent.make_field_list(ctx, &make);
-        let variant = make.variant(None, make.name(&name_ref.text()), field_list, None);
+        let editor = builder.make_editor(enum_node.syntax());
+        let make = editor.make();
+        let field_list = parent.make_field_list(ctx, make);
+        let variant = make.variant(None, make.name(name_ref.text()), field_list, None);
         if let Some(it) = enum_node.variant_list() {
-            it.add_variant(&mut editor, &variant);
+            it.add_variant(&editor, &variant);
         }
         builder.add_file_edits(file_id.file_id(ctx.db()), editor);
     })
@@ -104,7 +107,7 @@ impl PathParent {
 
     fn make_field_list(
         &self,
-        ctx: &AssistContext<'_>,
+        ctx: &AssistContext<'_, '_>,
         make: &SyntaxFactory,
     ) -> Option<ast::FieldList> {
         let scope = ctx.sema.scope(self.syntax())?;
@@ -156,7 +159,7 @@ fn name_from_field_shorthand(field: &ast::RecordExprField) -> Option<String> {
 }
 
 fn expr_ty(
-    ctx: &AssistContext<'_>,
+    ctx: &AssistContext<'_, '_>,
     make: &SyntaxFactory,
     arg: ast::Expr,
     scope: &hir::SemanticsScope<'_>,
@@ -526,6 +529,31 @@ enum Foo {
 fn foo(x: Foo) {
     match x {
         Foo::Bar =>
+    }
+}
+",
+        )
+    }
+
+    #[test]
+    fn generate_variant_for_self_in_impl() {
+        check_assist(
+            generate_enum_variant,
+            r"
+enum Foo {}
+impl Foo {
+    fn bar() {
+      Self::Baz$0
+    }
+}
+",
+            r"
+enum Foo {
+    Baz,
+}
+impl Foo {
+    fn bar() {
+      Self::Baz
     }
 }
 ",

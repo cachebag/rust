@@ -8,10 +8,9 @@
 
 #![cfg_attr(feature = "in-rust-tree", feature(rustc_private))]
 
-#[cfg(not(feature = "in-rust-tree"))]
-extern crate ra_ap_rustc_lexer as rustc_lexer;
-#[cfg(feature = "in-rust-tree")]
-extern crate rustc_lexer;
+stdx::rustc_crates! {
+    extern crate rustc_lexer or ra_ap_rustc_lexer;
+}
 
 mod expander;
 mod macro_call_style;
@@ -374,6 +373,13 @@ impl<T, E> ValueResult<T, E> {
         ValueResult { value: f(self.value), err: self.err }
     }
 
+    pub fn as_ref(&self) -> ValueResult<&T, E>
+    where
+        E: Clone,
+    {
+        ValueResult { value: &self.value, err: self.err.clone() }
+    }
+
     pub fn map_err<E2>(self, f: impl FnOnce(E) -> E2) -> ValueResult<T, E2> {
         ValueResult { value: self.value, err: self.err.map(f) }
     }
@@ -435,7 +441,7 @@ pub fn expect_fragment<'t>(
     }
 
     let res = cursor.crossed();
-    tt_iter.flat_advance(res.len());
+    tt_iter.flat_advance_to(&cursor);
 
     ExpandResult { value: res, err }
 }

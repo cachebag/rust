@@ -244,6 +244,18 @@ macro_rules! create_config {
                 CliConfigWasSet(self)
             }
 
+            #[allow(unreachable_pub)]
+            pub fn was_option_set(&self, key: &str) -> bool {
+                match key {
+                    $(
+                        stringify!($i) => {
+                            ConfigWasSet(self).$i()
+                        }
+                    )+
+                    _ => false
+                }
+            }
+
             fn fill_from_parsed_config(mut self, parsed: PartialConfig, dir: &Path) -> Config {
             $(
                 if let Some(option_value) = parsed.$i {
@@ -571,7 +583,11 @@ macro_rules! create_config {
 
                 eprintln!(
                     "Warning: the `version` option is deprecated. \
-                    Use `style_edition` instead."
+                    Use `style_edition=\"{0}\"` instead.",
+                    match self.version.2 {
+                        Version::One => "2015",
+                        Version::Two => "2024",
+                    }
                 );
 
                 if self.was_set().style_edition() || self.was_set_cli().style_edition() {

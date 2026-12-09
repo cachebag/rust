@@ -20,6 +20,8 @@ use rustc_middle::mir::*;
 use rustc_middle::ty::TyCtxt;
 use tracing::debug;
 
+use crate::PassPolicy;
+
 #[derive(PartialEq)]
 pub(super) enum AddCallGuards {
     AllCallEdges,
@@ -31,7 +33,7 @@ impl<'tcx> crate::MirPass<'tcx> for AddCallGuards {
     fn run_pass(&self, _tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         let mut pred_count = IndexVec::from_elem(0u8, &body.basic_blocks);
         for (_, data) in body.basic_blocks.iter_enumerated() {
-            for succ in data.terminator().successors() {
+            for succ in data.terminator.successors() {
                 pred_count[succ] = pred_count[succ].saturating_add(1);
             }
         }
@@ -43,7 +45,7 @@ impl<'tcx> crate::MirPass<'tcx> for AddCallGuards {
 
         let mut work = Vec::with_capacity(body.basic_blocks.len());
         for (bb, block) in body.basic_blocks.iter_enumerated() {
-            let term = block.terminator();
+            let term = &block.terminator;
             match term.kind {
                 TerminatorKind::Call { target: Some(destination), unwind, .. }
                     if pred_count[destination] > 1
@@ -86,7 +88,7 @@ impl<'tcx> crate::MirPass<'tcx> for AddCallGuards {
         let cur_len = body.basic_blocks.len();
         let mut new_block = |source_info: SourceInfo, is_cleanup: bool, target: BasicBlock| {
             let block = BasicBlockData::new(
-                Some(Terminator { source_info, kind: TerminatorKind::Goto { target } }),
+                Terminator { source_info, kind: TerminatorKind::goto(target) },
                 is_cleanup,
             );
             let idx = cur_len + new_blocks.len();
@@ -98,7 +100,7 @@ impl<'tcx> crate::MirPass<'tcx> for AddCallGuards {
         for (source, action) in work {
             let block = &mut basic_blocks[source];
             let is_cleanup = block.is_cleanup;
-            let term = block.terminator_mut();
+            let term = &mut block.terminator;
             let source_info = term.source_info;
             let destination = match action {
                 Action::Call => {
@@ -122,8 +124,10 @@ impl<'tcx> crate::MirPass<'tcx> for AddCallGuards {
         basic_blocks.extend(new_blocks);
     }
 
-    fn is_required(&self) -> bool {
-        true
+    fn policy(&self, _ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        // Breaks critical edges so codegen can place edge-specific actions without affecting
+        // other control-flow edges.
+        PassPolicy::Required
     }
 }
 

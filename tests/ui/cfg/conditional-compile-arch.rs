@@ -1,4 +1,6 @@
 //@ run-pass
+//@ reference: cfg.target_arch.def
+//@ reference: cfg.target_arch.values
 
 #[cfg(target_arch = "x86")]
 pub fn main() { }
@@ -28,6 +30,9 @@ pub fn main() { }
 pub fn main() { }
 
 #[cfg(target_arch = "wasm32")]
+pub fn main() { }
+
+#[cfg(target_arch = "wasm64")]
 pub fn main() { }
 
 #[cfg(target_arch = "sparc64")]

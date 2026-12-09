@@ -4,12 +4,12 @@
 
 //@ dont-require-annotations: NOTE
 
-#![feature(min_generic_const_args)]
+#![feature(gca_min_const_items, gca_macroless_args)]
 #![expect(incomplete_features)]
 
 trait Trait: SuperTrait<{ Self::N }> {
-//~^ NOTE it uses `Self` as a type parameter
-    #[type_const]
+    //~^ NOTE it uses `Self` as a type parameter
+    #[rustc_always_gca]
     const N: usize;
 }
 

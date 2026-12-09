@@ -1,6 +1,6 @@
 use crate::inherent::*;
 use crate::visit::Flags;
-use crate::{self as ty, Interner};
+use crate::{self as ty, Const, Interner, Region};
 
 bitflags::bitflags! {
     /// Flags that we track on types. These flags are propagated upwards
@@ -79,31 +79,36 @@ bitflags::bitflags! {
         const HAS_TY_OPAQUE               = 1 << 12;
         /// Does this have `Inherent`?
         const HAS_TY_INHERENT             = 1 << 13;
-        /// Does this have `ConstKind::Unevaluated`?
-        const HAS_CT_PROJECTION           = 1 << 14;
+        /// Does this have `ConstKind::Alias`?
+        const HAS_CONST_ALIAS           = 1 << 14;
 
-        /// Does this have `Alias` or `ConstKind::Unevaluated`?
+        /// Does this have `Alias` or `ConstKind::Alias`?
         ///
         /// Rephrased, could this term be normalized further?
         const HAS_ALIAS                   = TypeFlags::HAS_TY_PROJECTION.bits()
                                           | TypeFlags::HAS_TY_FREE_ALIAS.bits()
                                           | TypeFlags::HAS_TY_OPAQUE.bits()
                                           | TypeFlags::HAS_TY_INHERENT.bits()
-                                          | TypeFlags::HAS_CT_PROJECTION.bits();
+                                          | TypeFlags::HAS_CONST_ALIAS.bits();
 
+        /// Is a type or const error reachable?
+        const HAS_NON_REGION_ERROR          = 1 << 15;
+        /// Is a region error reachable?
+        const HAS_RE_ERROR                = 1 << 16;
         /// Is an error type/lifetime/const reachable?
-        const HAS_ERROR                   = 1 << 15;
+        const HAS_ERROR                   = TypeFlags::HAS_NON_REGION_ERROR.bits()
+                                          | TypeFlags::HAS_RE_ERROR.bits();
 
         /// Does this have any region that "appears free" in the type?
         /// Basically anything but `ReBound` and `ReErased`.
-        const HAS_FREE_REGIONS            = 1 << 16;
+        const HAS_FREE_REGIONS            = 1 << 17;
 
         /// Does this have any `ReBound` regions?
-        const HAS_RE_BOUND                = 1 << 17;
+        const HAS_RE_BOUND                = 1 << 18;
         /// Does this have any `Bound` types?
-        const HAS_TY_BOUND                = 1 << 18;
+        const HAS_TY_BOUND                = 1 << 19;
         /// Does this have any `ConstKind::Bound` consts?
-        const HAS_CT_BOUND                = 1 << 19;
+        const HAS_CT_BOUND                = 1 << 20;
         /// Does this have any bound variables?
         /// Used to check if a global bound is safe to evaluate.
         const HAS_BOUND_VARS              = TypeFlags::HAS_RE_BOUND.bits()
@@ -111,7 +116,12 @@ bitflags::bitflags! {
                                           | TypeFlags::HAS_CT_BOUND.bits();
 
         /// Does this have any `ReErased` regions?
-        const HAS_RE_ERASED               = 1 << 20;
+        const HAS_RE_ERASED               = 1 << 21;
+
+        /// Does this have any regions of any kind?
+        const HAS_REGIONS                 = TypeFlags::HAS_FREE_REGIONS.bits()
+                                          | TypeFlags::HAS_RE_BOUND.bits()
+                                          | TypeFlags::HAS_RE_ERASED.bits();
 
         /// Does this value have parameters/placeholders/inference variables which could be
         /// replaced later, in a way that would change the results of `impl` specialization?
@@ -123,19 +133,31 @@ bitflags::bitflags! {
                                           | TypeFlags::HAS_CT_INFER.bits();
 
         /// Does this value have `InferTy::FreshTy/FreshIntTy/FreshFloatTy`?
-        const HAS_TY_FRESH                = 1 << 21;
+        const HAS_TY_FRESH                = 1 << 22;
 
         /// Does this value have `InferConst::Fresh`?
-        const HAS_CT_FRESH                = 1 << 22;
+        const HAS_CT_FRESH                = 1 << 23;
 
         /// Does this have any binders with bound vars (e.g. that need to be anonymized)?
-        const HAS_BINDER_VARS             = 1 << 23;
+        const HAS_BINDER_VARS             = 1 << 24;
 
         /// Does this type have any coroutines in it?
-        const HAS_TY_CORO                 = 1 << 24;
+        const HAS_TY_CORO                 = 1 << 25;
 
-        /// Does this have have a `Bound(BoundVarIndexKind::Canonical, _)`?
-        const HAS_CANONICAL_BOUND         = 1 << 25;
+        /// Does this have a `Bound(BoundVarIndexKind::Canonical, _)`?
+        const HAS_CANONICAL_BOUND         = 1 << 26;
+
+        /// Does this have any aliases with `IsRigid::Yes`?
+        ///
+        /// We have both rigid and non-rigid flags because both can be true for a single
+        /// subject. E.g. one arg is rigid while another is non-rigid for some ADTs.
+        const HAS_RIGID_ALIAS         = 1 << 27;
+
+        /// Does this have any aliases with `IsRigid::No`?
+        ///
+        /// We have a separate flag from `HAS_ALIAS` because `HAS_ALIAS` doesn't care
+        /// about rigidness while we rely on rigidness to skip renormalization.
+        const HAS_NON_RIGID_ALIAS         = 1 << 28;
     }
 }
 
@@ -160,8 +182,43 @@ impl<I: Interner> FlagComputation<I> {
 
     #[allow(rustc::usage_of_ty_tykind)]
     pub fn for_kind(kind: &ty::TyKind<I>) -> FlagComputation<I> {
+        match *kind {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Float(_)
+            | ty::Uint(_)
+            | ty::Never
+            | ty::Str
+            | ty::Foreign(..) => Self::new(),
+            ty::Error(_) => Self::for_flags(TypeFlags::HAS_NON_REGION_ERROR),
+            ty::Param(_) => Self::for_flags(TypeFlags::HAS_TY_PARAM),
+            ty::Placeholder(..) => Self::for_flags(TypeFlags::HAS_TY_PLACEHOLDER),
+            ty::Closure(_, args)
+            | ty::CoroutineClosure(_, args)
+            | ty::CoroutineWitness(_, args)
+            | ty::Adt(_, args) => Self::for_args(args),
+            ty::Coroutine(_, args) => Self::for_coroutine(args),
+            ty::Bound(index, _) => Self::for_bound(index),
+            ty::Infer(infer) => Self::for_infer(infer),
+            ty::Alias(is_rigid, alias) => Self::for_alias(is_rigid, alias),
+            ty::Dynamic(obj, region) => Self::for_dynamic(obj, region),
+            ty::Array(ty, len) => Self::for_array(ty, len),
+            ty::Pat(ty, pat) => Self::for_pat(ty, pat),
+            ty::Slice(ty) | ty::RawPtr(ty, _) => Self::for_ty(ty),
+            ty::Ref(region, ty, _) => Self::for_ref(region, ty),
+            ty::Tuple(types) => Self::for_tys(types),
+            ty::FnDef(_, args) => Self::for_fn_def(args),
+            ty::FnPtr(sig_tys, _) => Self::for_fn_ptr(sig_tys),
+            ty::UnsafeBinder(bound_ty) => Self::for_unsafe_binder(bound_ty),
+            ty::View(_, args, fields) => Self::for_view(args, fields),
+        }
+    }
+
+    pub fn for_view(args: I::GenericArgs, fields: I::Ty) -> FlagComputation<I> {
         let mut result = FlagComputation::new();
-        result.add_kind(kind);
+        result.add_args(args.as_slice());
+        result.add_ty(fields);
         result
     }
 
@@ -180,14 +237,14 @@ impl<I: Interner> FlagComputation<I> {
     pub fn for_clauses(clauses: &[I::Clause]) -> FlagComputation<I> {
         let mut result = FlagComputation::new();
         for c in clauses {
-            result.add_flags(c.as_predicate().flags());
-            result.add_exclusive_binder(c.as_predicate().outer_exclusive_binder());
+            result.add_flags(c.flags());
+            result.add_exclusive_binder(c.outer_exclusive_binder());
         }
         result
     }
 
     fn add_flags(&mut self, flags: TypeFlags) {
-        self.flags = self.flags | flags;
+        self.flags |= flags;
     }
 
     /// indicates that `self` refers to something at binding level `binder`
@@ -228,129 +285,119 @@ impl<I: Interner> FlagComputation<I> {
         } // otherwise, this binder captures nothing
     }
 
-    #[allow(rustc::usage_of_ty_tykind)]
-    fn add_kind(&mut self, kind: &ty::TyKind<I>) {
-        match *kind {
-            ty::Bool
-            | ty::Char
-            | ty::Int(_)
-            | ty::Float(_)
-            | ty::Uint(_)
-            | ty::Never
-            | ty::Str
-            | ty::Foreign(..) => {}
+    /// Flags for a type with no nested types, constants, regions, or binders.
+    pub fn for_flags(flags: TypeFlags) -> Self {
+        Self { flags, ..Self::new() }
+    }
 
-            ty::Error(_) => self.add_flags(TypeFlags::HAS_ERROR),
+    pub fn for_args(args: I::GenericArgs) -> Self {
+        let mut result = Self::new();
+        result.add_args(args.as_slice());
+        result
+    }
 
-            ty::Param(_) => {
-                self.add_flags(TypeFlags::HAS_TY_PARAM);
-            }
+    pub fn for_coroutine(args: I::GenericArgs) -> Self {
+        let mut result = Self::for_args(args);
+        result.add_flags(TypeFlags::HAS_TY_CORO);
+        result
+    }
 
-            ty::Closure(_, args)
-            | ty::CoroutineClosure(_, args)
-            | ty::CoroutineWitness(_, args) => {
-                self.add_args(args.as_slice());
-            }
-
-            ty::Coroutine(_, args) => {
-                self.add_flags(TypeFlags::HAS_TY_CORO);
-                self.add_args(args.as_slice());
-            }
-
-            ty::Bound(ty::BoundVarIndexKind::Canonical, _) => {
-                self.add_flags(TypeFlags::HAS_TY_BOUND);
-                self.add_flags(TypeFlags::HAS_CANONICAL_BOUND);
-            }
-
-            ty::Bound(ty::BoundVarIndexKind::Bound(debruijn), _) => {
-                self.add_bound_var(debruijn);
-                self.add_flags(TypeFlags::HAS_TY_BOUND);
-            }
-
-            ty::Placeholder(..) => {
-                self.add_flags(TypeFlags::HAS_TY_PLACEHOLDER);
-            }
-
-            ty::Infer(infer) => match infer {
-                ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_) => {
-                    self.add_flags(TypeFlags::HAS_TY_FRESH)
-                }
-
-                ty::TyVar(_) | ty::IntVar(_) | ty::FloatVar(_) => {
-                    self.add_flags(TypeFlags::HAS_TY_INFER)
-                }
-            },
-
-            ty::Adt(_, args) => {
-                self.add_args(args.as_slice());
-            }
-
-            ty::Alias(kind, data) => {
-                self.add_flags(match kind {
-                    ty::Projection => TypeFlags::HAS_TY_PROJECTION,
-                    ty::Free => TypeFlags::HAS_TY_FREE_ALIAS,
-                    ty::Opaque => TypeFlags::HAS_TY_OPAQUE,
-                    ty::Inherent => TypeFlags::HAS_TY_INHERENT,
-                });
-
-                self.add_alias_ty(data);
-            }
-
-            ty::Dynamic(obj, r) => {
-                for predicate in obj.iter() {
-                    self.bound_computation(predicate, |computation, predicate| match predicate {
-                        ty::ExistentialPredicate::Trait(tr) => {
-                            computation.add_args(tr.args.as_slice())
-                        }
-                        ty::ExistentialPredicate::Projection(p) => {
-                            computation.add_existential_projection(&p);
-                        }
-                        ty::ExistentialPredicate::AutoTrait(_) => {}
-                    });
-                }
-
-                self.add_region(r);
-            }
-
-            ty::Array(tt, len) => {
-                self.add_ty(tt);
-                self.add_const(len);
-            }
-
-            ty::Pat(ty, pat) => {
-                self.add_ty(ty);
-                self.add_ty_pat(pat);
-            }
-
-            ty::Slice(tt) => self.add_ty(tt),
-
-            ty::RawPtr(ty, _) => {
-                self.add_ty(ty);
-            }
-
-            ty::Ref(r, ty, _) => {
-                self.add_region(r);
-                self.add_ty(ty);
-            }
-
-            ty::Tuple(types) => {
-                self.add_tys(types);
-            }
-
-            ty::FnDef(_, args) => {
-                self.add_args(args.as_slice());
-            }
-
-            ty::FnPtr(sig_tys, _) => self.bound_computation(sig_tys, |computation, sig_tys| {
-                computation.add_tys(sig_tys.inputs_and_output);
-            }),
-
-            ty::UnsafeBinder(bound_ty) => {
-                self.bound_computation(bound_ty.into(), |computation, ty| {
-                    computation.add_ty(ty);
-                })
-            }
+    pub fn for_bound(index: ty::BoundVarIndexKind) -> Self {
+        let mut result = Self::for_flags(TypeFlags::HAS_TY_BOUND);
+        match index {
+            ty::BoundVarIndexKind::Canonical => result.add_flags(TypeFlags::HAS_CANONICAL_BOUND),
+            ty::BoundVarIndexKind::Bound(debruijn) => result.add_bound_var(debruijn),
         }
+
+        result
+    }
+
+    pub fn for_infer(infer: ty::InferTy) -> Self {
+        Self::for_flags(match infer {
+            ty::FreshTy(_) | ty::FreshIntTy(_) | ty::FreshFloatTy(_) => TypeFlags::HAS_TY_FRESH,
+            ty::TyVar(_) | ty::IntVar(_) | ty::FloatVar(_) => TypeFlags::HAS_TY_INFER,
+        })
+    }
+
+    pub fn for_alias(is_rigid: ty::IsRigid, alias: ty::AliasTy<I>) -> Self {
+        let mut result = Self::new();
+        result.add_is_rigid(is_rigid);
+        result.add_flags(match alias.kind {
+            ty::Projection { .. } => TypeFlags::HAS_TY_PROJECTION,
+            ty::Free { .. } => TypeFlags::HAS_TY_FREE_ALIAS,
+            ty::Opaque { .. } => TypeFlags::HAS_TY_OPAQUE,
+            ty::Inherent { .. } => TypeFlags::HAS_TY_INHERENT,
+        });
+        result.add_alias_ty(alias);
+        result
+    }
+
+    pub fn for_dynamic(obj: I::BoundExistentialPredicates, region: Region<I>) -> Self {
+        let mut result = Self::new();
+        for predicate in obj.iter() {
+            result.bound_computation(predicate, |computation, predicate| match predicate {
+                ty::ExistentialPredicate::Trait(tr) => computation.add_args(tr.args.as_slice()),
+                ty::ExistentialPredicate::Projection(p) => {
+                    computation.add_existential_projection(&p)
+                }
+                ty::ExistentialPredicate::AutoTrait(_) => {}
+            });
+        }
+        result.add_region(region);
+        result
+    }
+
+    pub fn for_array(ty: I::Ty, len: Const<I>) -> Self {
+        let mut result = Self::for_ty(ty);
+        result.add_const(len);
+        result
+    }
+
+    pub fn for_pat(ty: I::Ty, pat: I::Pat) -> Self {
+        let mut result = Self::for_ty(ty);
+        result.add_ty_pat(pat);
+        result
+    }
+
+    pub fn for_ty(ty: I::Ty) -> Self {
+        let mut result = Self::new();
+        result.add_ty(ty);
+        result
+    }
+
+    pub fn for_ref(region: Region<I>, ty: I::Ty) -> Self {
+        let mut result = Self::new();
+        result.add_region(region);
+        result.add_ty(ty);
+        result
+    }
+
+    pub fn for_tys(types: I::Tys) -> Self {
+        let mut result = Self::new();
+        result.add_tys(types);
+        result
+    }
+
+    pub fn for_fn_def(args: ty::Binder<I, I::GenericArgs>) -> Self {
+        let mut result = Self::new();
+        result.add_binder_args(args);
+        result
+    }
+
+    pub fn for_fn_ptr(sig_tys: ty::Binder<I, ty::FnSigTys<I>>) -> Self {
+        let mut result = Self::new();
+        result.bound_computation(sig_tys, |computation, sig_tys| {
+            computation.add_tys(sig_tys.inputs_and_output);
+        });
+        result
+    }
+
+    pub fn for_unsafe_binder(bound_ty: ty::UnsafeBinderInner<I>) -> Self {
+        let mut result = Self::new();
+        result.bound_computation(bound_ty.into(), |computation, ty| {
+            computation.add_ty(ty);
+        });
+        result
     }
 
     fn add_ty_pat(&mut self, pat: <I as Interner>::Pat) {
@@ -367,20 +414,17 @@ impl<I: Interner> FlagComputation<I> {
             ty::PredicateKind::Clause(ty::ClauseKind::Trait(trait_pred)) => {
                 self.add_args(trait_pred.trait_ref.args.as_slice());
             }
-            ty::PredicateKind::Clause(ty::ClauseKind::HostEffect(ty::HostEffectPredicate {
+            ty::PredicateKind::Clause(ty::ClauseKind::HostEffect(ty::HostEffectClause {
                 trait_ref,
                 constness: _,
             })) => {
                 self.add_args(trait_ref.args.as_slice());
             }
-            ty::PredicateKind::Clause(ty::ClauseKind::RegionOutlives(ty::OutlivesPredicate(
-                a,
-                b,
-            ))) => {
+            ty::PredicateKind::Clause(ty::ClauseKind::RegionOutlives(ty::OutlivesClause(a, b))) => {
                 self.add_region(a);
                 self.add_region(b);
             }
-            ty::PredicateKind::Clause(ty::ClauseKind::TypeOutlives(ty::OutlivesPredicate(
+            ty::PredicateKind::Clause(ty::ClauseKind::TypeOutlives(ty::OutlivesClause(
                 ty,
                 region,
             ))) => {
@@ -399,7 +443,7 @@ impl<I: Interner> FlagComputation<I> {
                 self.add_ty(a);
                 self.add_ty(b);
             }
-            ty::PredicateKind::Clause(ty::ClauseKind::Projection(ty::ProjectionPredicate {
+            ty::PredicateKind::Clause(ty::ClauseKind::Projection(ty::ProjectionClause {
                 projection_term,
                 term,
             })) => {
@@ -410,23 +454,26 @@ impl<I: Interner> FlagComputation<I> {
                 self.add_term(term);
             }
             ty::PredicateKind::DynCompatible(_def_id) => {}
-            ty::PredicateKind::Clause(ty::ClauseKind::ConstEvaluatable(uv)) => {
-                self.add_const(uv);
+            ty::PredicateKind::Clause(ty::ClauseKind::ConstEvaluatable(alias_const)) => {
+                self.add_const(alias_const);
             }
             ty::PredicateKind::ConstEquate(expected, found) => {
                 self.add_const(expected);
                 self.add_const(found);
             }
-            ty::PredicateKind::NormalizesTo(ty::NormalizesTo { alias, term }) => {
+            ty::PredicateKind::SelectAssocCandidate(ty::SelectAssocCandidate { alias, term }) => {
                 self.add_alias_term(alias);
                 self.add_term(term);
             }
-            ty::PredicateKind::AliasRelate(t1, t2, _) => {
-                self.add_term(t1);
-                self.add_term(t2);
-            }
             ty::PredicateKind::Clause(ty::ClauseKind::UnstableFeature(_sym)) => {}
             ty::PredicateKind::Ambiguous => {}
+
+            ty::PredicateKind::Clause(ty::ClauseKind::CompressedTrait(c)) => {
+                // NOTE: this is correct as long as compressed trait clauses represent trait clauses
+                // that don't have generic parameters other than the self_ty, in which case only computing
+                // flags of the self_ty is correct.
+                self.add_args(c.self_ty.as_slice());
+            }
         }
     }
 
@@ -441,23 +488,24 @@ impl<I: Interner> FlagComputation<I> {
         }
     }
 
-    fn add_region(&mut self, r: I::Region) {
+    fn add_region(&mut self, r: Region<I>) {
         self.add_flags(r.flags());
         if let ty::ReBound(ty::BoundVarIndexKind::Bound(debruijn), _) = r.kind() {
             self.add_bound_var(debruijn);
         }
     }
 
-    fn add_const(&mut self, c: I::Const) {
+    fn add_const(&mut self, c: Const<I>) {
         self.add_flags(c.flags());
         self.add_exclusive_binder(c.outer_exclusive_binder());
     }
 
     fn add_const_kind(&mut self, c: &ty::ConstKind<I>) {
         match *c {
-            ty::ConstKind::Unevaluated(uv) => {
-                self.add_args(uv.args.as_slice());
-                self.add_flags(TypeFlags::HAS_CT_PROJECTION);
+            ty::ConstKind::Alias(is_rigid, alias_const) => {
+                self.add_is_rigid(is_rigid);
+                self.add_args(alias_const.args.as_slice());
+                self.add_flags(TypeFlags::HAS_CONST_ALIAS);
             }
             ty::ConstKind::Infer(infer) => match infer {
                 ty::InferConst::Fresh(_) => self.add_flags(TypeFlags::HAS_CT_FRESH),
@@ -482,14 +530,14 @@ impl<I: Interner> FlagComputation<I> {
                 match cv.valtree().kind() {
                     ty::ValTreeKind::Leaf(_) => (),
                     ty::ValTreeKind::Branch(cts) => {
-                        for ct in cts {
-                            self.add_const(*ct);
+                        for ct in cts.iter() {
+                            self.add_const(ct);
                         }
                     }
                 }
             }
             ty::ConstKind::Expr(e) => self.add_args(e.args().as_slice()),
-            ty::ConstKind::Error(_) => self.add_flags(TypeFlags::HAS_ERROR),
+            ty::ConstKind::Error(_) => self.add_flags(TypeFlags::HAS_NON_REGION_ERROR),
         }
     }
 
@@ -516,6 +564,25 @@ impl<I: Interner> FlagComputation<I> {
                 ty::GenericArgKind::Lifetime(lt) => self.add_region(lt),
                 ty::GenericArgKind::Const(ct) => self.add_const(ct),
             }
+        }
+    }
+
+    fn add_binder_args(&mut self, args: ty::Binder<I, I::GenericArgs>) {
+        self.bound_computation(args, |this, args| {
+            for arg in args.iter() {
+                match arg.kind() {
+                    ty::GenericArgKind::Type(ty) => this.add_ty(ty),
+                    ty::GenericArgKind::Lifetime(r) => this.add_region(r),
+                    ty::GenericArgKind::Const(ct) => this.add_const(ct),
+                }
+            }
+        });
+    }
+
+    fn add_is_rigid(&mut self, is_rigid: ty::IsRigid) {
+        match is_rigid {
+            ty::IsRigid::Yes => self.add_flags(TypeFlags::HAS_RIGID_ALIAS),
+            ty::IsRigid::No => self.add_flags(TypeFlags::HAS_NON_RIGID_ALIAS),
         }
     }
 

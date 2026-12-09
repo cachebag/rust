@@ -1,14 +1,14 @@
 use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::msrvs::{self, Msrv};
-use clippy_utils::res::MaybeDef;
+use clippy_utils::res::MaybeDef as _;
 use clippy_utils::source::snippet_with_context;
 use clippy_utils::visitors::is_expr_unsafe;
 use clippy_utils::{match_libc_symbol, sym};
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::Applicability;
-use rustc_hir::{Block, BlockCheckMode, Expr, ExprKind, LangItem, Node, UnsafeSource};
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_session::impl_lint_pass;
+use rustc_hir::{Block, BlockCheckMode, Expr, ExprKind, Node, UnsafeSource};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
 
 declare_clippy_lint! {
     /// ### What it does
@@ -16,7 +16,7 @@ declare_clippy_lint! {
     /// and suggest calling `count_bytes()` instead.
     ///
     /// ### Why is this bad?
-    /// libc::strlen is an unsafe function, which we don't need to call
+    /// `libc::strlen` is an unsafe function, which we don't need to call
     /// if all we want to know is the length of the c-string.
     ///
     /// ### Example
@@ -37,17 +37,17 @@ declare_clippy_lint! {
     "using `libc::strlen` on a `CString` or `CStr` value, while `count_bytes()` can be used instead"
 }
 
+impl_lint_pass!(StrlenOnCStrings => [STRLEN_ON_C_STRINGS]);
+
 pub struct StrlenOnCStrings {
     msrv: Msrv,
 }
 
 impl StrlenOnCStrings {
     pub fn new(conf: &Conf) -> Self {
-        Self { msrv: conf.msrv }
+        Self { msrv: conf.msrv.into() }
     }
 }
-
-impl_lint_pass!(StrlenOnCStrings => [STRLEN_ON_C_STRINGS]);
 
 impl<'tcx> LateLintPass<'tcx> for StrlenOnCStrings {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx Expr<'_>) {
@@ -63,12 +63,12 @@ impl<'tcx> LateLintPass<'tcx> for StrlenOnCStrings {
             && typeck
                 .expr_ty_adjusted(self_arg)
                 .peel_refs()
-                .is_lang_item(cx, LangItem::CStr)
+                .is_lang_item(cx.tcx, LangItem::CStr)
         {
             let ty = typeck.expr_ty(self_arg).peel_refs();
             let ty_kind = if ty.is_diag_item(cx, sym::cstring_type) {
                 "`CString` value"
-            } else if ty.is_lang_item(cx, LangItem::CStr) {
+            } else if ty.is_lang_item(cx.tcx, LangItem::CStr) {
                 "`CStr` value"
             } else {
                 "type that dereferences to `CStr`"
@@ -76,11 +76,13 @@ impl<'tcx> LateLintPass<'tcx> for StrlenOnCStrings {
 
             let ctxt = expr.span.ctxt();
             let span = match cx.tcx.parent_hir_node(expr.hir_id) {
-                Node::Block(&Block {
-                    rules: BlockCheckMode::UnsafeBlock(UnsafeSource::UserProvided),
-                    span,
-                    ..
-                }) if span.ctxt() == ctxt && !is_expr_unsafe(cx, self_arg) => span,
+                Node::Block(
+                    block @ &Block {
+                        rules: BlockCheckMode::UnsafeBlock(UnsafeSource::UserProvided),
+                        span,
+                        ..
+                    },
+                ) if span.ctxt() == ctxt && !is_expr_unsafe(cx, self_arg) && block.stmts.is_empty() => span,
                 _ => expr.span,
             };
 

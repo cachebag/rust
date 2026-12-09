@@ -1,14 +1,16 @@
 use crate::parse::cursor::{self, Capture, Cursor};
-use crate::parse::{DeprecatedLint, Lint, ParseCx, RenamedLint};
-use crate::update_lints::generate_lint_files;
+use crate::parse::{ActiveLint, DeprecatedLint, Lint, LintData, LintName, ParseCx, ParsedLints, RenamedLint};
 use crate::utils::{
     ErrAction, FileUpdater, UpdateMode, UpdateStatus, Version, delete_dir_if_exists, delete_file_if_exists,
     expect_action, try_rename_dir, try_rename_file, walk_dir_no_dot_or_target,
 };
+use crate::{SourceFile, Span};
+use core::mem;
 use rustc_lexer::TokenKind;
+use std::collections::hash_map::Entry;
 use std::ffi::OsString;
-use std::fs;
 use std::path::Path;
+use std::{fs, path};
 
 /// Runs the `deprecate` command
 ///
@@ -20,74 +22,64 @@ use std::path::Path;
 ///
 /// If a file path could not read from or written to
 pub fn deprecate<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, name: &'env str, reason: &'env str) {
-    let mut lints = cx.find_lint_decls();
-    let (mut deprecated_lints, renamed_lints) = cx.read_deprecated_lints();
-
-    let Some(lint_idx) = lints.iter().position(|l| l.name == name) else {
-        eprintln!("error: failed to find lint `{name}`");
-        return;
+    let mut data = cx.parse_lint_decls();
+    let Entry::Occupied(mut lint) = data.lints.entry(name) else {
+        cx.dcx.emit_unknown_lint(name);
+        cx.dcx.exit_assume_err();
     };
-
-    let prefixed_name = cx.str_buf.with(|buf| {
-        buf.extend(["clippy::", name]);
-        cx.arena.alloc_str(buf)
-    });
-    match deprecated_lints.binary_search_by(|x| x.name.cmp(prefixed_name)) {
-        Ok(_) => {
-            println!("`{name}` is already deprecated");
-            return;
-        },
-        Err(idx) => deprecated_lints.insert(
-            idx,
-            DeprecatedLint {
-                name: prefixed_name,
+    let prev_lint = mem::replace(
+        lint.get_mut(),
+        Lint {
+            name_sp: Span::new(data.deprecated_file, 0..0),
+            data: LintData::Deprecated(DeprecatedLint {
                 reason,
                 version: cx.str_buf.alloc_display(cx.arena, clippy_version.rust_display()),
-            },
-        ),
-    }
+            }),
+        },
+    );
+    let LintData::Active(prev_lint_data) = prev_lint.data else {
+        cx.dcx.emit_already_deprecated(name);
+        cx.dcx.exit_assume_err();
+    };
+    cx.dcx.exit_on_err();
 
-    remove_lint_declaration(lint_idx, &mut lints, &mut FileUpdater::default());
-    generate_lint_files(UpdateMode::Change, &lints, &deprecated_lints, &renamed_lints);
+    remove_lint_declaration(
+        name,
+        prev_lint.name_sp.file,
+        &prev_lint_data,
+        &data,
+        &mut FileUpdater::default(),
+    );
+    data.gen_decls(UpdateMode::Change);
     println!("info: `{name}` has successfully been deprecated");
     println!("note: you must run `cargo uitest` to update the test results");
 }
 
 pub fn uplift<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, old_name: &'env str, new_name: &'env str) {
-    let mut lints = cx.find_lint_decls();
-    let (deprecated_lints, mut renamed_lints) = cx.read_deprecated_lints();
-
-    let Some(lint_idx) = lints.iter().position(|l| l.name == old_name) else {
-        eprintln!("error: failed to find lint `{old_name}`");
-        return;
+    let mut data = cx.parse_lint_decls();
+    let Entry::Occupied(mut lint) = data.lints.entry(old_name) else {
+        cx.dcx.emit_unknown_lint(old_name);
+        cx.dcx.exit_assume_err();
     };
-
-    let old_name_prefixed = cx.str_buf.with(|buf| {
-        buf.extend(["clippy::", old_name]);
-        cx.arena.alloc_str(buf)
-    });
-    for lint in &mut renamed_lints {
-        if lint.new_name == old_name_prefixed {
-            lint.new_name = new_name;
-        }
-    }
-    match renamed_lints.binary_search_by(|x| x.old_name.cmp(old_name_prefixed)) {
-        Ok(_) => {
-            println!("`{old_name}` is already deprecated");
-            return;
-        },
-        Err(idx) => renamed_lints.insert(
-            idx,
-            RenamedLint {
-                old_name: old_name_prefixed,
-                new_name,
+    let prev_lint = mem::replace(
+        lint.get_mut(),
+        Lint {
+            name_sp: Span::new(data.deprecated_file, 0..0),
+            data: LintData::Renamed(RenamedLint {
+                new_name: LintName::new_rustc(new_name),
                 version: cx.str_buf.alloc_display(cx.arena, clippy_version.rust_display()),
-            },
-        ),
-    }
+            }),
+        },
+    );
+    let LintData::Active(prev_lint_data) = prev_lint.data else {
+        cx.dcx.emit_already_deprecated(old_name);
+        cx.dcx.exit_assume_err();
+    };
+    cx.dcx.exit_on_err();
 
+    update_rename_targets(&mut data, old_name, LintName::new_rustc(new_name));
     let mut updater = FileUpdater::default();
-    let remove_mod = remove_lint_declaration(lint_idx, &mut lints, &mut updater);
+    let remove_mod = remove_lint_declaration(old_name, prev_lint.name_sp.file, &prev_lint_data, &data, &mut updater);
     let mut update_fn = uplift_update_fn(old_name, new_name, remove_mod);
     for e in walk_dir_no_dot_or_target(".") {
         let e = expect_action(e, ErrAction::Read, ".");
@@ -95,7 +87,7 @@ pub fn uplift<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, old_nam
             updater.update_file(e.path(), &mut update_fn);
         }
     }
-    generate_lint_files(UpdateMode::Change, &lints, &deprecated_lints, &renamed_lints);
+    data.gen_decls(UpdateMode::Change);
     println!("info: `{old_name}` has successfully been uplifted as `{new_name}`");
     println!("note: you must run `cargo uitest` to update the test results");
 }
@@ -106,8 +98,7 @@ pub fn uplift<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, old_nam
 /// * Adds an entry to `renamed_lints.rs`.
 /// * Renames all lint attributes to the new name (e.g. `#[allow(clippy::lint_name)]`).
 /// * Renames the lint struct to the new name.
-/// * Renames the module containing the lint struct to the new name if it shares a name with the
-///   lint.
+/// * Renames the module containing the lint struct to the new name if it shares a name with the lint.
 ///
 /// # Panics
 /// Panics for the following conditions:
@@ -116,80 +107,47 @@ pub fn uplift<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, old_nam
 /// * If `old_name` doesn't name an existing lint.
 /// * If `old_name` names a deprecated or renamed lint.
 pub fn rename<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, old_name: &'env str, new_name: &'env str) {
-    let mut updater = FileUpdater::default();
-    let mut lints = cx.find_lint_decls();
-    let (deprecated_lints, mut renamed_lints) = cx.read_deprecated_lints();
-
-    let Ok(lint_idx) = lints.binary_search_by(|x| x.name.cmp(old_name)) else {
-        panic!("could not find lint `{old_name}`");
+    let mut data = cx.parse_lint_decls();
+    let Entry::Occupied(mut lint) = data.lints.entry(old_name) else {
+        cx.dcx.emit_unknown_lint(old_name);
+        cx.dcx.exit_assume_err();
     };
-
-    let old_name_prefixed = cx.str_buf.with(|buf| {
-        buf.extend(["clippy::", old_name]);
-        cx.arena.alloc_str(buf)
-    });
-    let new_name_prefixed = cx.str_buf.with(|buf| {
-        buf.extend(["clippy::", new_name]);
-        cx.arena.alloc_str(buf)
-    });
-
-    for lint in &mut renamed_lints {
-        if lint.new_name == old_name_prefixed {
-            lint.new_name = new_name_prefixed;
-        }
-    }
-    match renamed_lints.binary_search_by(|x| x.old_name.cmp(old_name_prefixed)) {
-        Ok(_) => {
-            println!("`{old_name}` already has a rename registered");
-            return;
+    let prev_lint = mem::replace(
+        lint.get_mut(),
+        Lint {
+            name_sp: Span::new(data.deprecated_file, 0..0),
+            data: LintData::Renamed(RenamedLint {
+                new_name: LintName::new_clippy(new_name),
+                version: cx.str_buf.alloc_display(cx.arena, clippy_version.rust_display()),
+            }),
         },
-        Err(idx) => {
-            renamed_lints.insert(
-                idx,
-                RenamedLint {
-                    old_name: old_name_prefixed,
-                    new_name: new_name_prefixed,
-                    version: cx.str_buf.alloc_display(cx.arena, clippy_version.rust_display()),
-                },
-            );
-        },
+    );
+    if !matches!(prev_lint.data, LintData::Active(_)) {
+        cx.dcx.emit_already_deprecated(old_name);
     }
+    cx.dcx.exit_on_err();
 
+    update_rename_targets(&mut data, old_name, LintName::new_clippy(new_name));
+    let mut updater = FileUpdater::default();
+    let prev_file = prev_lint.name_sp.file;
     let mut rename_mod = false;
-    if lints.binary_search_by(|x| x.name.cmp(new_name)).is_err() {
-        let lint = &mut lints[lint_idx];
-        if lint.module.ends_with(old_name)
-            && lint
-                .path
-                .file_stem()
-                .is_some_and(|x| x.as_encoded_bytes() == old_name.as_bytes())
+    if let Entry::Vacant(e) = data.lints.entry(new_name) {
+        if let Some((path, file)) = prev_file.path.get().rsplit_once(path::MAIN_SEPARATOR)
+            && let Some(file) = file.strip_suffix(".rs")
+            && file == old_name
         {
-            let mut new_path = lint.path.with_file_name(new_name).into_os_string();
-            new_path.push(".rs");
-            if try_rename_file(lint.path.as_ref(), new_path.as_ref()) {
+            let new_path = cx
+                .str_buf
+                .alloc_display(cx.arena, format_args!("{path}{}{new_name}.rs", path::MAIN_SEPARATOR));
+            if try_rename_file(prev_file.path.get(), new_path) {
                 rename_mod = true;
+                prev_file.path.set(new_path);
             }
-
-            lint.module = cx.str_buf.with(|buf| {
-                buf.push_str(&lint.module[..lint.module.len() - old_name.len()]);
-                buf.push_str(new_name);
-                cx.arena.alloc_str(buf)
-            });
         }
-
-        rename_test_files(
-            old_name,
-            new_name,
-            &lints[lint_idx + 1..]
-                .iter()
-                .map(|l| l.name)
-                .take_while(|&n| n.starts_with(old_name))
-                .collect::<Vec<_>>(),
-        );
-        lints[lint_idx].name = new_name;
-        lints.sort_by(|lhs, rhs| lhs.name.cmp(rhs.name));
+        e.insert(prev_lint);
+        rename_test_files(old_name, new_name, &create_ignored_prefixes(old_name, &data));
     } else {
-        println!("Renamed `clippy::{old_name}` to `clippy::{new_name}`");
+        println!("Renamed `{old_name}` to `{new_name}`");
         println!("Since `{new_name}` already exists the existing code has not been changed");
         return;
     }
@@ -201,9 +159,9 @@ pub fn rename<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, old_nam
             updater.update_file(e.path(), &mut update_fn);
         }
     }
-    generate_lint_files(UpdateMode::Change, &lints, &deprecated_lints, &renamed_lints);
+    data.gen_decls(UpdateMode::Change);
 
-    println!("Renamed `clippy::{old_name}` to `clippy::{new_name}`");
+    println!("Renamed `{old_name}` to `{new_name}`");
     println!("All code referencing the old name has been updated");
     println!("Make sure to inspect the results as some things may have been missed");
     println!("note: `cargo uibless` still needs to be run to update the test results");
@@ -211,17 +169,22 @@ pub fn rename<'cx, 'env: 'cx>(cx: ParseCx<'cx>, clippy_version: Version, old_nam
 
 /// Removes a lint's declaration and test files. Returns whether the module containing the
 /// lint was deleted.
-fn remove_lint_declaration(lint_idx: usize, lints: &mut Vec<Lint<'_>>, updater: &mut FileUpdater) -> bool {
-    let lint = lints.remove(lint_idx);
-    let delete_mod = if lints.iter().all(|l| l.module != lint.module) {
-        delete_file_if_exists(lint.path.as_ref())
+fn remove_lint_declaration(
+    name: &str,
+    lint_file: &SourceFile<'_>,
+    lint_data: &ActiveLint<'_>,
+    data: &ParsedLints<'_>,
+    updater: &mut FileUpdater,
+) -> bool {
+    let delete_mod = if data.lints.iter().all(|(_, l)| l.name_sp.file != lint_file) {
+        delete_file_if_exists(lint_file.path.get())
     } else {
-        updater.update_file(&lint.path, &mut |_, src, dst| -> UpdateStatus {
-            let mut start = &src[..lint.declaration_range.start];
+        updater.update_file(lint_file.path.get(), &mut |_, src, dst| -> UpdateStatus {
+            let mut start = &src[..lint_data.decl_range.start as usize];
             if start.ends_with("\n\n") {
                 start = &start[..start.len() - 1];
             }
-            let mut end = &src[lint.declaration_range.end..];
+            let mut end = &src[lint_data.decl_range.end as usize..];
             if end.starts_with("\n\n") {
                 end = &end[1..];
             }
@@ -231,16 +194,33 @@ fn remove_lint_declaration(lint_idx: usize, lints: &mut Vec<Lint<'_>>, updater: 
         });
         false
     };
-    delete_test_files(
-        lint.name,
-        &lints[lint_idx..]
-            .iter()
-            .map(|l| l.name)
-            .take_while(|&n| n.starts_with(lint.name))
-            .collect::<Vec<_>>(),
-    );
+    delete_test_files(name, &create_ignored_prefixes(name, data));
 
     delete_mod
+}
+
+/// Updates all renames to the old name to be renames to the new name.
+///
+/// This is needed because rustc doesn't allow a lint to be renamed to a lint that has
+/// also been renamed.
+fn update_rename_targets<'cx>(data: &mut ParsedLints<'cx>, old_name: &str, new_name: LintName<'cx>) {
+    let old_name = LintName::new_clippy(old_name);
+    for lint in data.lints.values_mut() {
+        if let LintData::Renamed(lint) = &mut lint.data
+            && lint.new_name == old_name
+        {
+            lint.new_name = new_name;
+        }
+    }
+}
+
+/// Creates a list of prefixes to ignore when
+fn create_ignored_prefixes<'cx>(name: &str, data: &ParsedLints<'cx>) -> Vec<&'cx str> {
+    data.lints
+        .keys()
+        .copied()
+        .filter(|&x| x.len() > name.len() && x.starts_with(name))
+        .collect()
 }
 
 fn collect_ui_test_names(lint: &str, ignored_prefixes: &[&str], dst: &mut Vec<(OsString, bool)>) {
@@ -286,9 +266,9 @@ fn rename_test_files(old_name: &str, new_name: &str, ignored_prefixes: &[&str]) 
         old_buf.push(name);
         new_buf.extend([new_name.as_ref(), name.slice_encoded_bytes(old_name.len()..)]);
         if is_file {
-            try_rename_file(old_buf.as_ref(), new_buf.as_ref());
+            try_rename_file(&old_buf, &new_buf);
         } else {
-            try_rename_dir(old_buf.as_ref(), new_buf.as_ref());
+            try_rename_dir(&old_buf, &new_buf);
         }
         old_buf.truncate("tests/ui/".len());
         new_buf.truncate("tests/ui/".len());
@@ -303,7 +283,7 @@ fn rename_test_files(old_name: &str, new_name: &str, ignored_prefixes: &[&str]) 
     for (name, _) in &tests {
         old_buf.push(name);
         new_buf.extend([new_name.as_ref(), name.slice_encoded_bytes(old_name.len()..)]);
-        try_rename_dir(old_buf.as_ref(), new_buf.as_ref());
+        try_rename_dir(&old_buf, &new_buf);
         old_buf.truncate("tests/ui/".len());
         new_buf.truncate("tests/ui/".len());
     }
@@ -319,9 +299,9 @@ fn delete_test_files(lint: &str, ignored_prefixes: &[&str]) {
     for &(ref name, is_file) in &tests {
         buf.push(name);
         if is_file {
-            delete_file_if_exists(buf.as_ref());
+            delete_file_if_exists(&buf);
         } else {
-            delete_dir_if_exists(buf.as_ref());
+            delete_dir_if_exists(&buf);
         }
         buf.truncate("tests/ui/".len());
     }
@@ -333,7 +313,7 @@ fn delete_test_files(lint: &str, ignored_prefixes: &[&str]) {
     collect_ui_toml_test_names(lint, ignored_prefixes, &mut tests);
     for (name, _) in &tests {
         buf.push(name);
-        delete_dir_if_exists(buf.as_ref());
+        delete_dir_if_exists(&buf);
         buf.truncate("tests/ui/".len());
     }
 }
@@ -366,11 +346,9 @@ fn uplift_update_fn<'a>(
         let mut copy_pos = 0u32;
         let mut changed = false;
         let mut cursor = Cursor::new(src);
-        while let Some(ident) = cursor.find_any_ident() {
+        while let Some(ident) = cursor.find_capture_ident() {
             match cursor.get_text(ident) {
-                "mod"
-                    if remove_mod && cursor.match_all(&[cursor::Pat::Ident(old_name), cursor::Pat::Semi], &mut []) =>
-                {
+                "mod" if remove_mod && cursor.eat_ident(old_name) && cursor.eat_semi() => {
                     dst.push_str(&src[copy_pos as usize..ident.pos as usize]);
                     dst.push_str(new_name);
                     copy_pos = cursor.pos();
@@ -379,7 +357,7 @@ fn uplift_update_fn<'a>(
                     }
                     changed = true;
                 },
-                "clippy" if cursor.match_all(&[cursor::Pat::DoubleColon, cursor::Pat::Ident(old_name)], &mut []) => {
+                "clippy" if cursor.eat_double_colon() && cursor.eat_ident(old_name) => {
                     dst.push_str(&src[copy_pos as usize..ident.pos as usize]);
                     dst.push_str(new_name);
                     copy_pos = cursor.pos();
@@ -418,7 +396,9 @@ fn rename_update_fn<'a>(
                     match text {
                         // clippy::line_name or clippy::lint-name
                         "clippy" => {
-                            if cursor.match_all(&[cursor::Pat::DoubleColon, cursor::Pat::CaptureIdent], &mut captures)
+                            if cursor
+                                .match_all(&[cursor::Pat::DoubleColon, cursor::Pat::CaptureIdent], &mut captures)
+                                .is_ok()
                                 && cursor.get_text(captures[0]) == old_name
                             {
                                 dst.push_str(&src[copy_pos as usize..captures[0].pos as usize]);
@@ -429,8 +409,11 @@ fn rename_update_fn<'a>(
                         },
                         // mod lint_name
                         "mod" => {
-                            if rename_mod && let Some(pos) = cursor.match_ident(old_name) {
-                                dst.push_str(&src[copy_pos as usize..pos as usize]);
+                            if rename_mod
+                                && let Some(mod_name) = cursor.capture_ident()
+                                && cursor.get_text(mod_name) == old_name
+                            {
+                                dst.push_str(&src[copy_pos as usize..mod_name.pos as usize]);
                                 dst.push_str(new_name);
                                 copy_pos = cursor.pos();
                                 changed = true;
@@ -439,7 +422,7 @@ fn rename_update_fn<'a>(
                         // lint_name::
                         name if rename_mod && name == old_name => {
                             let name_end = cursor.pos();
-                            if cursor.match_pat(cursor::Pat::DoubleColon) {
+                            if cursor.eat_double_colon() {
                                 dst.push_str(&src[copy_pos as usize..match_start as usize]);
                                 dst.push_str(new_name);
                                 copy_pos = name_end;
@@ -478,7 +461,9 @@ fn rename_update_fn<'a>(
                 },
                 // ::lint_name
                 TokenKind::Colon
-                    if cursor.match_all(&[cursor::Pat::DoubleColon, cursor::Pat::CaptureIdent], &mut captures)
+                    if cursor
+                        .match_all(&[cursor::Pat::DoubleColon, cursor::Pat::CaptureIdent], &mut captures)
+                        .is_ok()
                         && cursor.get_text(captures[0]) == old_name =>
                 {
                     dst.push_str(&src[copy_pos as usize..captures[0].pos as usize]);

@@ -2,24 +2,32 @@
 
 use std::ops::ControlFlow;
 
-use hir_def::TraitId;
+use hir_def::{HasModule, ImplId, TraitId, TypeAliasId};
 use rustc_abi::{Float, HasDataLayout, Integer, IntegerType, Primitive, ReprOptions};
+use rustc_hash::FxHashSet;
 use rustc_type_ir::{
     ConstKind, CoroutineArgs, DebruijnIndex, FloatTy, INNERMOST, IntTy, Interner,
     PredicatePolarity, RegionKind, TypeFoldable, TypeFolder, TypeSuperFoldable, TypeSuperVisitable,
-    TypeVisitableExt, TypeVisitor, UintTy, UniverseIndex, elaborate,
+    TypeVisitableExt, TypeVisitor, UintTy, UniverseIndex, Upcast,
+    elaborate::{self, elaborate},
     inherent::{AdtDef, GenericArg as _, IntoKind, ParamEnv as _, SliceLike, Ty as _},
     lang_items::SolverTraitLangItem,
     solve::SizedTraitKind,
 };
+use stdx::impl_from;
 
-use crate::next_solver::{
-    BoundConst, FxIndexMap, ParamEnv, Placeholder, PlaceholderConst, PlaceholderRegion,
-    PolyTraitRef,
-    infer::{
-        InferCtxt,
-        traits::{Obligation, ObligationCause, PredicateObligation},
+use crate::{
+    ImplTraitId,
+    db::{HirDatabase, InternedOpaqueTyId},
+    next_solver::{
+        BoundConst, Clauses, FxIndexMap, ParamEnv, PlaceholderConst, PlaceholderRegion,
+        PlaceholderType, PolyTraitRef, StoredClauses, StoredEarlyBinder,
+        infer::{
+            InferCtxt,
+            traits::{Obligation, ObligationCause, PredicateObligation},
+        },
     },
+    representability::Representability,
 };
 
 use super::{
@@ -419,10 +427,18 @@ pub fn sizedness_constraint_for_ty<'db>(
             .next_back()
             .and_then(|ty| sizedness_constraint_for_ty(interner, sizedness, ty)),
 
-        Adt(adt, args) => adt.struct_tail_ty(interner).and_then(|tail_ty| {
-            let tail_ty = tail_ty.instantiate(interner, args);
-            sizedness_constraint_for_ty(interner, sizedness, tail_ty)
-        }),
+        Adt(adt, args) => {
+            if crate::representability::representability(interner.db, adt.def_id())
+                == Representability::Infinite
+            {
+                return None;
+            }
+
+            adt.struct_tail_ty(interner).and_then(|tail_ty| {
+                let tail_ty = tail_ty.instantiate(interner, args).skip_norm_wip();
+                sizedness_constraint_for_ty(interner, sizedness, tail_ty)
+            })
+        }
 
         Placeholder(..) | Bound(..) | Infer(..) => {
             panic!("unexpected type `{ty:?}` in sizedness_constraint_for_ty")
@@ -435,24 +451,120 @@ pub fn apply_args_to_binder<'db, T: TypeFoldable<DbInterner<'db>>>(
     args: GenericArgs<'db>,
     interner: DbInterner<'db>,
 ) -> T {
-    let types = &mut |ty: BoundTy| args.as_slice()[ty.var.index()].expect_ty();
-    let regions = &mut |region: BoundRegion| args.as_slice()[region.var.index()].expect_region();
-    let consts = &mut |const_: BoundConst| args.as_slice()[const_.var.index()].expect_const();
+    let types = &mut |ty: BoundTy<'db>| args.as_slice()[ty.var.index()].expect_ty();
+    let regions =
+        &mut |region: BoundRegion<'db>| args.as_slice()[region.var.index()].expect_region();
+    let consts = &mut |const_: BoundConst<'db>| args.as_slice()[const_.var.index()].expect_const();
     let mut instantiate = BoundVarReplacer::new(interner, FnMutDelegate { types, regions, consts });
     b.skip_binder().fold_with(&mut instantiate)
 }
 
-pub fn explicit_item_bounds<'db>(
-    interner: DbInterner<'db>,
-    def_id: SolverDefId,
-) -> EarlyBinder<'db, impl DoubleEndedIterator<Item = Clause<'db>> + ExactSizeIterator> {
-    let db = interner.db();
-    let clauses = match def_id {
-        SolverDefId::TypeAliasId(type_alias) => crate::lower::type_alias_bounds(db, type_alias),
-        SolverDefId::InternedOpaqueTyId(id) => id.predicates(db),
-        _ => panic!("Unexpected GenericDefId"),
-    };
-    clauses.map_bound(|clauses| clauses.iter().copied())
+#[derive(salsa::Supertype)]
+pub(crate) enum ItemWithBounds<'db> {
+    TypeAliasId(TypeAliasId),
+    InternedOpaqueTyId(InternedOpaqueTyId<'db>),
+}
+impl_from!(impl<'db> TypeAliasId, InternedOpaqueTyId<'db> for ItemWithBounds<'db>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ItemBounds {
+    bounds: StoredEarlyBinder<StoredClauses>,
+    non_self_bounds_start: u32,
+}
+
+impl ItemBounds {
+    #[inline]
+    pub(crate) fn of_solver_def<'db>(
+        db: &'db dyn HirDatabase,
+        def_id: SolverDefId<'db>,
+    ) -> &'db ItemBounds {
+        let def_id = match def_id {
+            SolverDefId::TypeAliasId(def_id) => def_id.into(),
+            SolverDefId::InternedOpaqueTyId(def_id) => def_id.into(),
+            _ => panic!("unexpected SolverDefId"),
+        };
+        ItemBounds::of(db, def_id)
+    }
+
+    #[inline]
+    pub(crate) fn all_bounds(&self) -> EarlyBinder<'_, impl Iterator<Item = Clause<'_>>> {
+        self.bounds.get().map_bound(|it| it.iter())
+    }
+
+    #[inline]
+    pub(crate) fn self_bounds(&self) -> EarlyBinder<'_, impl Iterator<Item = Clause<'_>>> {
+        self.bounds
+            .get()
+            .map_bound(|it| it.as_slice()[..self.non_self_bounds_start as usize].iter().copied())
+    }
+
+    #[inline]
+    pub(crate) fn non_self_bounds(&self) -> EarlyBinder<'_, impl Iterator<Item = Clause<'_>>> {
+        self.bounds
+            .get()
+            .map_bound(|it| it.as_slice()[self.non_self_bounds_start as usize..].iter().copied())
+    }
+}
+
+#[salsa::tracked]
+impl ItemBounds {
+    #[allow(
+        clippy::drop_non_drop,
+        reason = "this happens in a Salsa macro, not sure why only here"
+    )]
+    #[salsa::tracked]
+    fn of(db: &dyn HirDatabase, def_id: ItemWithBounds<'_>) -> ItemBounds {
+        let (krate, explicit_bounds) = match def_id {
+            ItemWithBounds::TypeAliasId(type_alias) => (
+                type_alias.krate(db),
+                &crate::lower::type_alias_bounds_with_diagnostics(db, type_alias).value,
+            ),
+            ItemWithBounds::InternedOpaqueTyId(id) => {
+                let loc = id.loc(db);
+                let krate = match loc {
+                    ImplTraitId::ReturnTypeImplTrait(def, _) => def.krate(db),
+                    ImplTraitId::TypeAliasImplTrait(def, _) => def.krate(db),
+                };
+                (krate, loc.bounds(db))
+            }
+        };
+        let interner = DbInterner::new_with(db, krate);
+
+        let all_bounds =
+            elaborate(interner, explicit_bounds.all_bounds().skip_binder().iter().copied());
+        let self_bounds =
+            elaborate(interner, explicit_bounds.self_bounds().skip_binder().iter().copied())
+                .filter_only_self();
+
+        let self_bounds = FxHashSet::from_iter(self_bounds);
+        let non_self_bounds = all_bounds.filter(|bound| !self_bounds.contains(bound));
+
+        let non_self_bounds_start = self_bounds.len() as u32;
+        let bounds = StoredEarlyBinder::bind(
+            Clauses::new_from_iter(self_bounds.iter().copied().chain(non_self_bounds)).store(),
+        );
+
+        ItemBounds { bounds, non_self_bounds_start }
+    }
+}
+
+#[salsa::tracked]
+pub(crate) fn impl_super_outlives(
+    db: &dyn HirDatabase,
+    impl_: ImplId,
+) -> StoredEarlyBinder<StoredClauses> {
+    let interner = DbInterner::new_with(db, impl_.krate(db));
+    let trait_ref = db.impl_trait(impl_).expect("invalid impl passed to trait solver");
+    let result = trait_ref.map_bound(|trait_ref| {
+        let clause: Clause<'_> = trait_ref.upcast(interner);
+        elaborate(interner, [clause]).filter(|clause| {
+            matches!(
+                clause.kind().skip_binder(),
+                ClauseKind::TypeOutlives(_) | ClauseKind::RegionOutlives(_)
+            )
+        })
+    });
+    StoredEarlyBinder::bind(Clauses::new_from_iter(result.skip_binder()).store())
 }
 
 pub struct ContainsTypeErrors;
@@ -471,9 +583,9 @@ impl<'db> TypeVisitor<DbInterner<'db>> for ContainsTypeErrors {
 /// The inverse of [`BoundVarReplacer`]: replaces placeholders with the bound vars from which they came.
 pub struct PlaceholderReplacer<'a, 'db> {
     infcx: &'a InferCtxt<'db>,
-    mapped_regions: FxIndexMap<PlaceholderRegion, BoundRegion>,
-    mapped_types: FxIndexMap<Placeholder<BoundTy>, BoundTy>,
-    mapped_consts: FxIndexMap<PlaceholderConst, BoundConst>,
+    mapped_regions: FxIndexMap<PlaceholderRegion<'db>, BoundRegion<'db>>,
+    mapped_types: FxIndexMap<PlaceholderType<'db>, BoundTy<'db>>,
+    mapped_consts: FxIndexMap<PlaceholderConst<'db>, BoundConst<'db>>,
     universe_indices: &'a [Option<UniverseIndex>],
     current_index: DebruijnIndex,
 }
@@ -481,9 +593,9 @@ pub struct PlaceholderReplacer<'a, 'db> {
 impl<'a, 'db> PlaceholderReplacer<'a, 'db> {
     pub fn replace_placeholders<T: TypeFoldable<DbInterner<'db>>>(
         infcx: &'a InferCtxt<'db>,
-        mapped_regions: FxIndexMap<PlaceholderRegion, BoundRegion>,
-        mapped_types: FxIndexMap<Placeholder<BoundTy>, BoundTy>,
-        mapped_consts: FxIndexMap<PlaceholderConst, BoundConst>,
+        mapped_regions: FxIndexMap<PlaceholderRegion<'db>, BoundRegion<'db>>,
+        mapped_types: FxIndexMap<PlaceholderType<'db>, BoundTy<'db>>,
+        mapped_consts: FxIndexMap<PlaceholderConst<'db>, BoundConst<'db>>,
         universe_indices: &'a [Option<UniverseIndex>],
         value: T,
     ) -> T {
@@ -690,7 +802,7 @@ pub(crate) fn clauses_as_obligations<'db>(
     param_env: ParamEnv<'db>,
 ) -> impl Iterator<Item = PredicateObligation<'db>> {
     clauses.into_iter().map(move |clause| Obligation {
-        cause: cause.clone(),
+        cause,
         param_env,
         predicate: clause.as_predicate(),
         recursion_depth: 0,

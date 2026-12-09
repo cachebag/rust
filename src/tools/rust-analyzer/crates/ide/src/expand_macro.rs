@@ -1,4 +1,3 @@
-use hir::db::ExpandDatabase;
 use hir::{ExpandResult, InFile, Semantics};
 use ide_db::{
     FileId, RootDatabase, base_db::Crate, helpers::pick_best_token,
@@ -6,7 +5,8 @@ use ide_db::{
 };
 use span::{SpanMap, TextRange, TextSize};
 use stdx::format_to;
-use syntax::{AstNode, NodeOrToken, SyntaxKind, SyntaxNode, T, ast, ted};
+use syntax::syntax_editor::SyntaxEditor;
+use syntax::{AstNode, NodeOrToken, SyntaxKind, SyntaxNode, T, ast};
 
 use crate::FilePosition;
 
@@ -54,8 +54,9 @@ pub(crate) fn expand_macro(db: &RootDatabase, position: FilePosition) -> Option<
         let InFile { file_id, value: tokens } =
             hir::InMacroFile::new(macro_file, descended).upmap_once(db);
         let token = sema.parse_or_expand(file_id).covering_element(tokens[0]).into_token()?;
-        let attr = token.parent_ancestors().find_map(ast::Attr::cast)?;
+        let attr = token.parent_ancestors().find_map(ast::Meta::cast)?;
         let expansions = sema.expand_derive_macro(&attr)?;
+        let ast::Meta::TokenTreeMeta(attr) = attr else { return None };
         let idx = attr
             .token_tree()?
             .token_trees_and_tokens()
@@ -63,15 +64,15 @@ pub(crate) fn expand_macro(db: &RootDatabase, position: FilePosition) -> Option<
             .take_while(|it| it != &token)
             .filter(|it| it.kind() == T![,])
             .count();
-        let ExpandResult { err, value: expansion } = expansions.get(idx)?.clone();
+        let ExpandResult { err, value: expansion } = expansions.get(idx)?.clone()?;
         let expansion_file_id = sema.hir_file_for(&expansion).macro_file()?;
-        let expansion_span_map = db.expansion_span_map(expansion_file_id);
+        let expansion_span_map = expansion_file_id.expansion_span_map(db);
         let mut expansion = format(
             db,
             SyntaxKind::MACRO_ITEMS,
             position.file_id,
             expansion,
-            &expansion_span_map,
+            expansion_span_map,
             krate,
         );
         if let Some(err) = err {
@@ -152,17 +153,16 @@ fn expand_macro_recur(
             .or_else(|| sema.expand_allowed_builtins(macro_call))?,
         item => sema.expand_attr_macro(item)?.map(|it| it.value),
     };
-    let expanded = expanded.clone_for_update();
     if let Some(err) = err {
         format_to!(error, "\n{}", err.render_to_string(sema.db));
     }
     let file_id =
         sema.hir_file_for(&expanded).macro_file().expect("expansion must produce a macro file");
-    let expansion_span_map = sema.db.expansion_span_map(file_id);
+    let expansion_span_map = file_id.expansion_span_map(sema.db);
     result_span_map.merge(
         TextRange::at(offset_in_original_node, macro_call.syntax().text_range().len()),
         expanded.text_range().len(),
-        &expansion_span_map,
+        expansion_span_map,
     );
     Some(expand(sema, expanded, error, result_span_map, u32::from(offset_in_original_node) as i32))
 }
@@ -174,6 +174,7 @@ fn expand(
     result_span_map: &mut SpanMap,
     mut offset_in_original_node: i32,
 ) -> SyntaxNode {
+    let (editor, expanded) = SyntaxEditor::new(expanded);
     let children = expanded.descendants().filter_map(ast::Item::cast);
     let mut replacements = Vec::new();
 
@@ -199,8 +200,8 @@ fn expand(
         }
     }
 
-    replacements.into_iter().rev().for_each(|(old, new)| ted::replace(old.syntax(), new));
-    expanded
+    replacements.into_iter().rev().for_each(|(old, new)| editor.replace(old.syntax(), new));
+    editor.finish().new_root().clone()
 }
 
 fn format(
@@ -235,13 +236,13 @@ fn _format(
     file_id: FileId,
     expansion: &str,
 ) -> Option<String> {
-    use ide_db::base_db::RootQueryDb;
+    use ide_db::base_db::relevant_crates;
 
     // hack until we get hygiene working (same character amount to preserve formatting as much as possible)
     const DOLLAR_CRATE_REPLACE: &str = "__r_a_";
     const BUILTIN_REPLACE: &str = "builtin__POUND";
     let expansion =
-        expansion.replace("$crate", DOLLAR_CRATE_REPLACE).replace("builtin #", BUILTIN_REPLACE);
+        expansion.replace("$crate", DOLLAR_CRATE_REPLACE).replace("k#", BUILTIN_REPLACE);
     let (prefix, suffix) = match kind {
         SyntaxKind::MACRO_PAT => ("fn __(", ": u32);"),
         SyntaxKind::MACRO_EXPR | SyntaxKind::MACRO_STMTS => ("fn __() {", "}"),
@@ -250,7 +251,7 @@ fn _format(
     };
     let expansion = format!("{prefix}{expansion}{suffix}");
 
-    let &crate_id = db.relevant_crates(file_id).iter().next()?;
+    let &crate_id = relevant_crates(db, file_id).iter().next()?;
     let edition = crate_id.data(db).edition;
 
     #[allow(clippy::disallowed_methods)]
@@ -271,9 +272,8 @@ fn _format(
     let captured_stdout = String::from_utf8(output.stdout).ok()?;
 
     if output.status.success() && !captured_stdout.trim().is_empty() {
-        let output = captured_stdout
-            .replace(DOLLAR_CRATE_REPLACE, "$crate")
-            .replace(BUILTIN_REPLACE, "builtin #");
+        let output =
+            captured_stdout.replace(DOLLAR_CRATE_REPLACE, "$crate").replace(BUILTIN_REPLACE, "k#");
         let output = output.trim().strip_prefix(prefix)?;
         let output = match kind {
             SyntaxKind::MACRO_PAT => {
@@ -356,7 +356,7 @@ fn main() {
 "#,
             expect![[r#"
                 bar!
-                for _ in 0..42{}"#]],
+                for _ in 0..42 {}"#]],
         );
     }
 
@@ -432,9 +432,9 @@ fn main() {
             expect![[r#"
                 match_ast!
                 {
-                    if let Some(it) = ast::TraitDef::cast(container.clone()){}
-                    else if let Some(it) = ast::ImplDef::cast(container.clone()){}
-                    else {
+                    if let Some(it) = ast::TraitDef::cast(container.clone()){
+                    }else if let Some(it) = ast::ImplDef::cast(container.clone()){
+                    }else {
                         {
                             continue
                         }
@@ -447,6 +447,7 @@ fn main() {
     fn macro_expand_match_ast_inside_let_statement() {
         check(
             r#"
+//- minicore: try
 macro_rules! match_ast {
     (match $node:ident { $($tt:tt)* }) => { match_ast!(match ($node) { $($tt)* }) };
     (match ($node:expr) {}) => {{}};
@@ -583,26 +584,16 @@ fn main() {
     fn macro_expand_derive() {
         check(
             r#"
-//- proc_macros: identity
-//- minicore: clone, derive
+//- proc_macros: identity, derive_identity
+//- minicore: derive
 
 #[proc_macros::identity]
-#[derive(C$0lone)]
+#[derive(proc_macros::DeriveIde$0ntity)]
 struct Foo {}
 "#,
             expect![[r#"
-                Clone
-                impl <>core::clone::Clone for Foo< >where {
-                    fn clone(&self) -> Self {
-                        match self {
-                            Foo{}
-                             => Foo{}
-                            ,
-
-                            }
-                    }
-
-                    }"#]],
+                proc_macros::DeriveIdentity
+                struct Foo {}"#]],
         );
     }
 
@@ -610,15 +601,17 @@ struct Foo {}
     fn macro_expand_derive2() {
         check(
             r#"
-//- minicore: copy, clone, derive
+//- proc_macros: derive_identity
+//- minicore: derive
 
-#[derive(Cop$0y)]
-#[derive(Clone)]
+#[derive(proc_macros::$0DeriveIdentity)]
+#[derive(proc_macros::DeriveIdentity)]
 struct Foo {}
 "#,
             expect![[r#"
-                Copy
-                impl <>core::marker::Copy for Foo< >where{}"#]],
+                proc_macros::DeriveIdentity
+                #[derive(proc_macros::DeriveIdentity)]
+                struct Foo {}"#]],
         );
     }
 
@@ -626,35 +619,27 @@ struct Foo {}
     fn macro_expand_derive_multi() {
         check(
             r#"
-//- minicore: copy, clone, derive
+//- proc_macros: derive_identity
+//- minicore: derive
 
-#[derive(Cop$0y, Clone)]
+#[derive(proc_macros::DeriveIdent$0ity, proc_macros::DeriveIdentity)]
 struct Foo {}
 "#,
             expect![[r#"
-                Copy
-                impl <>core::marker::Copy for Foo< >where{}"#]],
+                proc_macros::DeriveIdentity
+                struct Foo {}"#]],
         );
         check(
             r#"
-//- minicore: copy, clone, derive
+//- proc_macros: derive_identity
+//- minicore: derive
 
-#[derive(Copy, Cl$0one)]
+#[derive(proc_macros::DeriveIdentity, proc_macros::De$0riveIdentity)]
 struct Foo {}
 "#,
             expect![[r#"
-                Clone
-                impl <>core::clone::Clone for Foo< >where {
-                    fn clone(&self) -> Self {
-                        match self {
-                            Foo{}
-                             => Foo{}
-                            ,
-
-                            }
-                    }
-
-                    }"#]],
+                proc_macros::DeriveIdentity
+                struct Foo {}"#]],
         );
     }
 
@@ -797,7 +782,6 @@ foo();
                 macro_rules! foo {
                     () => {
                         fn item(){}
-
                     };
                 }
                 foo();"#]],
@@ -862,6 +846,21 @@ struct S {
             expect![[r#"
                 foo!
                 u32"#]],
+        );
+    }
+
+    #[test]
+    fn regression_21489() {
+        check(
+            r#"
+//- proc_macros: derive_identity
+//- minicore: derive, fmt
+#[derive(Debug, proc_macros::DeriveIdentity$0)]
+struct Foo;
+        "#,
+            expect![[r#"
+                proc_macros::DeriveIdentity
+                struct Foo;"#]],
         );
     }
 }

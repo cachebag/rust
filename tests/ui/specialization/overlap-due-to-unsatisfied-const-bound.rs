@@ -1,16 +1,15 @@
 // Regression test for #140571. The compiler used to ICE
 
-#![feature(min_generic_const_args, specialization)]
-//~^ WARN the feature `specialization` is incomplete
-//~| WARN the feature `min_generic_const_args` is incomplete
+#![feature(gca_min_const_items, specialization)]
+
+use std::gca;
 
 pub trait IsVoid {
-    #[type_const]
+    #[rustc_always_gca]
     const IS_VOID: bool;
 }
 impl<T> IsVoid for T {
-    #[type_const]
-    default const IS_VOID: bool = false;
+    default const IS_VOID: bool = gca!(false);
 }
 
 pub trait NotVoid {}

@@ -76,9 +76,21 @@ pub struct Fixture {
     /// Version and repository URL of the crate can optionally be specified; if
     /// either one is specified, the other must also be specified.
     ///
+    /// Target kind can optionally be specified, accepted values are:
+    /// - lib (default)
+    /// - proc-macro
+    /// - bin
+    /// - example
+    /// - test
+    /// - bench
+    /// - custom-build
+    /// - other
+    ///
     /// Syntax:
     /// - `crate:my_awesome_lib`
     /// - `crate:my_awesome_lib@0.0.1,https://example.com/repo.git`
+    /// - `crate:bin:my_awesome_lib`
+    /// - `crate:bin:my_awesome_lib@0.0.1,https://example.com/repo.git`
     pub krate: Option<String>,
     /// Specifies dependencies of this crate. This must be used with `crate` meta.
     ///
@@ -399,6 +411,7 @@ impl MiniCore {
     ///
     /// This is probably over-engineered to support flags dependencies.
     pub fn source_code(mut self, raw_source: &str) -> String {
+        let raw_source = raw_source.replace("\r\n", "\n").replace('\r', "\n");
         let mut buf = String::new();
         let mut lines = raw_source.split_inclusive('\n');
 
@@ -507,7 +520,7 @@ impl MiniCore {
                 active_regions.drain(active_regions.len() - active_line_region..);
             }
             if inactive_line_region > 0 {
-                inactive_regions.drain(inactive_regions.len() - active_line_region..);
+                inactive_regions.drain(inactive_regions.len() - inactive_line_region..);
             }
         }
 
@@ -579,4 +592,13 @@ mod m;
     );
     assert_eq!("/lib.rs", meta.path);
     assert_eq!(2, meta.env.len());
+}
+
+#[test]
+fn minicore_source_code_normalizes_line_endings() {
+    let source = MiniCore::RAW_SOURCE.replace("\r\n", "\n").replace('\r', "\n");
+    let source = source.replace('\n', "\r\n");
+    let source = MiniCore::from_flags(["option"]).source_code(&source);
+
+    assert!(!source.contains('\r'));
 }

@@ -1,3 +1,4 @@
+use hir::PathResolution;
 use ide_db::assists::AssistId;
 use syntax::{
     AstNode,
@@ -21,9 +22,17 @@ use crate::{AssistContext, Assists};
 //     todo!()
 // }
 // ```
-pub(crate) fn unwrap_type_to_generic_arg(acc: &mut Assists, ctx: &AssistContext<'_>) -> Option<()> {
+pub(crate) fn unwrap_type_to_generic_arg(
+    acc: &mut Assists,
+    ctx: &AssistContext<'_, '_>,
+) -> Option<()> {
     let path_type = ctx.find_node_at_offset::<ast::PathType>()?;
+
     let path = path_type.path()?;
+    if let Some(PathResolution::Def(hir::ModuleDef::Trait(_))) = ctx.sema.resolve_path(&path) {
+        return None;
+    }
+
     let segment = path.segment()?;
     let args_list = segment.generic_arg_list()?;
 
@@ -46,7 +55,7 @@ pub(crate) fn unwrap_type_to_generic_arg(acc: &mut Assists, ctx: &AssistContext<
         format!("Unwrap type to type argument {generic_arg}"),
         path_type.syntax().text_range(),
         |builder| {
-            let mut editor = builder.make_editor(path_type.syntax());
+            let editor = builder.make_editor(path_type.syntax());
             editor.replace(path_type.syntax(), generic_arg.syntax());
 
             builder.add_file_edits(ctx.vfs_file_id(), editor);
@@ -150,6 +159,48 @@ enum Foo<T> {
 fn test() {
     let foo: i32 = todo!();
 }
+"#,
+        );
+    }
+    #[test]
+    fn not_applicable_on_trait_in_impl() {
+        check_assist_not_applicable(
+            unwrap_type_to_generic_arg,
+            r#"
+//- minicore: from
+struct Wrapper<T>(T);
+struct Foo;
+impl $0From<Wrapper<i32>> for Foo {}
+"#,
+        );
+    }
+
+    #[test]
+    fn applicable_inside_trait_args() {
+        check_assist(
+            unwrap_type_to_generic_arg,
+            r#"
+//- minicore: from
+struct Wrapper<T>(T);
+struct Foo;
+impl From<$0Wrapper<i32>> for Foo {}
+"#,
+            r#"
+struct Wrapper<T>(T);
+struct Foo;
+impl From<i32> for Foo {}
+"#,
+        );
+    }
+
+    #[test]
+    fn not_applicable_on_trait_bound() {
+        check_assist_not_applicable(
+            unwrap_type_to_generic_arg,
+            r#"
+//- minicore: from
+struct Wrapper<T>(T);
+fn f<T: $0From<Wrapper<i32>>>() {}
 "#,
         );
     }

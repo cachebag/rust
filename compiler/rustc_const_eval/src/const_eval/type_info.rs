@@ -1,10 +1,16 @@
-use rustc_abi::FieldIdx;
-use rustc_ast::Mutability;
-use rustc_hir::LangItem;
-use rustc_middle::span_bug;
-use rustc_middle::ty::layout::TyAndLayout;
-use rustc_middle::ty::{self, Const, ScalarInt, Ty};
-use rustc_span::{Symbol, sym};
+mod adt;
+mod intrinsics;
+
+use rustc_abi::{ExternAbi, FieldIdx};
+use rustc_attr_ir::Attribute::Tool;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_attr_ir::{AttrItem, Attribute, AttributeKind, HasAttrs};
+use rustc_hir::intravisit::HirTyCtxt;
+use rustc_lint_defs::{Reflectiveness, ToolOptions};
+use rustc_middle::ty::layout::HasTyCtxt;
+use rustc_middle::ty::{self, AdtKind, FnHeader, FnSigKind, FnSigTys, Ty, TyCtxt};
+use rustc_span::def_id::DefId;
+use rustc_span::{Symbol, span_bug, sym};
 
 use crate::const_eval::CompileTimeMachine;
 use crate::interpret::{
@@ -13,365 +19,287 @@ use crate::interpret::{
 };
 
 impl<'tcx> InterpCx<'tcx, CompileTimeMachine<'tcx>> {
-    /// Writes a `core::mem::type_info::TypeInfo` for a given type, `ty` to the given place.
-    pub(crate) fn write_type_info(
+    // A general method to write an array to a static slice place.
+    fn allocate_fill_and_write_slice_ptr(
         &mut self,
-        ty: Ty<'tcx>,
-        dest: &impl Writeable<'tcx, CtfeProvenance>,
+        slice_place: &impl Writeable<'tcx, CtfeProvenance>,
+        len: u64,
+        writer: impl Fn(&mut Self, /* index */ u64, MPlaceTy<'tcx>) -> InterpResult<'tcx>,
     ) -> InterpResult<'tcx> {
-        let ty_struct = self.tcx.require_lang_item(LangItem::Type, self.tcx.span);
-        let ty_struct = self.tcx.type_of(ty_struct).no_bound_vars().unwrap();
-        assert_eq!(ty_struct, dest.layout().ty);
-        let ty_struct = ty_struct.ty_adt_def().unwrap().non_enum_variant();
-        // Fill all fields of the `TypeInfo` struct.
-        for (idx, field) in ty_struct.fields.iter_enumerated() {
-            let field_dest = self.project_field(dest, idx)?;
-            let downcast = |name: Symbol| {
-                let variants = field_dest.layout().ty.ty_adt_def().unwrap().variants();
-                let variant_id = variants
-                    .iter_enumerated()
-                    .find(|(_idx, var)| var.name == name)
-                    .unwrap_or_else(|| panic!("got {name} but expected one of {variants:#?}"))
-                    .0;
-
-                interp_ok((variant_id, self.project_downcast(&field_dest, variant_id)?))
-            };
-            let ptr_bit_width = || self.tcx.data_layout.pointer_size().bits();
-            match field.name {
-                sym::kind => {
-                    let variant_index = match ty.kind() {
-                        ty::Tuple(fields) => {
-                            let (variant, variant_place) = downcast(sym::Tuple)?;
-                            // project to the single tuple variant field of `type_info::Tuple` struct type
-                            let tuple_place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-                            assert_eq!(
-                                1,
-                                tuple_place
-                                    .layout()
-                                    .ty
-                                    .ty_adt_def()
-                                    .unwrap()
-                                    .non_enum_variant()
-                                    .fields
-                                    .len()
-                            );
-                            self.write_tuple_fields(tuple_place, fields, ty)?;
-                            variant
-                        }
-                        ty::Array(ty, len) => {
-                            let (variant, variant_place) = downcast(sym::Array)?;
-                            let array_place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-
-                            self.write_array_type_info(array_place, *ty, *len)?;
-
-                            variant
-                        }
-                        ty::Slice(ty) => {
-                            let (variant, variant_place) = downcast(sym::Slice)?;
-                            let slice_place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-
-                            self.write_slice_type_info(slice_place, *ty)?;
-
-                            variant
-                        }
-                        ty::Bool => {
-                            let (variant, _variant_place) = downcast(sym::Bool)?;
-                            variant
-                        }
-                        ty::Char => {
-                            let (variant, _variant_place) = downcast(sym::Char)?;
-                            variant
-                        }
-                        ty::Int(int_ty) => {
-                            let (variant, variant_place) = downcast(sym::Int)?;
-                            let place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-                            self.write_int_type_info(
-                                place,
-                                int_ty.bit_width().unwrap_or_else(/* isize */ ptr_bit_width),
-                                true,
-                            )?;
-                            variant
-                        }
-                        ty::Uint(uint_ty) => {
-                            let (variant, variant_place) = downcast(sym::Int)?;
-                            let place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-                            self.write_int_type_info(
-                                place,
-                                uint_ty.bit_width().unwrap_or_else(/* usize */ ptr_bit_width),
-                                false,
-                            )?;
-                            variant
-                        }
-                        ty::Float(float_ty) => {
-                            let (variant, variant_place) = downcast(sym::Float)?;
-                            let place = self.project_field(&variant_place, FieldIdx::ZERO)?;
-                            self.write_float_type_info(place, float_ty.bit_width())?;
-                            variant
-                        }
-                        ty::Str => {
-                            let (variant, _variant_place) = downcast(sym::Str)?;
-                            variant
-                        }
-                        ty::Ref(_, ty, mutability) => {
-                            let (variant, variant_place) = downcast(sym::Reference)?;
-                            let reference_place =
-                                self.project_field(&variant_place, FieldIdx::ZERO)?;
-                            self.write_reference_type_info(reference_place, *ty, *mutability)?;
-
-                            variant
-                        }
-                        ty::RawPtr(ty, mutability) => {
-                            let (variant, variant_place) = downcast(sym::Pointer)?;
-                            let pointer_place =
-                                self.project_field(&variant_place, FieldIdx::ZERO)?;
-
-                            self.write_pointer_type_info(pointer_place, *ty, *mutability)?;
-
-                            variant
-                        }
-                        ty::Adt(_, _)
-                        | ty::Foreign(_)
-                        | ty::Pat(_, _)
-                        | ty::FnDef(..)
-                        | ty::FnPtr(..)
-                        | ty::UnsafeBinder(..)
-                        | ty::Dynamic(..)
-                        | ty::Closure(..)
-                        | ty::CoroutineClosure(..)
-                        | ty::Coroutine(..)
-                        | ty::CoroutineWitness(..)
-                        | ty::Never
-                        | ty::Alias(..)
-                        | ty::Param(_)
-                        | ty::Bound(..)
-                        | ty::Placeholder(_)
-                        | ty::Infer(..)
-                        | ty::Error(_) => downcast(sym::Other)?.0,
-                    };
-                    self.write_discriminant(variant_index, &field_dest)?
-                }
-                sym::size => {
-                    let layout = self.layout_of(ty)?;
-                    let variant_index = if layout.is_sized() {
-                        let (variant, variant_place) = downcast(sym::Some)?;
-                        let size_field_place =
-                            self.project_field(&variant_place, FieldIdx::ZERO)?;
-                        self.write_scalar(
-                            ScalarInt::try_from_target_usize(layout.size.bytes(), self.tcx.tcx)
-                                .unwrap(),
-                            &size_field_place,
-                        )?;
-                        variant
-                    } else {
-                        downcast(sym::None)?.0
-                    };
-                    self.write_discriminant(variant_index, &field_dest)?;
-                }
-                other => span_bug!(self.tcx.span, "unknown `Type` field {other}"),
-            }
-        }
-
-        interp_ok(())
-    }
-
-    pub(crate) fn write_tuple_fields(
-        &mut self,
-        tuple_place: impl Writeable<'tcx, CtfeProvenance>,
-        fields: &[Ty<'tcx>],
-        tuple_ty: Ty<'tcx>,
-    ) -> InterpResult<'tcx> {
-        // project into the `type_info::Tuple::fields` field
-        let fields_slice_place = self.project_field(&tuple_place, FieldIdx::ZERO)?;
-        // get the `type_info::Field` type from `fields: &[Field]`
-        let field_type = fields_slice_place
+        // Array element type
+        let field_ty = slice_place
             .layout()
             .ty
             .builtin_deref(false)
             .unwrap()
             .sequence_element_type(self.tcx.tcx);
-        // Create an array with as many elements as the number of fields in the inspected tuple
-        let fields_layout =
-            self.layout_of(Ty::new_array(self.tcx.tcx, field_type, fields.len() as u64))?;
-        let fields_place = self.allocate(fields_layout, MemoryKind::Stack)?;
-        let mut fields_places = self.project_array_fields(&fields_place)?;
 
-        let tuple_layout = self.layout_of(tuple_ty)?;
+        // Allocate an array
+        let array_layout = self.layout_of(Ty::new_array(self.tcx.tcx, field_ty, len))?;
+        let array_place = self.allocate(array_layout, MemoryKind::Stack)?;
 
-        while let Some((i, place)) = fields_places.next(self)? {
-            let field_ty = fields[i as usize];
-            self.write_field(field_ty, place, tuple_layout, i)?;
+        // Fill the array fields
+        let mut field_places = self.project_array_fields(&array_place)?;
+        while let Some((i, place)) = field_places.next(self)? {
+            writer(self, i, place)?;
         }
 
-        let fields_place = fields_place.map_provenance(CtfeProvenance::as_immutable);
-
-        let ptr = Immediate::new_slice(fields_place.ptr(), fields.len() as u64, self);
-
-        self.write_immediate(ptr, &fields_slice_place)
+        // Write the slice pointing to the array
+        let array_place = array_place.map_provenance(CtfeProvenance::as_immutable);
+        let ptr = Immediate::new_slice(array_place.ptr(), len, self);
+        self.write_immediate(ptr, slice_place)
     }
 
-    fn write_field(
+    /// Writes a `core::mem::type_info::TypeKind` for a given type, `ty` to the given place.
+    pub(crate) fn write_type_kind(
         &mut self,
-        field_ty: Ty<'tcx>,
-        place: MPlaceTy<'tcx>,
-        layout: TyAndLayout<'tcx>,
-        idx: u64,
+        ty: Ty<'tcx>,
+        dest: &impl Writeable<'tcx, CtfeProvenance>,
     ) -> InterpResult<'tcx> {
-        for (field_idx, field_ty_field) in
-            place.layout.ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
+        let ty_enum = self.tcx.require_lang_item(LangItem::TypeKind, self.tcx.span);
+        let ty_enum = self.tcx.type_of(ty_enum).no_bound_vars().unwrap();
+        assert_eq!(ty_enum, dest.layout().ty);
+
+        let (variant_index, _) = self.project_downcast_named(
+            dest,
+            match ty.kind() {
+                ty::Adt(def, _) => match def.adt_kind() {
+                    AdtKind::Struct => sym::Struct,
+                    AdtKind::Union => sym::Union,
+                    AdtKind::Enum => sym::Enum,
+                },
+                ty::Tuple(_) => sym::Tuple,
+                ty::Array(_, _) => sym::Array,
+                ty::Slice(_) => sym::Slice,
+                ty::Bool => sym::Bool,
+                ty::Char => sym::Char,
+                ty::Int(_) => sym::Int,
+                ty::Uint(_) => sym::Int,
+                ty::Float(_) => sym::Float,
+                ty::Str => sym::Str,
+                ty::Ref(_, _, _) => sym::Reference,
+                ty::RawPtr(_, _) => sym::Pointer,
+                ty::Dynamic(_, _) => sym::DynTrait,
+                ty::FnPtr(_, _) => sym::FnPtr,
+                ty::Never => sym::Never,
+                ty::Foreign(_)
+                | ty::Pat(_, _)
+                | ty::FnDef(..)
+                | ty::UnsafeBinder(..)
+                | ty::Closure(..)
+                | ty::CoroutineClosure(..)
+                | ty::Coroutine(..)
+                | ty::CoroutineWitness(..)
+                | ty::Alias(..)
+                | ty::Param(_)
+                | ty::Bound(..)
+                | ty::Placeholder(_)
+                | ty::Infer(..)
+                | ty::Error(_) => sym::Other,
+                ty::View(..) => unimplemented!(), // FIXME(scrabsha)
+            },
+        )?;
+        self.write_discriminant(variant_index, dest)?;
+
+        interp_ok(())
+    }
+
+    pub(crate) fn write_type_id_generics(
+        &mut self,
+        place: &impl Writeable<'tcx, CtfeProvenance>,
+        ty: Ty<'tcx>,
+    ) -> InterpResult<'tcx> {
+        let generics: ty::Binder<'_, ty::GenericArgs<'_>> = match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(..)
+            | ty::Uint(..)
+            | ty::Float(..)
+            | ty::Foreign(..)
+            | ty::Str
+            | ty::Array(..)
+            | ty::Pat(..)
+            | ty::RawPtr(..)
+            | ty::Ref(..)
+            | ty::FnPtr(..)
+            | ty::Dynamic(..)
+            | ty::CoroutineWitness(..)
+            | ty::Never
+            | ty::Tuple(..)
+            | ty::Alias(..)
+            | ty::Param(..)
+            | ty::Bound(..)
+            | ty::Placeholder(..)
+            | ty::Infer(..)
+            | ty::Error(..)
+            | ty::Slice(..) => ty::Binder::dummy(ty::GenericArgs::default()),
+            ty::Adt(_, args) => ty::Binder::dummy(args),
+            ty::FnDef(_, binder) => binder,
+            ty::UnsafeBinder(binder) => binder.rebind(ty::GenericArgs::default()),
+            ty::Closure(_, args) => ty::Binder::dummy(args),
+            ty::CoroutineClosure(_, args) => ty::Binder::dummy(args),
+            ty::Coroutine(_, args) => ty::Binder::dummy(args),
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
+        };
+
+        // FIXME(type_info): also provide the late bound vars to reflection
+        let generics = generics.skip_binder();
+
+        self.write_generics(place, generics)
+    }
+
+    pub(crate) fn write_fn_ptr_type_info(
+        &mut self,
+        place: impl Writeable<'tcx, CtfeProvenance>,
+        sig: &FnSigTys<TyCtxt<'tcx>>,
+        fn_header: &FnHeader<TyCtxt<'tcx>>,
+    ) -> InterpResult<'tcx> {
+        let FnHeader { fn_sig_kind } = fn_header;
+
+        for (field_idx, field) in
+            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
         {
             let field_place = self.project_field(&place, field_idx)?;
-            match field_ty_field.name {
-                sym::ty => self.write_type_id(field_ty, &field_place)?,
-                sym::offset => {
-                    let offset = layout.fields.offset(idx as usize);
+
+            match field.name {
+                sym::is_unsafe => {
+                    self.write_scalar(Scalar::from_bool(!fn_sig_kind.is_safe()), &field_place)?;
+                }
+                sym::abi => match fn_sig_kind.abi() {
+                    ExternAbi::C { .. } => {
+                        let (rust_variant, _rust_place) =
+                            self.project_downcast_named(&field_place, sym::ExternC)?;
+                        self.write_discriminant(rust_variant, &field_place)?;
+                    }
+                    ExternAbi::Rust => {
+                        let (rust_variant, _rust_place) =
+                            self.project_downcast_named(&field_place, sym::ExternRust)?;
+                        self.write_discriminant(rust_variant, &field_place)?;
+                    }
+                    other_abi => {
+                        let (variant, variant_place) =
+                            self.project_downcast_named(&field_place, sym::Named)?;
+                        let str_place = self.allocate_str_dedup(other_abi.as_str())?;
+                        let str_ref = self.mplace_to_imm_ptr(&str_place, None)?;
+                        let payload = self.project_field(&variant_place, FieldIdx::ZERO)?;
+                        self.write_immediate(*str_ref, &payload)?;
+                        self.write_discriminant(variant, &field_place)?;
+                    }
+                },
+                sym::inputs => {
+                    let inputs = sig.inputs();
+                    self.allocate_fill_and_write_slice_ptr(
+                        &field_place,
+                        inputs.len() as _,
+                        |this, i, place| this.write_type_id(inputs[i as usize], &place),
+                    )?;
+                }
+                sym::output => {
+                    let output = sig.output();
+                    self.write_type_id(output, &field_place)?;
+                }
+                sym::variadic => {
+                    self.write_scalar(Scalar::from_bool(fn_sig_kind.c_variadic()), &field_place)?;
+                }
+                sym::is_splatted => {
                     self.write_scalar(
-                        ScalarInt::try_from_target_usize(offset.bytes(), self.tcx.tcx).unwrap(),
+                        Scalar::from_bool(fn_sig_kind.splatted().is_some()),
                         &field_place,
                     )?;
                 }
-                other => {
-                    span_bug!(self.tcx.def_span(field_ty_field.did), "unimplemented field {other}")
-                }
-            }
-        }
-        interp_ok(())
-    }
-
-    pub(crate) fn write_array_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        ty: Ty<'tcx>,
-        len: Const<'tcx>,
-    ) -> InterpResult<'tcx> {
-        // Iterate over all fields of `type_info::Array`.
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-
-            match field.name {
-                // Write the `TypeId` of the array's elements to the `element_ty` field.
-                sym::element_ty => self.write_type_id(ty, &field_place)?,
-                // Write the length of the array to the `len` field.
-                sym::len => self.write_scalar(len.to_leaf(), &field_place)?,
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-
-        interp_ok(())
-    }
-
-    pub(crate) fn write_slice_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        ty: Ty<'tcx>,
-    ) -> InterpResult<'tcx> {
-        // Iterate over all fields of `type_info::Slice`.
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-
-            match field.name {
-                // Write the `TypeId` of the slice's elements to the `element_ty` field.
-                sym::element_ty => self.write_type_id(ty, &field_place)?,
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-
-        interp_ok(())
-    }
-
-    fn write_int_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        bit_width: u64,
-        signed: bool,
-    ) -> InterpResult<'tcx> {
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-            match field.name {
-                sym::bits => self.write_scalar(
-                    Scalar::from_u32(bit_width.try_into().expect("bit_width overflowed")),
-                    &field_place,
-                )?,
-                sym::signed => self.write_scalar(Scalar::from_bool(signed), &field_place)?,
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-        interp_ok(())
-    }
-
-    fn write_float_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        bit_width: u64,
-    ) -> InterpResult<'tcx> {
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-            match field.name {
-                sym::bits => self.write_scalar(
-                    Scalar::from_u32(bit_width.try_into().expect("bit_width overflowed")),
-                    &field_place,
-                )?,
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-        interp_ok(())
-    }
-
-    pub(crate) fn write_reference_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        ty: Ty<'tcx>,
-        mutability: Mutability,
-    ) -> InterpResult<'tcx> {
-        // Iterate over all fields of `type_info::Reference`.
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-
-            match field.name {
-                // Write the `TypeId` of the reference's inner type to the `ty` field.
-                sym::pointee => self.write_type_id(ty, &field_place)?,
-                // Write the boolean representing the reference's mutability to the `mutable` field.
-                sym::mutable => {
-                    self.write_scalar(Scalar::from_bool(mutability.is_mut()), &field_place)?
-                }
-                other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
-            }
-        }
-        interp_ok(())
-    }
-
-    pub(crate) fn write_pointer_type_info(
-        &mut self,
-        place: impl Writeable<'tcx, CtfeProvenance>,
-        ty: Ty<'tcx>,
-        mutability: Mutability,
-    ) -> InterpResult<'tcx> {
-        // Iterate over all fields of `type_info::Pointer`.
-        for (field_idx, field) in
-            place.layout().ty.ty_adt_def().unwrap().non_enum_variant().fields.iter_enumerated()
-        {
-            let field_place = self.project_field(&place, field_idx)?;
-
-            match field.name {
-                // Write the `TypeId` of the pointer's inner type to the `ty` field.
-                sym::pointee => self.write_type_id(ty, &field_place)?,
-                // Write the boolean representing the pointer's mutability to the `mutable` field.
-                sym::mutable => {
-                    self.write_scalar(Scalar::from_bool(mutability.is_mut()), &field_place)?
+                sym::splatted_index => {
+                    self.write_scalar(
+                        Scalar::from_u8(
+                            // Currently the same encoding as FnSigKind.splatted
+                            // FIXME(splat): make these two fields into a single Option<u8/u16>, or choose a stable encoding
+                            fn_sig_kind.splatted().unwrap_or(FnSigKind::NO_SPLATTED_ARG_INDEX),
+                        ),
+                        &field_place,
+                    )?;
                 }
                 other => span_bug!(self.tcx.def_span(field.did), "unimplemented field {other}"),
             }
         }
 
         interp_ok(())
+    }
+
+    pub(crate) fn write_reflect_attributes(
+        &mut self,
+        place: &impl Writeable<'tcx, CtfeProvenance>,
+        attrs: &'tcx [rustc_attr_ir::Attribute],
+    ) -> InterpResult<'tcx> {
+        let attrs: Vec<_> = attrs
+            .iter()
+            .filter_map(|attr| {
+                if let Tool {
+                    item: a_itm @ AttrItem { .. },
+                    opts: ToolOptions { reflectiveness: Reflectiveness::Reflective, .. },
+                } = attr
+                {
+                    Some(rustc_hir_pretty::attritem_to_string(
+                        &(&self.tcx() as &dyn HirTyCtxt<'_>),
+                        &a_itm,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        self.allocate_fill_and_write_slice_ptr(place, attrs.len() as _, |this, i, place| {
+            let attr = &attrs[i as usize];
+            let ptr = this.allocate_bytes_dedup(attr.trim_end().as_bytes())?;
+
+            this.write_immediate(
+                Immediate::ScalarPair(
+                    Scalar::from_pointer(ptr, this),
+                    Scalar::from_target_usize(attr.trim_end().len() as u64, this),
+                ),
+                &place,
+            )
+        })
+    }
+
+    pub(crate) fn write_doc_attributes(
+        &mut self,
+        place: &impl Writeable<'tcx, CtfeProvenance>,
+        def_id: Option<DefId>,
+    ) -> InterpResult<'tcx> {
+        // only the doc comments of exported items are encoded in cross-crate metadata
+        // see `rustc_metadata::rmeta::encoder::EncodeContext::encode_attrs`
+        // this mirrors the check so that we return the same comments regardless of crate
+        let attrs = if let Some(d) = def_id
+            && d.as_local().map_or(true, |d| {
+                !self.tcx.needs_metadata() || self.tcx.effective_visibilities(()).is_exported(d)
+            }) {
+            d.get_attrs(&self.tcx)
+        } else {
+            &[]
+        };
+
+        let docs = attrs
+            .iter()
+            .filter_map(|x| match x {
+                Attribute::Parsed(AttributeKind::DocComment { comment, .. }) => Some(*comment),
+                _ => None,
+            })
+            .collect::<Vec<Symbol>>();
+
+        self.allocate_fill_and_write_slice_ptr(place, docs.len() as _, |this, i, place| {
+            let doc = docs[i as usize];
+
+            let ptr = this.allocate_bytes_dedup(doc.as_str().as_bytes())?;
+
+            this.write_immediate(
+                Immediate::ScalarPair(
+                    Scalar::from_pointer(ptr, this),
+                    Scalar::from_target_usize(doc.as_str().len() as u64, this),
+                ),
+                &place,
+            )
+        })
     }
 }

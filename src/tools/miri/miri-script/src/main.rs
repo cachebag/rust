@@ -1,6 +1,7 @@
 #![allow(clippy::needless_question_mark, rustc::internal)]
 
 mod commands;
+mod config;
 mod coverage;
 mod util;
 
@@ -71,6 +72,15 @@ pub enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         flags: Vec<String>,
     },
+    /// Run the Priroda test suite.
+    TestPriroda {
+        /// Update stdout reference files.
+        #[arg(long)]
+        bless: bool,
+        /// Flags that are passed through to the test harness.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        flags: Vec<String>,
+    },
     /// Run the Miri driver.
     ///
     /// Also respects MIRIFLAGS environment variable.
@@ -78,6 +88,10 @@ pub enum Command {
         /// Build the program with the dependencies declared in `tests/deps/Cargo.toml`.
         #[arg(long)]
         dep: bool,
+        /// Compile and run the program natively instead of via Miri. Implies `--dep`.
+        /// All flags are passed to rustc; there is currently no way to pass flags to the program.
+        #[arg(long)]
+        native: bool,
         /// Hide build progress.
         #[arg(long, short)]
         quiet: bool,
@@ -133,11 +147,18 @@ pub enum Command {
         /// List of benchmarks to run (default: run all benchmarks).
         benches: Vec<String>,
     },
-    /// Update and activate the rustup toolchain 'miri'.
+    /// Update and activate the rustup toolchain 'miri' (or whatever name is configured in
+    /// `miri.toml`).
     ///
     /// The `rust-version` file is used to determine the commit that will be intsalled.
     /// `rustup-toolchain-install-master` must be installed for this to work.
     Toolchain {
+        /// Overwrite the name the toolchain will have in `rustup`.
+        #[arg(long)]
+        name: Option<String>,
+        /// Overwrite the commit to install.
+        #[arg(long)]
+        commit: Option<String>,
         /// Flags that are passed through to `rustup-toolchain-install-master`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         flags: Vec<String>,
@@ -157,11 +178,15 @@ impl Command {
             | Self::Build { flags, .. }
             | Self::Check { flags, .. }
             | Self::Doc { flags, .. }
-            | Self::Fmt { flags }
-            | Self::Toolchain { flags }
+            | Self::Fmt { flags, .. }
+            | Self::Toolchain { flags, .. }
             | Self::Clippy { flags, .. }
             | Self::Run { flags, .. }
             | Self::Test { flags, .. } => {
+                flags.extend(remainder);
+                Ok(())
+            }
+            Self::TestPriroda { flags, .. } => {
                 flags.extend(remainder);
                 Ok(())
             }
@@ -193,6 +218,10 @@ fn main() -> Result<()> {
     let args = Cli::parse_from(miri_args);
     let mut command = args.command;
     command.add_remainder(remainder)?;
-    command.exec()?;
-    Ok(())
+
+    // Parse config file.
+    let config = config::Config::load()?;
+
+    // Run the thing.
+    command.exec(&config)
 }

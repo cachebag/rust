@@ -2,28 +2,23 @@ use crate::ffi::OsString;
 use crate::os::unix::ffi::OsStringExt;
 use crate::path::{Path, PathBuf};
 use crate::sys::cvt;
-use crate::sys::helpers::run_path_with_cstr;
+pub use crate::sys::helpers::run_path_with_cstr as with_native_path;
 use crate::{io, ptr};
 
-#[inline]
-pub fn is_sep_byte(b: u8) -> bool {
-    b == b'/' || b == b'\\'
-}
+path_separator_bytes!(b'/', b'\\');
 
 /// Cygwin always prefers `/` over `\`, and it always converts all `/` to `\`
 /// internally when calling Win32 APIs. Therefore, the server component of path
 /// `\\?\UNC\localhost/share` is `localhost/share` on Win32, but `localhost`
 /// on Cygwin.
 #[inline]
-pub fn is_verbatim_sep(b: u8) -> bool {
-    b == b'/' || b == b'\\'
+pub const fn is_verbatim_sep(b: u8) -> bool {
+    is_sep_byte(b)
 }
 
 pub use super::windows_prefix::parse_prefix;
 
 pub const HAS_PREFIXES: bool = true;
-pub const MAIN_SEP_STR: &str = "/";
-pub const MAIN_SEP: char = '/';
 
 unsafe extern "C" {
     // Doc: https://cygwin.com/cygwin-api/func-cygwin-conv-path.html
@@ -46,7 +41,7 @@ const CCP_WIN_A_TO_POSIX: libc::c_uint = 2;
 
 /// Make a POSIX path absolute.
 pub(crate) fn absolute(path: &Path) -> io::Result<PathBuf> {
-    run_path_with_cstr(path, &|path| {
+    with_native_path(path, &|path| {
         let conv = CCP_WIN_A_TO_POSIX;
         let size = cvt(unsafe { cygwin_conv_path(conv, path.as_ptr(), ptr::null_mut(), 0) })?;
         // If success, size should not be 0.

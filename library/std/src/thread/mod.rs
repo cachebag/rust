@@ -17,18 +17,19 @@
 //! a thread will unwind the stack, running destructors and freeing
 //! owned resources. While not meant as a 'try/catch' mechanism, panics
 //! in Rust can nonetheless be caught (unless compiling with `panic=abort`) with
-//! [`catch_unwind`](../../std/panic/fn.catch_unwind.html) and recovered
+//! [`catch_unwind`](crate::panic::catch_unwind) and recovered
 //! from, or alternatively be resumed with
-//! [`resume_unwind`](../../std/panic/fn.resume_unwind.html). If the panic
+//! [`resume_unwind`](crate::panic::resume_unwind). If the panic
 //! is not caught the thread will exit, but the panic may optionally be
 //! detected from a different thread with [`join`]. If the main thread panics
 //! without the panic being caught, the application will exit with a
 //! non-zero exit code.
 //!
 //! When the main thread of a Rust program terminates, the entire program shuts
-//! down, even if other threads are still running. However, this module provides
-//! convenient facilities for automatically waiting for the termination of a
-//! thread (i.e., join).
+//! down, even if other threads are still running, and any destructors on the
+//! remaining threads' stacks may not be executed.  However, this module
+//! provides convenient facilities for automatically waiting for the
+//! termination of a thread (i.e., join).
 //!
 //! ## Spawning a thread
 //!

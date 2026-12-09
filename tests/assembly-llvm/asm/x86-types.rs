@@ -9,74 +9,17 @@
 //@ compile-flags: -C target-feature=+avx512bw
 //@ compile-flags: -Zmerge-functions=disabled
 
-#![feature(no_core, repr_simd, f16, f128)]
+#![feature(no_core, f16, f128, asm_const_ptr, asm_nonnull_inputs)]
 #![crate_type = "rlib"]
 #![no_core]
 #![allow(asm_sub_register, non_camel_case_types)]
 
 extern crate minicore;
+use minicore::simd::*;
 use minicore::*;
 
 type ptr = *mut u8;
-
-#[repr(simd)]
-pub struct i8x16([i8; 16]);
-#[repr(simd)]
-pub struct i16x8([i16; 8]);
-#[repr(simd)]
-pub struct i32x4([i32; 4]);
-#[repr(simd)]
-pub struct i64x2([i64; 2]);
-#[repr(simd)]
-pub struct f16x8([f16; 8]);
-#[repr(simd)]
-pub struct f32x4([f32; 4]);
-#[repr(simd)]
-pub struct f64x2([f64; 2]);
-
-#[repr(simd)]
-pub struct i8x32([i8; 32]);
-#[repr(simd)]
-pub struct i16x16([i16; 16]);
-#[repr(simd)]
-pub struct i32x8([i32; 8]);
-#[repr(simd)]
-pub struct i64x4([i64; 4]);
-#[repr(simd)]
-pub struct f16x16([f16; 16]);
-#[repr(simd)]
-pub struct f32x8([f32; 8]);
-#[repr(simd)]
-pub struct f64x4([f64; 4]);
-
-#[repr(simd)]
-pub struct i8x64([i8; 64]);
-#[repr(simd)]
-pub struct i16x32([i16; 32]);
-#[repr(simd)]
-pub struct i32x16([i32; 16]);
-#[repr(simd)]
-pub struct i64x8([i64; 8]);
-#[repr(simd)]
-pub struct f16x32([f16; 32]);
-#[repr(simd)]
-pub struct f32x16([f32; 16]);
-#[repr(simd)]
-pub struct f64x8([f64; 8]);
-
-macro_rules! impl_copy {
-    ($($ty:ident)*) => {
-        $(
-            impl Copy for $ty {}
-        )*
-    };
-}
-
-impl_copy!(
-    i8x16 i16x8 i32x4 i64x2 f16x8 f32x4 f64x2
-    i8x32 i16x16 i32x8 i64x4 f16x16 f32x8 f64x4
-    i8x64 i16x32 i32x16 i64x8 f16x32 f32x16 f64x8
-);
+type nonnull = NonNull<u8>;
 
 extern "C" {
     fn extern_func();
@@ -101,10 +44,22 @@ pub unsafe fn sym_static() {
     asm!("mov al, byte ptr [{}]", sym extern_static);
 }
 
+// CHECK-LABEL: const_ptr:
+// CHECK: #APP
+// CHECK: mov al, byte ptr [{{.*}}__unnamed{{.*}}]
+// CHECK: #NO_APP
+#[no_mangle]
+pub unsafe fn const_ptr() {
+    asm!("mov al, byte ptr [{}]", const &1u8);
+}
+
 macro_rules! check {
     ($func:ident $ty:ident $class:ident $mov:literal) => {
+        check!($func $ty:$ty $class $mov);
+    };
+    ($func:ident $in_ty:ident:$out_ty:ident $class:ident $mov:literal) => {
         #[no_mangle]
-        pub unsafe fn $func(x: $ty) -> $ty {
+        pub unsafe fn $func(x: $in_ty) -> $out_ty {
             let y;
             asm!(concat!($mov, " {}, {}"), lateout($class) y, in($class) x);
             y
@@ -114,8 +69,11 @@ macro_rules! check {
 
 macro_rules! check_reg {
     ($func:ident $ty:ident $reg:tt $mov:literal) => {
+        check_reg!($func $ty:$ty $reg $mov);
+    };
+    ($func:ident $in_ty:ident:$out_ty:ident $reg:tt $mov:literal) => {
         #[no_mangle]
-        pub unsafe fn $func(x: $ty) -> $ty {
+        pub unsafe fn $func(x: $in_ty) -> $out_ty {
             let y;
             asm!(concat!($mov, " ", $reg, ", ", $reg), lateout($reg) y, in($reg) x);
             y
@@ -172,6 +130,13 @@ check!(reg_f64 f64 reg "mov");
 // CHECK: #NO_APP
 check!(reg_ptr ptr reg "mov");
 
+// CHECK-LABEL: reg_nonnull:
+// CHECK: #APP
+// x86_64: mov r{{[a-z0-9]+}}, r{{[a-z0-9]+}}
+// i686: mov e{{[a-z0-9]+}}, e{{[a-z0-9]+}}
+// CHECK: #NO_APP
+check!(reg_nonnull nonnull:ptr reg "mov");
+
 // CHECK-LABEL: reg_abcd_i16:
 // CHECK: #APP
 // x86_64: mov r{{[a-z0-9]+}}, r{{[a-z0-9]+}}
@@ -221,6 +186,13 @@ check!(reg_abcd_f64 f64 reg_abcd "mov");
 // CHECK: #NO_APP
 check!(reg_abcd_ptr ptr reg_abcd "mov");
 
+// CHECK-LABEL: reg_abcd_nonnull:
+// CHECK: #APP
+// x86_64: mov r{{[a-z0-9]+}}, r{{[a-z0-9]+}}
+// i686: mov e{{[a-z0-9]+}}, e{{[a-z0-9]+}}
+// CHECK: #NO_APP
+check!(reg_abcd_nonnull nonnull:ptr reg_abcd "mov");
+
 // CHECK-LABEL: reg_byte:
 // CHECK: #APP
 // CHECK: mov {{[a-z0-9]+}}, {{[a-z0-9]+}}
@@ -268,6 +240,12 @@ check!(xmm_reg_f128 f128 xmm_reg "movaps");
 // CHECK: movaps xmm{{[0-9]+}}, xmm{{[0-9]+}}
 // CHECK: #NO_APP
 check!(xmm_reg_ptr ptr xmm_reg "movaps");
+
+// CHECK-LABEL: xmm_reg_nonnull:
+// CHECK: #APP
+// CHECK: movaps xmm{{[0-9]+}}, xmm{{[0-9]+}}
+// CHECK: #NO_APP
+check!(xmm_reg_nonnull nonnull:ptr xmm_reg "movaps");
 
 // CHECK-LABEL: xmm_reg_i8x16:
 // CHECK: #APP
@@ -352,6 +330,12 @@ check!(ymm_reg_f128 f128 ymm_reg "vmovaps");
 // CHECK: vmovaps ymm{{[0-9]+}}, ymm{{[0-9]+}}
 // CHECK: #NO_APP
 check!(ymm_reg_ptr ptr ymm_reg "vmovaps");
+
+// CHECK-LABEL: ymm_reg_nonnull:
+// CHECK: #APP
+// CHECK: vmovaps ymm{{[0-9]+}}, ymm{{[0-9]+}}
+// CHECK: #NO_APP
+check!(ymm_reg_nonnull nonnull:ptr ymm_reg "vmovaps");
 
 // CHECK-LABEL: ymm_reg_i8x16:
 // CHECK: #APP
@@ -478,6 +462,12 @@ check!(zmm_reg_f128 f128 zmm_reg "vmovaps");
 // CHECK: vmovaps zmm{{[0-9]+}}, zmm{{[0-9]+}}
 // CHECK: #NO_APP
 check!(zmm_reg_ptr ptr zmm_reg "vmovaps");
+
+// CHECK-LABEL: zmm_reg_nonnull:
+// CHECK: #APP
+// CHECK: vmovaps zmm{{[0-9]+}}, zmm{{[0-9]+}}
+// CHECK: #NO_APP
+check!(zmm_reg_nonnull nonnull:ptr zmm_reg "vmovaps");
 
 // CHECK-LABEL: zmm_reg_i8x16:
 // CHECK: #APP
@@ -635,6 +625,12 @@ check!(kreg_i64 i64 kreg "kmovq");
 // CHECK: #NO_APP
 check!(kreg_ptr ptr kreg "kmovq");
 
+// CHECK-LABEL: kreg_nonnull:
+// CHECK: #APP
+// CHECK: kmovq k{{[0-9]+}}, k{{[0-9]+}}
+// CHECK: #NO_APP
+check!(kreg_nonnull nonnull:ptr kreg "kmovq");
+
 // CHECK-LABEL: eax_i16:
 // CHECK: #APP
 // CHECK: mov eax, eax
@@ -678,6 +674,12 @@ check_reg!(eax_f64 f64 "eax" "mov");
 // CHECK: mov eax, eax
 // CHECK: #NO_APP
 check_reg!(eax_ptr ptr "eax" "mov");
+
+// CHECK-LABEL: eax_nonnull:
+// CHECK: #APP
+// CHECK: mov eax, eax
+// CHECK: #NO_APP
+check_reg!(eax_nonnull nonnull:ptr "eax" "mov");
 
 // i686-LABEL: ah_byte:
 // i686: #APP
@@ -727,6 +729,12 @@ check_reg!(xmm0_f128 f128 "xmm0" "movaps");
 // CHECK: movaps xmm0, xmm0
 // CHECK: #NO_APP
 check_reg!(xmm0_ptr ptr "xmm0" "movaps");
+
+// CHECK-LABEL: xmm0_nonnull:
+// CHECK: #APP
+// CHECK: movaps xmm0, xmm0
+// CHECK: #NO_APP
+check_reg!(xmm0_nonnull nonnull:ptr "xmm0" "movaps");
 
 // CHECK-LABEL: xmm0_i8x16:
 // CHECK: #APP
@@ -811,6 +819,12 @@ check_reg!(ymm0_f128 f128 "ymm0" "vmovaps");
 // CHECK: vmovaps ymm0, ymm0
 // CHECK: #NO_APP
 check_reg!(ymm0_ptr ptr "ymm0" "vmovaps");
+
+// CHECK-LABEL: ymm0_nonnull:
+// CHECK: #APP
+// CHECK: vmovaps ymm0, ymm0
+// CHECK: #NO_APP
+check_reg!(ymm0_nonnull nonnull:ptr "ymm0" "vmovaps");
 
 // CHECK-LABEL: ymm0_i8x16:
 // CHECK: #APP
@@ -937,6 +951,12 @@ check_reg!(zmm0_f128 f128 "zmm0" "vmovaps");
 // CHECK: vmovaps zmm0, zmm0
 // CHECK: #NO_APP
 check_reg!(zmm0_ptr ptr "zmm0" "vmovaps");
+
+// CHECK-LABEL: zmm0_nonnull:
+// CHECK: #APP
+// CHECK: vmovaps zmm0, zmm0
+// CHECK: #NO_APP
+check_reg!(zmm0_nonnull nonnull:ptr "zmm0" "vmovaps");
 
 // CHECK-LABEL: zmm0_i8x16:
 // CHECK: #APP
@@ -1093,3 +1113,9 @@ check_reg!(k1_i64 i64 "k1" "kmovq");
 // CHECK: kmovq k1, k1
 // CHECK: #NO_APP
 check_reg!(k1_ptr ptr "k1" "kmovq");
+
+// CHECK-LABEL: k1_nonnull:
+// CHECK: #APP
+// CHECK: kmovq k1, k1
+// CHECK: #NO_APP
+check_reg!(k1_nonnull nonnull:ptr "k1" "kmovq");

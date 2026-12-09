@@ -1,5 +1,7 @@
-use rustc_data_structures::assert_matches;
-use rustc_macros::{HashStable, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
+use std::assert_matches;
+
+use rustc_macros::{StableHash, TyDecodable, TyEncodable, TypeFoldable, TypeVisitable};
+use rustc_span::bug;
 
 use super::Const;
 use crate::mir;
@@ -7,7 +9,7 @@ use crate::ty::abstract_const::CastKind;
 use crate::ty::{self, Ty, TyCtxt};
 
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
-#[derive(HashStable, TyEncodable, TyDecodable, TypeVisitable, TypeFoldable)]
+#[derive(StableHash, TyEncodable, TyDecodable, TypeVisitable, TypeFoldable)]
 pub enum ExprKind {
     Binop(mir::BinOp),
     UnOp(mir::UnOp),
@@ -15,14 +17,14 @@ pub enum ExprKind {
     Cast(CastKind),
 }
 #[derive(Copy, Clone, Eq, PartialEq, Hash)]
-#[derive(HashStable, TyEncodable, TyDecodable, TypeVisitable, TypeFoldable)]
+#[derive(StableHash, TyEncodable, TyDecodable, TypeVisitable, TypeFoldable)]
 pub struct Expr<'tcx> {
     pub kind: ExprKind,
-    args: ty::GenericArgsRef<'tcx>,
+    args: ty::GenericArgs<'tcx>,
 }
 
 impl<'tcx> rustc_type_ir::inherent::ExprConst<TyCtxt<'tcx>> for Expr<'tcx> {
-    fn args(self) -> ty::GenericArgsRef<'tcx> {
+    fn args(self) -> ty::GenericArgs<'tcx> {
         self.args
     }
 }
@@ -88,14 +90,15 @@ impl<'tcx> Expr<'tcx> {
         Self { kind: ExprKind::FunctionCall, args }
     }
 
-    pub fn call_args(self) -> (Ty<'tcx>, Const<'tcx>, impl Iterator<Item = Const<'tcx>>) {
+    pub fn call_args(self) -> (Ty<'tcx>, Const<'tcx>, Vec<Const<'tcx>>) {
         assert_matches!(self.kind, ExprKind::FunctionCall);
 
-        match self.args().as_slice() {
+        let args = self.args();
+        match args.as_slice() {
             [func_ty, func, rest @ ..] => (
                 func_ty.expect_ty(),
                 func.expect_const(),
-                rest.iter().map(|arg| arg.expect_const()),
+                rest.iter().map(|arg| arg.expect_const()).collect(),
             ),
             _ => bug!("Invalid args for `Call` expr {self:?}"),
         }
@@ -126,11 +129,11 @@ impl<'tcx> Expr<'tcx> {
         }
     }
 
-    pub fn new(kind: ExprKind, args: ty::GenericArgsRef<'tcx>) -> Self {
+    pub fn new(kind: ExprKind, args: ty::GenericArgs<'tcx>) -> Self {
         Self { kind, args }
     }
 
-    pub fn args(self) -> ty::GenericArgsRef<'tcx> {
+    pub fn args(self) -> ty::GenericArgs<'tcx> {
         self.args
     }
 }

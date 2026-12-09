@@ -68,7 +68,8 @@ pub enum IpAddr {
 /// assert!("0xcb.0x0.0x71.0x00".parse::<Ipv4Addr>().is_err()); // all octets are in hex
 /// ```
 #[rustc_diagnostic_item = "Ipv4Addr"]
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy)]
+#[derive_const(Clone, PartialEq, Eq)]
 #[stable(feature = "rust1", since = "1.0.0")]
 pub struct Ipv4Addr {
     octets: [u8; 4],
@@ -135,20 +136,22 @@ impl Hash for Ipv4Addr {
 /// So `::ffff:a.b.c.d` would be an IPv4-mapped IPv6 address representing the IPv4 address `a.b.c.d`.
 ///
 /// To convert from an IPv4 address to an IPv4-mapped IPv6 address, use [`Ipv4Addr::to_ipv6_mapped`].
-/// Use [`Ipv6Addr::to_ipv4`] to convert an IPv4-mapped IPv6 address to the canonical IPv4 address.
-/// Note that this will also convert the IPv6 loopback address `::1` to `0.0.0.1`. Use
-/// [`Ipv6Addr::to_ipv4_mapped`] to avoid this.
+/// Use [`Ipv6Addr::to_ipv4_mapped`] to convert an IPv4-mapped IPv6 address to the canonical IPv4 address.
+/// [`Ipv6Addr::to_ipv4`] also accepts IPv4-mapped addresses, but additionally converts IPv4-compatible
+/// addresses, including the IPv6 unspecified address `::` (to `0.0.0.0`) and loopback address
+/// `::1` (to `0.0.0.1`).
 ///
 /// [IETF RFC 4291 Section 2.5.5.2]: https://datatracker.ietf.org/doc/html/rfc4291#section-2.5.5.2
 ///
 /// # Textual representation
 ///
 /// `Ipv6Addr` provides a [`FromStr`] implementation. There are many ways to represent
-/// an IPv6 address in text, but in general, each segments is written in hexadecimal
-/// notation, and segments are separated by `:`. For more information, see
-/// [IETF RFC 5952].
+/// an IPv6 address in text, but in general, each segment is written in hexadecimal
+/// notation, and segments are separated by `:`. The accepted forms are defined in
+/// [IETF RFC 4291 section 2.2], and the recommended canonical form in [IETF RFC 5952].
 ///
 /// [`FromStr`]: crate::str::FromStr
+/// [IETF RFC 4291 section 2.2]: https://tools.ietf.org/html/rfc4291#section-2.2
 /// [IETF RFC 5952]: https://tools.ietf.org/html/rfc5952
 ///
 /// # Examples
@@ -161,7 +164,8 @@ impl Hash for Ipv4Addr {
 /// assert_eq!(localhost.is_loopback(), true);
 /// ```
 #[rustc_diagnostic_item = "Ipv6Addr"]
-#[derive(Copy, Clone, PartialEq, Eq)]
+#[derive(Copy)]
+#[derive_const(Clone, PartialEq, Eq)]
 #[stable(feature = "rust1", since = "1.0.0")]
 pub struct Ipv6Addr {
     octets: [u8; 16],
@@ -177,15 +181,17 @@ impl Hash for Ipv6Addr {
     }
 }
 
-/// Scope of an [IPv6 multicast address] as defined in [IETF RFC 7346 section 2].
+/// Scope of an [IPv6 multicast address] as defined in [IETF RFC 7346 section 2],
+/// which updates [IETF RFC 4291 section 2.7].
 ///
 /// # Stability Guarantees
 ///
-/// Not all possible values for a multicast scope have been assigned.
-/// Future RFCs may introduce new scopes, which will be added as variants to this enum;
-/// because of this the enum is marked as `#[non_exhaustive]`.
+/// Scopes 0 and F are currently reserved by IETF, and may be assigned in the future.
+/// For this reason, the enum variants for those two scopes are not currently nameable.
+/// You can still check for them in your code using `as` casts.
 ///
 /// # Examples
+///
 /// ```
 /// #![feature(ip)]
 ///
@@ -204,32 +210,76 @@ impl Hash for Ipv6Addr {
 ///     Some(SiteLocal) => println!("Site-Local scope"),
 ///     Some(OrganizationLocal) => println!("Organization-Local scope"),
 ///     Some(Global) => println!("Global scope"),
-///     Some(_) => println!("Unknown scope"),
+///     Some(s) => {
+///         let snum = s as u8;
+///         if matches!(snum, 0x0 | 0xF) {
+///             println!("Reserved scope {snum:X}")
+///         } else {
+///             println!("Unassigned scope {snum:X}")
+///         }
+///     }
 ///     None => println!("Not a multicast address!")
 /// }
-///
 /// ```
 ///
 /// [IPv6 multicast address]: Ipv6Addr
 /// [IETF RFC 7346 section 2]: https://tools.ietf.org/html/rfc7346#section-2
-#[derive(Copy, PartialEq, Eq, Clone, Hash, Debug)]
+/// [IETF RFC 4291 section 2.7]: https://datatracker.ietf.org/doc/html/rfc4291#section-2.7
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[unstable(feature = "ip", issue = "27709")]
-#[non_exhaustive]
 pub enum Ipv6MulticastScope {
+    /// Reserved by IETF.
+    #[doc(hidden)]
+    #[unstable(
+        feature = "ip_multicast_reserved",
+        reason = "not yet assigned by IETF",
+        issue = "none"
+    )]
+    Reserved0 = 0x0,
     /// Interface-Local scope.
-    InterfaceLocal,
+    InterfaceLocal = 0x1,
     /// Link-Local scope.
-    LinkLocal,
+    LinkLocal = 0x2,
     /// Realm-Local scope.
-    RealmLocal,
+    RealmLocal = 0x3,
     /// Admin-Local scope.
-    AdminLocal,
+    AdminLocal = 0x4,
     /// Site-Local scope.
-    SiteLocal,
+    SiteLocal = 0x5,
+
+    /// Scope 6. Unassigned, available for administrators
+    /// to define additional multicast regions.
+    Unassigned6 = 0x6,
+    /// Scope 7. Unassigned, available for administrators
+    /// to define additional multicast regions.
+    Unassigned7 = 0x7,
     /// Organization-Local scope.
-    OrganizationLocal,
+    OrganizationLocal = 0x8,
+    /// Scope 9. Unassigned, available for administrators
+    /// to define additional multicast regions.
+    Unassigned9 = 0x9,
+    /// Scope A. Unassigned, available for administrators
+    /// to define additional multicast regions.
+    UnassignedA = 0xA,
+    /// Scope B. Unassigned, available for administrators
+    /// to define additional multicast regions.
+    UnassignedB = 0xB,
+    /// Scope C. Unassigned, available for administrators
+    /// to define additional multicast regions.
+    UnassignedC = 0xC,
+    /// Scope D. Unassigned, available for administrators
+    /// to define additional multicast regions.
+    UnassignedD = 0xD,
     /// Global scope.
-    Global,
+    Global = 0xE,
+    /// Reserved by IETF.
+    #[doc(hidden)]
+    #[unstable(
+        feature = "ip_multicast_reserved",
+        reason = "not yet assigned by IETF",
+        issue = "none"
+    )]
+    ReservedF = 0xF,
 }
 
 impl IpAddr {
@@ -254,6 +304,35 @@ impl IpAddr {
         match self {
             IpAddr::V4(ip) => ip.is_unspecified(),
             IpAddr::V6(ip) => ip.is_unspecified(),
+        }
+    }
+
+    /// Returns the unspecified IP address for the same IP version.
+    ///
+    /// Returns `0.0.0.0` for IPv4 and `::` for IPv6.
+    ///
+    /// Use this method when you must bind a socket to an unspecified local
+    /// address that uses the same IP version as a remote address.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// #![feature(addr_unspecified_from)]
+    /// use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    ///
+    /// let ipv4 = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
+    /// assert_eq!(IpAddr::unspecified_from(ipv4), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    ///
+    /// let ipv6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
+    /// assert_eq!(IpAddr::unspecified_from(ipv6), IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+    /// ```
+    #[inline]
+    #[must_use]
+    #[unstable(feature = "addr_unspecified_from", issue = "158975")]
+    pub const fn unspecified_from(this: Self) -> Self {
+        match this {
+            Self::V4(_) => Self::V4(Ipv4Addr::UNSPECIFIED),
+            Self::V6(_) => Self::V6(Ipv6Addr::UNSPECIFIED),
         }
     }
 
@@ -467,6 +546,7 @@ impl IpAddr {
     ///            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1])
     /// ```
     #[unstable(feature = "ip_as_octets", issue = "137259")]
+    #[must_use]
     #[inline]
     pub const fn as_octets(&self) -> &[u8] {
         match self {
@@ -653,6 +733,7 @@ impl Ipv4Addr {
     /// assert_eq!(addr.as_octets(), &[127, 0, 0, 1]);
     /// ```
     #[unstable(feature = "ip_as_octets", issue = "137259")]
+    #[must_use]
     #[inline]
     pub const fn as_octets(&self) -> &[u8; 4] {
         &self.octets
@@ -848,6 +929,8 @@ impl Ipv4Addr {
                 self.octets()[0] == 192 && self.octets()[1] == 0 && self.octets()[2] == 0
                 && self.octets()[3] != 9 && self.octets()[3] != 10
             )
+            // 6a44-relay anycast address (`192.88.99.2/32`)
+            || matches!(self.octets(), [192, 88, 99, 2])
             || self.is_documentation()
             || self.is_benchmarking()
             || self.is_reserved()
@@ -1088,7 +1171,7 @@ impl fmt::Debug for IpAddr {
 
 #[stable(feature = "ip_from_ip", since = "1.16.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<Ipv4Addr> for IpAddr {
+const impl From<Ipv4Addr> for IpAddr {
     /// Copies this address to a new `IpAddr::V4`.
     ///
     /// # Examples
@@ -1111,7 +1194,7 @@ impl const From<Ipv4Addr> for IpAddr {
 
 #[stable(feature = "ip_from_ip", since = "1.16.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<Ipv6Addr> for IpAddr {
+const impl From<Ipv6Addr> for IpAddr {
     /// Copies this address to a new `IpAddr::V6`.
     ///
     /// # Examples
@@ -1144,7 +1227,8 @@ impl fmt::Display for Ipv4Addr {
         } else {
             const LONGEST_IPV4_ADDR: &str = "255.255.255.255";
 
-            let mut buf = DisplayBuffer::<{ LONGEST_IPV4_ADDR.len() }>::new();
+            let mut buf = DisplayBuffer::buffer::<{ LONGEST_IPV4_ADDR.len() }>();
+            let mut buf = DisplayBuffer::new(&mut buf);
             // Buffer is long enough for the longest possible IPv4 address, so this should never fail.
             write!(buf, "{}.{}.{}.{}", octets[0], octets[1], octets[2], octets[3]).unwrap();
 
@@ -1183,7 +1267,8 @@ impl PartialEq<IpAddr> for Ipv4Addr {
 }
 
 #[stable(feature = "rust1", since = "1.0.0")]
-impl PartialOrd for Ipv4Addr {
+#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+const impl PartialOrd for Ipv4Addr {
     #[inline]
     fn partial_cmp(&self, other: &Ipv4Addr) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -1213,7 +1298,8 @@ impl PartialOrd<IpAddr> for Ipv4Addr {
 }
 
 #[stable(feature = "rust1", since = "1.0.0")]
-impl Ord for Ipv4Addr {
+#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+const impl Ord for Ipv4Addr {
     #[inline]
     fn cmp(&self, other: &Ipv4Addr) -> Ordering {
         self.octets.cmp(&other.octets)
@@ -1222,7 +1308,7 @@ impl Ord for Ipv4Addr {
 
 #[stable(feature = "ip_u32", since = "1.1.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<Ipv4Addr> for u32 {
+const impl From<Ipv4Addr> for u32 {
     /// Uses [`Ipv4Addr::to_bits`] to convert an IPv4 address to a host byte order `u32`.
     #[inline]
     fn from(ip: Ipv4Addr) -> u32 {
@@ -1232,7 +1318,7 @@ impl const From<Ipv4Addr> for u32 {
 
 #[stable(feature = "ip_u32", since = "1.1.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<u32> for Ipv4Addr {
+const impl From<u32> for Ipv4Addr {
     /// Uses [`Ipv4Addr::from_bits`] to convert a host byte order `u32` into an IPv4 address.
     #[inline]
     fn from(ip: u32) -> Ipv4Addr {
@@ -1242,7 +1328,7 @@ impl const From<u32> for Ipv4Addr {
 
 #[stable(feature = "from_slice_v4", since = "1.9.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<[u8; 4]> for Ipv4Addr {
+const impl From<[u8; 4]> for Ipv4Addr {
     /// Creates an `Ipv4Addr` from a four element byte array.
     ///
     /// # Examples
@@ -1261,7 +1347,7 @@ impl const From<[u8; 4]> for Ipv4Addr {
 
 #[stable(feature = "ip_from_slice", since = "1.17.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<[u8; 4]> for IpAddr {
+const impl From<[u8; 4]> for IpAddr {
     /// Creates an `IpAddr::V4` from a four element byte array.
     ///
     /// # Examples
@@ -1489,9 +1575,9 @@ impl Ipv6Addr {
 
     /// Returns [`true`] for the special 'unspecified' address (`::`).
     ///
-    /// This property is defined in [IETF RFC 4291].
+    /// This property is defined in [IETF RFC 4291 section 2.5.2].
     ///
-    /// [IETF RFC 4291]: https://tools.ietf.org/html/rfc4291
+    /// [IETF RFC 4291 section 2.5.2]: https://tools.ietf.org/html/rfc4291#section-2.5.2
     ///
     /// # Examples
     ///
@@ -1584,7 +1670,7 @@ impl Ipv6Addr {
     /// assert_eq!(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc00a, 0x2ff).is_global(), false);
     ///
     /// // Addresses reserved for benchmarking (`2001:2::/48`)
-    /// assert_eq!(Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 1,).is_global(), false);
+    /// assert_eq!(Ipv6Addr::new(0x2001, 2, 0, 0, 0, 0, 0, 1).is_global(), false);
     ///
     /// // Addresses reserved for documentation (`2001:db8::/32` and `3fff::/20`)
     /// assert_eq!(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).is_global(), false);
@@ -1610,6 +1696,8 @@ impl Ipv6Addr {
             || matches!(self.segments(), [0x64, 0xff9b, 1, _, _, _, _, _])
             // Discard-Only Address Block (`100::/64`)
             || matches!(self.segments(), [0x100, 0, 0, 0, _, _, _, _])
+            // Dummy IPv6 Prefix (`100:0:0:1::/64`)
+            || matches!(self.segments(), [0x100, 0, 0, 1, _, _, _, _])
             // IETF Protocol Assignments (`2001::/23`)
             || (matches!(self.segments(), [0x2001, b, _, _, _, _, _, _] if b < 0x200)
                 && !(
@@ -1617,12 +1705,14 @@ impl Ipv6Addr {
                     u128::from_be_bytes(self.octets()) == 0x2001_0001_0000_0000_0000_0000_0000_0001
                     // Traversal Using Relays around NAT Anycast (`2001:1::2`)
                     || u128::from_be_bytes(self.octets()) == 0x2001_0001_0000_0000_0000_0000_0000_0002
+                    // DNS-SD Service Registration Protocol Anycast (`2001:1::3`)
+                    || u128::from_be_bytes(self.octets()) == 0x2001_0001_0000_0000_0000_0000_0000_0003
                     // AMT (`2001:3::/32`)
                     || matches!(self.segments(), [0x2001, 3, _, _, _, _, _, _])
                     // AS112-v6 (`2001:4:112::/48`)
                     || matches!(self.segments(), [0x2001, 4, 0x112, _, _, _, _, _])
                     // ORCHIDv2 (`2001:20::/28`)
-                    // Drone Remote ID Protocol Entity Tags (DETs) Prefix (`2001:30::/28`)`
+                    // Drone Remote ID Protocol Entity Tags (DETs) Prefix (`2001:30::/28`)
                     || matches!(self.segments(), [0x2001, b, _, _, _, _, _, _] if b >= 0x20 && b <= 0x3F)
                 ))
             // 6to4 (`2002::/16`) – it's not explicitly documented as globally reachable,
@@ -1637,9 +1727,9 @@ impl Ipv6Addr {
 
     /// Returns [`true`] if this is a unique local address (`fc00::/7`).
     ///
-    /// This property is defined in [IETF RFC 4193].
+    /// This property is defined in [IETF RFC 4193 section 3.1].
     ///
-    /// [IETF RFC 4193]: https://tools.ietf.org/html/rfc4193
+    /// [IETF RFC 4193 section 3.1]: https://tools.ietf.org/html/rfc4193#section-3.1
     ///
     /// # Examples
     ///
@@ -1657,10 +1747,10 @@ impl Ipv6Addr {
         (self.segments()[0] & 0xfe00) == 0xfc00
     }
 
-    /// Returns [`true`] if this is a unicast address, as defined by [IETF RFC 4291].
+    /// Returns [`true`] if this is a unicast address, as defined by [IETF RFC 4291 section 2.4].
     /// Any address that is not a [multicast address] (`ff00::/8`) is unicast.
     ///
-    /// [IETF RFC 4291]: https://tools.ietf.org/html/rfc4291
+    /// [IETF RFC 4291 section 2.4]: https://tools.ietf.org/html/rfc4291#section-2.4
     /// [multicast address]: Ipv6Addr::is_multicast
     ///
     /// # Examples
@@ -1738,10 +1828,10 @@ impl Ipv6Addr {
     /// Returns [`true`] if this is an address reserved for documentation
     /// (`2001:db8::/32` and `3fff::/20`).
     ///
-    /// This property is defined by [IETF RFC 3849] and [IETF RFC 9637].
+    /// This property is defined by [IETF RFC 3849 section 2] and [IETF RFC 9637 section 6].
     ///
-    /// [IETF RFC 3849]: https://tools.ietf.org/html/rfc3849
-    /// [IETF RFC 9637]: https://tools.ietf.org/html/rfc9637
+    /// [IETF RFC 3849 section 2]: https://tools.ietf.org/html/rfc3849#section-2
+    /// [IETF RFC 9637 section 6]: https://tools.ietf.org/html/rfc9637#section-6
     ///
     /// # Examples
     ///
@@ -1763,11 +1853,11 @@ impl Ipv6Addr {
 
     /// Returns [`true`] if this is an address reserved for benchmarking (`2001:2::/48`).
     ///
-    /// This property is defined in [IETF RFC 5180], where it is mistakenly specified as covering the range `2001:0200::/48`.
+    /// This property is defined in [IETF RFC 5180 section 8], where it is mistakenly specified as covering the range `2001:0200::/48`.
     /// This is corrected in [IETF RFC Errata 1752] to `2001:0002::/48`.
     ///
-    /// [IETF RFC 5180]: https://tools.ietf.org/html/rfc5180
-    /// [IETF RFC Errata 1752]: https://www.rfc-editor.org/errata_search.php?eid=1752
+    /// [IETF RFC 5180 section 8]: https://tools.ietf.org/html/rfc5180#section-8
+    /// [IETF RFC Errata 1752]: https://www.rfc-editor.org/errata/eid1752
     ///
     /// ```
     /// #![feature(ip)]
@@ -1788,21 +1878,25 @@ impl Ipv6Addr {
     ///
     /// The following return false:
     ///
+    /// - multicast addresses
     /// - the loopback address
     /// - the link-local addresses
     /// - unique local addresses
     /// - the unspecified address
-    /// - the address range reserved for documentation
+    /// - the address ranges reserved for documentation
+    /// - the address range reserved for benchmarking
     ///
-    /// This method returns [`true`] for site-local addresses as per [RFC 4291 section 2.5.7]
+    /// Note that unlike [`is_global`](Ipv6Addr::is_global), this does not exclude other
+    /// special-purpose addresses, such as IPv4-mapped addresses.
     ///
-    /// ```no_rust
-    /// The special behavior of [the site-local unicast] prefix defined in [RFC3513] must no longer
-    /// be supported in new implementations (i.e., new implementations must treat this prefix as
-    /// Global Unicast).
-    /// ```
+    /// This method returns [`true`] for site-local addresses as per [RFC 4291 section 2.5.7]:
+    ///
+    /// > The special behavior of \[the site-local unicast\] prefix defined in [RFC3513] must no
+    /// > longer be supported in new implementations (i.e., new implementations must treat this
+    /// > prefix as Global Unicast).
     ///
     /// [RFC 4291 section 2.5.7]: https://tools.ietf.org/html/rfc4291#section-2.5.7
+    /// [RFC3513]: https://tools.ietf.org/html/rfc3513
     ///
     /// # Examples
     ///
@@ -1848,14 +1942,23 @@ impl Ipv6Addr {
     pub const fn multicast_scope(&self) -> Option<Ipv6MulticastScope> {
         if self.is_multicast() {
             match self.segments()[0] & 0x000f {
-                1 => Some(Ipv6MulticastScope::InterfaceLocal),
-                2 => Some(Ipv6MulticastScope::LinkLocal),
-                3 => Some(Ipv6MulticastScope::RealmLocal),
-                4 => Some(Ipv6MulticastScope::AdminLocal),
-                5 => Some(Ipv6MulticastScope::SiteLocal),
-                8 => Some(Ipv6MulticastScope::OrganizationLocal),
-                14 => Some(Ipv6MulticastScope::Global),
-                _ => None,
+                0x0 => Some(Ipv6MulticastScope::Reserved0),
+                0x1 => Some(Ipv6MulticastScope::InterfaceLocal),
+                0x2 => Some(Ipv6MulticastScope::LinkLocal),
+                0x3 => Some(Ipv6MulticastScope::RealmLocal),
+                0x4 => Some(Ipv6MulticastScope::AdminLocal),
+                0x5 => Some(Ipv6MulticastScope::SiteLocal),
+                0x6 => Some(Ipv6MulticastScope::Unassigned6),
+                0x7 => Some(Ipv6MulticastScope::Unassigned7),
+                0x8 => Some(Ipv6MulticastScope::OrganizationLocal),
+                0x9 => Some(Ipv6MulticastScope::Unassigned9),
+                0xA => Some(Ipv6MulticastScope::UnassignedA),
+                0xB => Some(Ipv6MulticastScope::UnassignedB),
+                0xC => Some(Ipv6MulticastScope::UnassignedC),
+                0xD => Some(Ipv6MulticastScope::UnassignedD),
+                0xE => Some(Ipv6MulticastScope::Global),
+                0xF => Some(Ipv6MulticastScope::ReservedF),
+                _ => unreachable!(),
             }
         } else {
             None
@@ -1864,9 +1967,9 @@ impl Ipv6Addr {
 
     /// Returns [`true`] if this is a multicast address (`ff00::/8`).
     ///
-    /// This property is defined by [IETF RFC 4291].
+    /// This property is defined by [IETF RFC 4291 section 2.7].
     ///
-    /// [IETF RFC 4291]: https://tools.ietf.org/html/rfc4291
+    /// [IETF RFC 4291 section 2.7]: https://tools.ietf.org/html/rfc4291#section-2.7
     ///
     /// # Examples
     ///
@@ -1915,7 +2018,7 @@ impl Ipv6Addr {
     /// All addresses *not* starting with `::ffff` will return `None`.
     ///
     /// [`IPv4` address]: Ipv4Addr
-    /// [IPv4-mapped]: Ipv6Addr
+    /// [IPv4-mapped]: Ipv6Addr#ipv4-mapped-ipv6-addresses
     /// [IETF RFC 4291 section 2.5.5.2]: https://tools.ietf.org/html/rfc4291#section-2.5.5.2
     ///
     /// # Examples
@@ -2065,6 +2168,7 @@ impl Ipv6Addr {
     ///            &[255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     /// ```
     #[unstable(feature = "ip_as_octets", issue = "137259")]
+    #[must_use]
     #[inline]
     pub const fn as_octets(&self) -> &[u8; 16] {
         &self.octets
@@ -2072,7 +2176,8 @@ impl Ipv6Addr {
 }
 
 /// Writes an Ipv6Addr, conforming to the canonical style described by
-/// [RFC 5952](https://tools.ietf.org/html/rfc5952).
+/// [RFC 5952 section 4](https://tools.ietf.org/html/rfc5952#section-4). IPv4-mapped addresses
+/// use the mixed notation recommended by [section 5](https://tools.ietf.org/html/rfc5952#section-5).
 #[stable(feature = "rust1", since = "1.0.0")]
 impl fmt::Display for Ipv6Addr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -2138,7 +2243,8 @@ impl fmt::Display for Ipv6Addr {
         } else {
             const LONGEST_IPV6_ADDR: &str = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
 
-            let mut buf = DisplayBuffer::<{ LONGEST_IPV6_ADDR.len() }>::new();
+            let mut buf = DisplayBuffer::buffer::<{ LONGEST_IPV6_ADDR.len() }>();
+            let mut buf = DisplayBuffer::new(&mut buf);
             // Buffer is long enough for the longest possible IPv6 address, so this should never fail.
             write!(buf, "{}", self).unwrap();
 
@@ -2177,7 +2283,8 @@ impl PartialEq<Ipv6Addr> for IpAddr {
 }
 
 #[stable(feature = "rust1", since = "1.0.0")]
-impl PartialOrd for Ipv6Addr {
+#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+const impl PartialOrd for Ipv6Addr {
     #[inline]
     fn partial_cmp(&self, other: &Ipv6Addr) -> Option<Ordering> {
         Some(self.cmp(other))
@@ -2207,7 +2314,8 @@ impl PartialOrd<IpAddr> for Ipv6Addr {
 }
 
 #[stable(feature = "rust1", since = "1.0.0")]
-impl Ord for Ipv6Addr {
+#[rustc_const_unstable(feature = "const_cmp", issue = "143800")]
+const impl Ord for Ipv6Addr {
     #[inline]
     fn cmp(&self, other: &Ipv6Addr) -> Ordering {
         self.segments().cmp(&other.segments())
@@ -2216,7 +2324,7 @@ impl Ord for Ipv6Addr {
 
 #[stable(feature = "i128", since = "1.26.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<Ipv6Addr> for u128 {
+const impl From<Ipv6Addr> for u128 {
     /// Uses [`Ipv6Addr::to_bits`] to convert an IPv6 address to a host byte order `u128`.
     #[inline]
     fn from(ip: Ipv6Addr) -> u128 {
@@ -2225,7 +2333,7 @@ impl const From<Ipv6Addr> for u128 {
 }
 #[stable(feature = "i128", since = "1.26.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<u128> for Ipv6Addr {
+const impl From<u128> for Ipv6Addr {
     /// Uses [`Ipv6Addr::from_bits`] to convert a host byte order `u128` to an IPv6 address.
     #[inline]
     fn from(ip: u128) -> Ipv6Addr {
@@ -2235,7 +2343,7 @@ impl const From<u128> for Ipv6Addr {
 
 #[stable(feature = "ipv6_from_octets", since = "1.9.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<[u8; 16]> for Ipv6Addr {
+const impl From<[u8; 16]> for Ipv6Addr {
     /// Creates an `Ipv6Addr` from a sixteen element byte array.
     ///
     /// # Examples
@@ -2263,7 +2371,7 @@ impl const From<[u8; 16]> for Ipv6Addr {
 
 #[stable(feature = "ipv6_from_segments", since = "1.16.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<[u16; 8]> for Ipv6Addr {
+const impl From<[u16; 8]> for Ipv6Addr {
     /// Creates an `Ipv6Addr` from an eight element 16-bit array.
     ///
     /// # Examples
@@ -2292,7 +2400,7 @@ impl const From<[u16; 8]> for Ipv6Addr {
 
 #[stable(feature = "ip_from_slice", since = "1.17.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<[u8; 16]> for IpAddr {
+const impl From<[u8; 16]> for IpAddr {
     /// Creates an `IpAddr::V6` from a sixteen element byte array.
     ///
     /// # Examples
@@ -2320,7 +2428,7 @@ impl const From<[u8; 16]> for IpAddr {
 
 #[stable(feature = "ip_from_slice", since = "1.17.0")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
-impl const From<[u16; 8]> for IpAddr {
+const impl From<[u16; 8]> for IpAddr {
     /// Creates an `IpAddr::V6` from an eight element 16-bit array.
     ///
     /// # Examples
@@ -2348,7 +2456,7 @@ impl const From<[u16; 8]> for IpAddr {
 
 #[stable(feature = "ip_bitops", since = "1.75.0")]
 #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
-impl const Not for Ipv4Addr {
+const impl Not for Ipv4Addr {
     type Output = Ipv4Addr;
 
     #[inline]
@@ -2364,7 +2472,7 @@ impl const Not for Ipv4Addr {
 
 #[stable(feature = "ip_bitops", since = "1.75.0")]
 #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
-impl const Not for &'_ Ipv4Addr {
+const impl Not for &'_ Ipv4Addr {
     type Output = Ipv4Addr;
 
     #[inline]
@@ -2375,7 +2483,7 @@ impl const Not for &'_ Ipv4Addr {
 
 #[stable(feature = "ip_bitops", since = "1.75.0")]
 #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
-impl const Not for Ipv6Addr {
+const impl Not for Ipv6Addr {
     type Output = Ipv6Addr;
 
     #[inline]
@@ -2391,7 +2499,7 @@ impl const Not for Ipv6Addr {
 
 #[stable(feature = "ip_bitops", since = "1.75.0")]
 #[rustc_const_unstable(feature = "const_ops", issue = "143802")]
-impl const Not for &'_ Ipv6Addr {
+const impl Not for &'_ Ipv6Addr {
     type Output = Ipv6Addr;
 
     #[inline]
@@ -2407,7 +2515,7 @@ macro_rules! bitop_impls {
     )*) => {
         $(
             $(#[$attr])*
-            impl const $BitOpAssign for $ty {
+            const impl $BitOpAssign for $ty {
                 fn $bitop_assign(&mut self, rhs: $ty) {
                     let mut idx = 0;
                     while idx < self.octets.len() {
@@ -2418,14 +2526,14 @@ macro_rules! bitop_impls {
             }
 
             $(#[$attr])*
-            impl const $BitOpAssign<&'_ $ty> for $ty {
+            const impl $BitOpAssign<&'_ $ty> for $ty {
                 fn $bitop_assign(&mut self, rhs: &'_ $ty) {
                     self.$bitop_assign(*rhs);
                 }
             }
 
             $(#[$attr])*
-            impl const $BitOp for $ty {
+            const impl $BitOp for $ty {
                 type Output = $ty;
 
                 #[inline]
@@ -2436,7 +2544,7 @@ macro_rules! bitop_impls {
             }
 
             $(#[$attr])*
-            impl const $BitOp<&'_ $ty> for $ty {
+            const impl $BitOp<&'_ $ty> for $ty {
                 type Output = $ty;
 
                 #[inline]
@@ -2447,7 +2555,7 @@ macro_rules! bitop_impls {
             }
 
             $(#[$attr])*
-            impl const $BitOp<$ty> for &'_ $ty {
+            const impl $BitOp<$ty> for &'_ $ty {
                 type Output = $ty;
 
                 #[inline]
@@ -2459,7 +2567,7 @@ macro_rules! bitop_impls {
             }
 
             $(#[$attr])*
-            impl const $BitOp<&'_ $ty> for &'_ $ty {
+            const impl $BitOp<&'_ $ty> for &'_ $ty {
                 type Output = $ty;
 
                 #[inline]

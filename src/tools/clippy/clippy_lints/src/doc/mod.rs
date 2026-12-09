@@ -1,13 +1,15 @@
-#![allow(clippy::lint_without_lint_pass)]
-
 use clippy_config::Conf;
 use clippy_utils::attrs::is_doc_hidden;
 use clippy_utils::diagnostics::{span_lint, span_lint_and_help, span_lint_and_then};
-use clippy_utils::{is_entrypoint_fn, is_trait_impl_item};
+use clippy_utils::macros::root_macro_call;
+use clippy_utils::{is_entrypoint_fn, is_trait_impl_item, sym};
+use rustc_ast::attr::AttributeExt as _;
+use rustc_ast::token::DocFragmentKind;
+use rustc_attr_ir::Attribute;
 use rustc_data_structures::fx::FxHashSet;
 use rustc_errors::Applicability;
-use rustc_hir::{Attribute, ImplItemKind, ItemKind, Node, Safety, TraitItemKind};
-use rustc_lint::{EarlyContext, EarlyLintPass, LateContext, LateLintPass, LintContext};
+use rustc_hir::{FieldDef, ImplItemKind, ItemKind, Node, Safety, TraitItemKind};
+use rustc_lint::{EarlyContext, EarlyLintPass, LateContext, LateLintPass, LintContext as _, impl_lint_pass};
 use rustc_resolve::rustdoc::pulldown_cmark::Event::{
     Code, DisplayMath, End, FootnoteReference, HardBreak, Html, InlineHtml, InlineMath, Rule, SoftBreak, Start,
     TaskListMarker, Text,
@@ -20,7 +22,6 @@ use rustc_resolve::rustdoc::{
     DocFragment, add_doc_fragment, attrs_to_doc_fragments, main_body_opts, pulldown_cmark,
     source_span_for_markdown_range, span_of_fragments,
 };
-use rustc_session::impl_lint_pass;
 use rustc_span::Span;
 use std::ops::Range;
 use url::Url;
@@ -38,263 +39,6 @@ mod needless_doctest_main;
 mod suspicious_doc_comments;
 mod test_attr_in_doctest;
 mod too_long_first_doc_paragraph;
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks for the presence of `_`, `::` or camel-case words
-    /// outside ticks in documentation.
-    ///
-    /// ### Why is this bad?
-    /// *Rustdoc* supports markdown formatting, `_`, `::` and
-    /// camel-case probably indicates some code which should be included between
-    /// ticks. `_` can also be used for emphasis in markdown, this lint tries to
-    /// consider that.
-    ///
-    /// ### Known problems
-    /// Lots of bad docs won’t be fixed, what the lint checks
-    /// for is limited, and there are still false positives. HTML elements and their
-    /// content are not linted.
-    ///
-    /// In addition, when writing documentation comments, including `[]` brackets
-    /// inside a link text would trip the parser. Therefore, documenting link with
-    /// `[`SmallVec<[T; INLINE_CAPACITY]>`]` and then [`SmallVec<[T; INLINE_CAPACITY]>`]: SmallVec
-    /// would fail.
-    ///
-    /// ### Examples
-    /// ```no_run
-    /// /// Do something with the foo_bar parameter. See also
-    /// /// that::other::module::foo.
-    /// // ^ `foo_bar` and `that::other::module::foo` should be ticked.
-    /// fn doit(foo_bar: usize) {}
-    /// ```
-    ///
-    /// ```no_run
-    /// // Link text with `[]` brackets should be written as following:
-    /// /// Consume the array and return the inner
-    /// /// [`SmallVec<[T; INLINE_CAPACITY]>`][SmallVec].
-    /// /// [SmallVec]: SmallVec
-    /// fn main() {}
-    /// ```
-    #[clippy::version = "pre 1.29.0"]
-    pub DOC_MARKDOWN,
-    pedantic,
-    "presence of `_`, `::` or camel-case outside backticks in documentation"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks for links with code directly adjacent to code text:
-    /// `` [`MyItem`]`<`[`u32`]`>` ``.
-    ///
-    /// ### Why is this bad?
-    /// It can be written more simply using HTML-style `<code>` tags.
-    ///
-    /// ### Example
-    /// ```no_run
-    /// //! [`first`](x)`second`
-    /// ```
-    /// Use instead:
-    /// ```no_run
-    /// //! <code>[first](x)second</code>
-    /// ```
-    #[clippy::version = "1.87.0"]
-    pub DOC_LINK_CODE,
-    nursery,
-    "link with code back-to-back with other code"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks for the doc comments of publicly visible
-    /// unsafe functions and warns if there is no `# Safety` section.
-    ///
-    /// ### Why is this bad?
-    /// Unsafe functions should document their safety
-    /// preconditions, so that users can be sure they are using them safely.
-    ///
-    /// ### Examples
-    /// ```no_run
-    ///# type Universe = ();
-    /// /// This function should really be documented
-    /// pub unsafe fn start_apocalypse(u: &mut Universe) {
-    ///     unimplemented!();
-    /// }
-    /// ```
-    ///
-    /// At least write a line about safety:
-    ///
-    /// ```no_run
-    ///# type Universe = ();
-    /// /// # Safety
-    /// ///
-    /// /// This function should not be called before the horsemen are ready.
-    /// pub unsafe fn start_apocalypse(u: &mut Universe) {
-    ///     unimplemented!();
-    /// }
-    /// ```
-    #[clippy::version = "1.39.0"]
-    pub MISSING_SAFETY_DOC,
-    style,
-    "`pub unsafe fn` without `# Safety` docs"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks the doc comments of publicly visible functions that
-    /// return a `Result` type and warns if there is no `# Errors` section.
-    ///
-    /// ### Why is this bad?
-    /// Documenting the type of errors that can be returned from a
-    /// function can help callers write code to handle the errors appropriately.
-    ///
-    /// ### Examples
-    /// Since the following function returns a `Result` it has an `# Errors` section in
-    /// its doc comment:
-    ///
-    /// ```no_run
-    ///# use std::io;
-    /// /// # Errors
-    /// ///
-    /// /// Will return `Err` if `filename` does not exist or the user does not have
-    /// /// permission to read it.
-    /// pub fn read(filename: String) -> io::Result<String> {
-    ///     unimplemented!();
-    /// }
-    /// ```
-    #[clippy::version = "1.41.0"]
-    pub MISSING_ERRORS_DOC,
-    pedantic,
-    "`pub fn` returns `Result` without `# Errors` in doc comment"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks the doc comments of publicly visible functions that
-    /// may panic and warns if there is no `# Panics` section.
-    ///
-    /// ### Why is this bad?
-    /// Documenting the scenarios in which panicking occurs
-    /// can help callers who do not want to panic to avoid those situations.
-    ///
-    /// ### Examples
-    /// Since the following function may panic it has a `# Panics` section in
-    /// its doc comment:
-    ///
-    /// ```no_run
-    /// /// # Panics
-    /// ///
-    /// /// Will panic if y is 0
-    /// pub fn divide_by(x: i32, y: i32) -> i32 {
-    ///     if y == 0 {
-    ///         panic!("Cannot divide by 0")
-    ///     } else {
-    ///         x / y
-    ///     }
-    /// }
-    /// ```
-    ///
-    /// Individual panics within a function can be ignored with `#[expect]` or
-    /// `#[allow]`:
-    ///
-    /// ```no_run
-    /// # use std::num::NonZeroUsize;
-    /// pub fn will_not_panic(x: usize) {
-    ///     #[expect(clippy::missing_panics_doc, reason = "infallible")]
-    ///     let y = NonZeroUsize::new(1).unwrap();
-    ///
-    ///     // If any panics are added in the future the lint will still catch them
-    /// }
-    /// ```
-    #[clippy::version = "1.51.0"]
-    pub MISSING_PANICS_DOC,
-    pedantic,
-    "`pub fn` may panic without `# Panics` in doc comment"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks for `fn main() { .. }` in doctests
-    ///
-    /// ### Why is this bad?
-    /// The test can be shorter (and likely more readable)
-    /// if the `fn main()` is left implicit.
-    ///
-    /// ### Examples
-    /// ```no_run
-    /// /// An example of a doctest with a `main()` function
-    /// ///
-    /// /// # Examples
-    /// ///
-    /// /// ```
-    /// /// fn main() {
-    /// ///     // this needs not be in an `fn`
-    /// /// }
-    /// /// ```
-    /// fn needless_main() {
-    ///     unimplemented!();
-    /// }
-    /// ```
-    #[clippy::version = "1.40.0"]
-    pub NEEDLESS_DOCTEST_MAIN,
-    style,
-    "presence of `fn main() {` in code examples"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks for `#[test]` in doctests unless they are marked with
-    /// either `ignore`, `no_run` or `compile_fail`.
-    ///
-    /// ### Why is this bad?
-    /// Code in examples marked as `#[test]` will somewhat
-    /// surprisingly not be run by `cargo test`. If you really want
-    /// to show how to test stuff in an example, mark it `no_run` to
-    /// make the intent clear.
-    ///
-    /// ### Examples
-    /// ```no_run
-    /// /// An example of a doctest with a `main()` function
-    /// ///
-    /// /// # Examples
-    /// ///
-    /// /// ```
-    /// /// #[test]
-    /// /// fn equality_works() {
-    /// ///     assert_eq!(1_u8, 1);
-    /// /// }
-    /// /// ```
-    /// fn test_attr_in_doctest() {
-    ///     unimplemented!();
-    /// }
-    /// ```
-    #[clippy::version = "1.76.0"]
-    pub TEST_ATTR_IN_DOCTEST,
-    suspicious,
-    "presence of `#[test]` in code examples"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Detects the syntax `['foo']` in documentation comments (notice quotes instead of backticks)
-    /// outside of code blocks
-    /// ### Why is this bad?
-    /// It is likely a typo when defining an intra-doc link
-    ///
-    /// ### Example
-    /// ```no_run
-    /// /// See also: ['foo']
-    /// fn bar() {}
-    /// ```
-    /// Use instead:
-    /// ```no_run
-    /// /// See also: [`foo`]
-    /// fn bar() {}
-    /// ```
-    #[clippy::version = "1.63.0"]
-    pub DOC_LINK_WITH_QUOTES,
-    pedantic,
-    "possible typo for an intra-doc link"
-}
 
 declare_clippy_lint! {
     /// ### What it does
@@ -326,109 +70,64 @@ declare_clippy_lint! {
 
 declare_clippy_lint! {
     /// ### What it does
-    /// Checks for the doc comments of publicly visible
-    /// safe functions and traits and warns if there is a `# Safety` section.
+    /// Detects doc comments that use double spaces as hard line break, instead of backslash (`\`).
+    ///
+    /// ### Why is this bad?
+    /// Double spaces, when used as hard line break in doc comments, can be difficult to see, and may
+    /// accidentally be removed during automatic formatting or manual refactoring. The use of a backslash (`\`)
+    /// is clearer in this regard.
+    ///
+    /// ### Example
+    /// The two replacement dots (`··`) in this example represent a double space.
+    /// ```no_run
+    /// /// This function adds two numbers and returns the result··
+    /// /// Overflow can occur when the max value is exceeded.
+    /// fn add(l: i32, r: i32) -> i32 {
+    ///     l + r
+    /// }
+    /// ```
+    ///
+    /// Use instead:
+    /// ```no_run
+    /// /// This function adds two numbers and returns the result\
+    /// /// Overflow can occur when the max value is exceeded.
+    /// fn add(l: i32, r: i32) -> i32 {
+    ///     l + r
+    /// }
+    /// ```
+    #[clippy::version = "1.87.0"]
+    pub DOC_COMMENT_DOUBLE_SPACE_LINEBREAKS,
+    pedantic,
+    "double space used for doc comment hard line break instead of `\\`"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks if included files in doc comments are included only for `cfg(doc)`.
     ///
     /// ### Why restrict this?
-    /// Safe functions and traits are safe to implement and therefore do not
-    /// need to describe safety preconditions that users are required to uphold.
-    ///
-    /// ### Examples
-    /// ```no_run
-    ///# type Universe = ();
-    /// /// # Safety
-    /// ///
-    /// /// This function should not be called before the horsemen are ready.
-    /// pub fn start_apocalypse_but_safely(u: &mut Universe) {
-    ///     unimplemented!();
-    /// }
-    /// ```
-    ///
-    /// The function is safe, so there shouldn't be any preconditions
-    /// that have to be explained for safety reasons.
-    ///
-    /// ```no_run
-    ///# type Universe = ();
-    /// /// This function should really be documented
-    /// pub fn start_apocalypse(u: &mut Universe) {
-    ///     unimplemented!();
-    /// }
-    /// ```
-    #[clippy::version = "1.67.0"]
-    pub UNNECESSARY_SAFETY_DOC,
-    restriction,
-    "`pub fn` or `pub trait` with `# Safety` docs"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Detects the use of outer doc comments (`///`, `/**`) followed by a bang (`!`): `///!`
-    ///
-    /// ### Why is this bad?
-    /// Triple-slash comments (known as "outer doc comments") apply to items that follow it.
-    /// An outer doc comment followed by a bang (i.e. `///!`) has no specific meaning.
-    ///
-    /// The user most likely meant to write an inner doc comment (`//!`, `/*!`), which
-    /// applies to the parent item (i.e. the item that the comment is contained in,
-    /// usually a module or crate).
+    /// These files are not useful for compilation but will still be included.
+    /// Also, if any of these non-source code file is updated, it will trigger a
+    /// recompilation.
     ///
     /// ### Known problems
-    /// Inner doc comments can only appear before items, so there are certain cases where the suggestion
-    /// made by this lint is not valid code. For example:
-    /// ```rust
-    /// fn foo() {}
-    /// ///!
-    /// fn bar() {}
-    /// ```
-    /// This lint detects the doc comment and suggests changing it to `//!`, but an inner doc comment
-    /// is not valid at that position.
+    ///
+    /// Excluding this will currently result in the file being left out if
+    /// the item's docs are inlined from another crate. This may be fixed in a
+    /// future version of rustdoc.
     ///
     /// ### Example
-    /// In this example, the doc comment is attached to the *function*, rather than the *module*.
-    /// ```no_run
-    /// pub mod util {
-    ///     ///! This module contains utility functions.
-    ///
-    ///     pub fn dummy() {}
-    /// }
-    /// ```
-    ///
-    /// Use instead:
-    /// ```no_run
-    /// pub mod util {
-    ///     //! This module contains utility functions.
-    ///
-    ///     pub fn dummy() {}
-    /// }
-    /// ```
-    #[clippy::version = "1.70.0"]
-    pub SUSPICIOUS_DOC_COMMENTS,
-    suspicious,
-    "suspicious usage of (outer) doc comments"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Detects documentation that is empty.
-    /// ### Why is this bad?
-    /// Empty docs clutter code without adding value, reducing readability and maintainability.
-    /// ### Example
-    /// ```no_run
-    /// ///
-    /// fn returns_true() -> bool {
-    ///     true
-    /// }
+    /// ```ignore
+    /// #![doc = include_str!("some_file.md")]
     /// ```
     /// Use instead:
     /// ```no_run
-    /// fn returns_true() -> bool {
-    ///     true
-    /// }
+    /// #![cfg_attr(doc, doc = include_str!("some_file.md"))]
     /// ```
-    #[clippy::version = "1.78.0"]
-    pub EMPTY_DOCS,
-    suspicious,
-    "docstrings exist but documentation is empty"
+    #[clippy::version = "1.85.0"]
+    pub DOC_INCLUDE_WITHOUT_CFG,
+    restriction,
+    "check if files included in documentation are behind `cfg(doc)`"
 }
 
 declare_clippy_lint! {
@@ -490,6 +189,119 @@ declare_clippy_lint! {
 
 declare_clippy_lint! {
     /// ### What it does
+    /// Checks for links with code directly adjacent to code text:
+    /// `` [`MyItem`]`<`[`u32`]`>` ``.
+    ///
+    /// ### Why is this bad?
+    /// It can be written more simply using HTML-style `<code>` tags.
+    ///
+    /// ### Example
+    /// ```no_run
+    /// //! [`first`](x)`second`
+    /// ```
+    /// Use instead:
+    /// ```no_run
+    /// //! <code>[first](x)second</code>
+    /// ```
+    #[clippy::version = "1.87.0"]
+    pub DOC_LINK_CODE,
+    nursery,
+    "link with code back-to-back with other code"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Detects the syntax `['foo']` in documentation comments (notice quotes instead of backticks)
+    /// outside of code blocks
+    /// ### Why is this bad?
+    /// It is likely a typo when defining an intra-doc link
+    ///
+    /// ### Example
+    /// ```no_run
+    /// /// See also: ['foo']
+    /// fn bar() {}
+    /// ```
+    /// Use instead:
+    /// ```no_run
+    /// /// See also: [`foo`]
+    /// fn bar() {}
+    /// ```
+    #[clippy::version = "1.63.0"]
+    pub DOC_LINK_WITH_QUOTES,
+    pedantic,
+    "possible typo for an intra-doc link"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks for the presence of `_`, `::` or camel-case words
+    /// outside ticks in documentation.
+    ///
+    /// ### Why is this bad?
+    /// *Rustdoc* supports markdown formatting, `_`, `::` and
+    /// camel-case probably indicates some code which should be included between
+    /// ticks. `_` can also be used for emphasis in markdown, this lint tries to
+    /// consider that.
+    ///
+    /// ### Known problems
+    /// Lots of bad docs won’t be fixed, what the lint checks
+    /// for is limited, and there are still false positives. HTML elements and their
+    /// content are not linted.
+    ///
+    /// In addition, when writing documentation comments, including `[]` brackets
+    /// inside a link text would trip the parser. Therefore, documenting link with
+    /// ``[`SmallVec<[T; INLINE_CAPACITY]>`]`` and then ``[`SmallVec<[T; INLINE_CAPACITY]>`]: SmallVec``
+    /// would fail.
+    ///
+    /// ### Examples
+    /// ```no_run
+    /// /// Do something with the foo_bar parameter. See also
+    /// /// that::other::module::foo.
+    /// // ^ `foo_bar` and `that::other::module::foo` should be ticked.
+    /// fn doit(foo_bar: usize) {}
+    /// ```
+    ///
+    /// ```no_run
+    /// // Link text with `[]` brackets should be written as following:
+    /// /// Consume the array and return the inner
+    /// /// [`SmallVec<[T; INLINE_CAPACITY]>`][SmallVec].
+    /// /// [SmallVec]: SmallVec
+    /// fn foo() {}
+    /// ```
+    #[clippy::version = "pre 1.29.0"]
+    pub DOC_MARKDOWN,
+    pedantic,
+    "presence of `_`, `::` or camel-case outside backticks in documentation"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Warns if a link reference definition appears at the start of a
+    /// list item or quote.
+    ///
+    /// ### Why is this bad?
+    /// This is probably intended as an intra-doc link. If it is really
+    /// supposed to be a reference definition, it can be written outside
+    /// of the list item or quote.
+    ///
+    /// ### Example
+    /// ```no_run
+    /// //! - [link]: description
+    /// ```
+    /// Use instead:
+    /// ```no_run
+    /// //! - [link][]: description (for intra-doc link)
+    /// //!
+    /// //! [link]: destination (for link reference definition)
+    /// ```
+    #[clippy::version = "1.85.0"]
+    pub DOC_NESTED_REFDEFS,
+    suspicious,
+    "link reference defined in list item or quote"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
     ///
     /// Detects overindented list items in doc comments where the continuation
     /// lines are indented more than necessary.
@@ -523,121 +335,37 @@ declare_clippy_lint! {
 
 declare_clippy_lint! {
     /// ### What it does
-    /// Checks if the first paragraph in the documentation of items listed in the module page is too long.
+    /// Checks for doc comments whose paragraphs do not end with a period or another punctuation mark.
+    /// Various Markdowns constructs are taken into account to avoid false positives.
     ///
     /// ### Why is this bad?
-    /// Documentation will show the first paragraph of the docstring in the summary page of a
-    /// module. Having a nice, short summary in the first paragraph is part of writing good docs.
+    /// A project may wish to enforce consistent doc comments by making sure paragraphs end with a
+    /// punctuation mark.
     ///
     /// ### Example
     /// ```no_run
-    /// /// A very short summary.
-    /// /// A much longer explanation that goes into a lot more detail about
-    /// /// how the thing works, possibly with doclinks and so one,
-    /// /// and probably spanning a many rows.
-    /// struct Foo {}
-    /// ```
-    /// Use instead:
-    /// ```no_run
-    /// /// A very short summary.
+    /// /// Returns a random number
     /// ///
-    /// /// A much longer explanation that goes into a lot more detail about
-    /// /// how the thing works, possibly with doclinks and so one,
-    /// /// and probably spanning a many rows.
-    /// struct Foo {}
-    /// ```
-    #[clippy::version = "1.82.0"]
-    pub TOO_LONG_FIRST_DOC_PARAGRAPH,
-    nursery,
-    "ensure the first documentation paragraph is short"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks if included files in doc comments are included only for `cfg(doc)`.
-    ///
-    /// ### Why restrict this?
-    /// These files are not useful for compilation but will still be included.
-    /// Also, if any of these non-source code file is updated, it will trigger a
-    /// recompilation.
-    ///
-    /// ### Known problems
-    ///
-    /// Excluding this will currently result in the file being left out if
-    /// the item's docs are inlined from another crate. This may be fixed in a
-    /// future version of rustdoc.
-    ///
-    /// ### Example
-    /// ```ignore
-    /// #![doc = include_str!("some_file.md")]
+    /// /// It was chosen by a fair dice roll
+    /// # fn foo() {}
     /// ```
     /// Use instead:
     /// ```no_run
-    /// #![cfg_attr(doc, doc = include_str!("some_file.md"))]
+    /// /// Returns a random number.
+    /// ///
+    /// /// It was chosen by a fair dice roll.
+    /// # fn foo() {}
     /// ```
-    #[clippy::version = "1.85.0"]
-    pub DOC_INCLUDE_WITHOUT_CFG,
+    ///
+    /// ### Terminal punctuation marks
+    /// This lint treats these characters as end markers: '.', '?', '!', '…' and ':'.
+    ///
+    /// The colon is not exactly a terminal punctuation mark, but this is required for paragraphs that
+    /// introduce a table or a list for example.
+    #[clippy::version = "1.93.0"]
+    pub DOC_PARAGRAPHS_MISSING_PUNCTUATION,
     restriction,
-    "check if files included in documentation are behind `cfg(doc)`"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Warns if a link reference definition appears at the start of a
-    /// list item or quote.
-    ///
-    /// ### Why is this bad?
-    /// This is probably intended as an intra-doc link. If it is really
-    /// supposed to be a reference definition, it can be written outside
-    /// of the list item or quote.
-    ///
-    /// ### Example
-    /// ```no_run
-    /// //! - [link]: description
-    /// ```
-    /// Use instead:
-    /// ```no_run
-    /// //! - [link][]: description (for intra-doc link)
-    /// //!
-    /// //! [link]: destination (for link reference definition)
-    /// ```
-    #[clippy::version = "1.85.0"]
-    pub DOC_NESTED_REFDEFS,
-    suspicious,
-    "link reference defined in list item or quote"
-}
-
-declare_clippy_lint! {
-    /// ### What it does
-    /// Detects doc comment linebreaks that use double spaces to separate lines, instead of back-slash (`\`).
-    ///
-    /// ### Why is this bad?
-    /// Double spaces, when used as doc comment linebreaks, can be difficult to see, and may
-    /// accidentally be removed during automatic formatting or manual refactoring. The use of a back-slash (`\`)
-    /// is clearer in this regard.
-    ///
-    /// ### Example
-    /// The two replacement dots in this example represent a double space.
-    /// ```no_run
-    /// /// This command takes two numbers as inputs and··
-    /// /// adds them together, and then returns the result.
-    /// fn add(l: i32, r: i32) -> i32 {
-    ///     l + r
-    /// }
-    /// ```
-    ///
-    /// Use instead:
-    /// ```no_run
-    /// /// This command takes two numbers as inputs and\
-    /// /// adds them together, and then returns the result.
-    /// fn add(l: i32, r: i32) -> i32 {
-    ///     l + r
-    /// }
-    /// ```
-    #[clippy::version = "1.87.0"]
-    pub DOC_COMMENT_DOUBLE_SPACE_LINEBREAKS,
-    pedantic,
-    "double-space used for doc comment linebreak instead of `\\`"
+    "missing terminal punctuation in doc comments"
 }
 
 declare_clippy_lint! {
@@ -673,73 +401,357 @@ declare_clippy_lint! {
 
 declare_clippy_lint! {
     /// ### What it does
-    /// Checks for doc comments whose paragraphs do not end with a period or another punctuation mark.
-    /// Various Markdowns constructs are taken into account to avoid false positives.
-    ///
+    /// Detects documentation that is empty.
     /// ### Why is this bad?
-    /// A project may wish to enforce consistent doc comments by making sure paragraphs end with a
-    /// punctuation mark.
-    ///
+    /// Empty docs clutter code without adding value, reducing readability and maintainability.
     /// ### Example
     /// ```no_run
-    /// /// Returns a random number
     /// ///
-    /// /// It was chosen by a fair dice roll
+    /// fn returns_true() -> bool {
+    ///     true
+    /// }
     /// ```
     /// Use instead:
     /// ```no_run
-    /// /// Returns a random number.
-    /// ///
-    /// /// It was chosen by a fair dice roll.
+    /// fn returns_true() -> bool {
+    ///     true
+    /// }
     /// ```
-    ///
-    /// ### Terminal punctuation marks
-    /// This lint treats these characters as end markers: '.', '?', '!', '…' and ':'.
-    ///
-    /// The colon is not exactly a terminal punctuation mark, but this is required for paragraphs that
-    /// introduce a table or a list for example.
-    #[clippy::version = "1.93.0"]
-    pub DOC_PARAGRAPHS_MISSING_PUNCTUATION,
-    restriction,
-    "missing terminal punctuation in doc comments"
+    #[clippy::version = "1.78.0"]
+    pub EMPTY_DOCS,
+    suspicious,
+    "docstrings exist but documentation is empty"
 }
 
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks the doc comments of publicly visible functions that
+    /// return a `Result` type and warns if there is no `# Errors` section.
+    ///
+    /// ### Why is this bad?
+    /// Documenting the type of errors that can be returned from a
+    /// function can help callers write code to handle the errors appropriately.
+    ///
+    /// ### Examples
+    /// Since the following function returns a `Result` it has an `# Errors` section in
+    /// its doc comment:
+    ///
+    /// ```no_run
+    ///# use std::io;
+    /// /// # Errors
+    /// ///
+    /// /// Will return `Err` if `filename` does not exist or the user does not have
+    /// /// permission to read it.
+    /// pub fn read(filename: String) -> io::Result<String> {
+    ///     unimplemented!();
+    /// }
+    /// ```
+    ///
+    /// ### Notes
+    ///
+    /// - Results whose error type is never or an enum with no variants are ignored.
+    #[clippy::version = "1.41.0"]
+    pub MISSING_ERRORS_DOC,
+    pedantic,
+    "`pub fn` returns `Result` without `# Errors` in doc comment"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks the doc comments of publicly visible functions that
+    /// may panic and warns if there is no `# Panics` section.
+    ///
+    /// ### Why is this bad?
+    /// Documenting the scenarios in which panicking occurs
+    /// can help callers who do not want to panic to avoid those situations.
+    ///
+    /// ### Examples
+    /// Since the following function may panic it has a `# Panics` section in
+    /// its doc comment:
+    ///
+    /// ```no_run
+    /// /// # Panics
+    /// ///
+    /// /// Will panic if y is 0
+    /// pub fn divide_by(x: i32, y: i32) -> i32 {
+    ///     if y == 0 {
+    ///         panic!("Cannot divide by 0")
+    ///     } else {
+    ///         x / y
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Individual panics within a function can be ignored with `#[expect]` or
+    /// `#[allow]`:
+    ///
+    /// ```no_run
+    /// # use std::num::NonZeroUsize;
+    /// pub fn will_not_panic(x: usize) {
+    ///     #[expect(clippy::missing_panics_doc, reason = "infallible")]
+    ///     let y = NonZeroUsize::new(1).unwrap();
+    ///
+    ///     // If any panics are added in the future the lint will still catch them
+    /// }
+    /// ```
+    #[clippy::version = "1.51.0"]
+    pub MISSING_PANICS_DOC,
+    pedantic,
+    "`pub fn` may panic without `# Panics` in doc comment"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks for the doc comments of publicly visible
+    /// unsafe functions and warns if there is no `# Safety` section.
+    ///
+    /// ### Why is this bad?
+    /// Unsafe functions should document their safety
+    /// preconditions, so that users can be sure they are using them safely.
+    ///
+    /// ### Examples
+    /// ```no_run
+    ///# type Universe = ();
+    /// /// This function should really be documented
+    /// pub unsafe fn start_apocalypse(u: &mut Universe) {
+    ///     unimplemented!();
+    /// }
+    /// ```
+    ///
+    /// At least write a line about safety:
+    ///
+    /// ```no_run
+    ///# type Universe = ();
+    /// /// # Safety
+    /// ///
+    /// /// This function should not be called before the horsemen are ready.
+    /// pub unsafe fn start_apocalypse(u: &mut Universe) {
+    ///     unimplemented!();
+    /// }
+    /// ```
+    ///
+    /// ### Notes
+    ///
+    /// - This lint doesn't trigger for functions attributed with `#[target_feature(enable = "...")]`,
+    ///   even if your MSRV is lower than 1.86, where these functions would be unconditionally unsafe.
+    #[clippy::version = "1.39.0"]
+    pub MISSING_SAFETY_DOC,
+    style,
+    "`pub unsafe fn` without `# Safety` docs"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks for `fn main() { .. }` in doctests
+    ///
+    /// ### Why is this bad?
+    /// The test can be shorter (and likely more readable)
+    /// if the `fn main()` is left implicit.
+    ///
+    /// ### Examples
+    /// ```no_run
+    /// /// An example of a doctest with a `main()` function
+    /// ///
+    /// /// # Examples
+    /// ///
+    /// /// ```
+    /// /// fn main() {
+    /// ///     // this needs not be in an `fn`
+    /// /// }
+    /// /// ```
+    /// fn needless_main() {
+    ///     unimplemented!();
+    /// }
+    /// ```
+    #[clippy::version = "1.40.0"]
+    pub NEEDLESS_DOCTEST_MAIN,
+    style,
+    "presence of `fn main() {` in code examples"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Detects the use of outer doc comments (`///`, `/**`) followed by a bang (`!`): `///!`
+    ///
+    /// ### Why is this bad?
+    /// Triple-slash comments (known as "outer doc comments") apply to items that follow it.
+    /// An outer doc comment followed by a bang (i.e. `///!`) has no specific meaning.
+    ///
+    /// The user most likely meant to write an inner doc comment (`//!`, `/*!`), which
+    /// applies to the parent item (i.e. the item that the comment is contained in,
+    /// usually a module or crate).
+    ///
+    /// ### Known problems
+    /// Inner doc comments can only appear before items, so there are certain cases where the suggestion
+    /// made by this lint is not valid code. For example:
+    /// ```rust
+    /// fn foo() {}
+    /// ///!
+    /// fn bar() {}
+    /// ```
+    /// This lint detects the doc comment and suggests changing it to `//!`, but an inner doc comment
+    /// is not valid at that position.
+    ///
+    /// ### Example
+    /// In this example, the doc comment is attached to the *function*, rather than the *module*.
+    /// ```no_run
+    /// pub mod util {
+    ///     ///! This module contains utility functions.
+    ///
+    ///     pub fn dummy() {}
+    /// }
+    /// ```
+    ///
+    /// Use instead:
+    /// ```no_run
+    /// pub mod util {
+    ///     //! This module contains utility functions.
+    ///
+    ///     pub fn dummy() {}
+    /// }
+    /// ```
+    #[clippy::version = "1.70.0"]
+    pub SUSPICIOUS_DOC_COMMENTS,
+    suspicious,
+    "suspicious usage of (outer) doc comments"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks for `#[test]` in doctests unless they are marked with
+    /// either `ignore`, `no_run` or `compile_fail`.
+    ///
+    /// ### Why is this bad?
+    /// Code in examples marked as `#[test]` will somewhat
+    /// surprisingly not be run by `cargo test`. If you really want
+    /// to show how to test stuff in an example, mark it `no_run` to
+    /// make the intent clear.
+    ///
+    /// ### Examples
+    /// ```no_run
+    /// /// An example of a doctest with a `main()` function
+    /// ///
+    /// /// # Examples
+    /// ///
+    /// /// ```
+    /// /// #[test]
+    /// /// fn equality_works() {
+    /// ///     assert_eq!(1_u8, 1);
+    /// /// }
+    /// /// ```
+    /// fn test_attr_in_doctest() {
+    ///     unimplemented!();
+    /// }
+    /// ```
+    #[clippy::version = "1.76.0"]
+    pub TEST_ATTR_IN_DOCTEST,
+    suspicious,
+    "presence of `#[test]` in code examples"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks if the first paragraph in the documentation of items listed in the module page is too long.
+    ///
+    /// ### Why is this bad?
+    /// Documentation will show the first paragraph of the docstring in the summary page of a
+    /// module. Having a nice, short summary in the first paragraph is part of writing good docs.
+    ///
+    /// ### Example
+    /// ```no_run
+    /// /// A very short summary.
+    /// /// A much longer explanation that goes into a lot more detail about
+    /// /// how the thing works, possibly with doclinks and so one,
+    /// /// and probably spanning a many rows.
+    /// struct Foo {}
+    /// ```
+    /// Use instead:
+    /// ```no_run
+    /// /// A very short summary.
+    /// ///
+    /// /// A much longer explanation that goes into a lot more detail about
+    /// /// how the thing works, possibly with doclinks and so one,
+    /// /// and probably spanning a many rows.
+    /// struct Foo {}
+    /// ```
+    #[clippy::version = "1.82.0"]
+    pub TOO_LONG_FIRST_DOC_PARAGRAPH,
+    nursery,
+    "ensure the first documentation paragraph is short"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks for the doc comments of publicly visible
+    /// safe functions and traits and warns if there is a `# Safety` section.
+    ///
+    /// ### Why restrict this?
+    /// Safe functions and traits are safe to implement and therefore do not
+    /// need to describe safety preconditions that users are required to uphold.
+    ///
+    /// ### Examples
+    /// ```no_run
+    ///# type Universe = ();
+    /// /// # Safety
+    /// ///
+    /// /// This function should not be called before the horsemen are ready.
+    /// pub fn start_apocalypse_but_safely(u: &mut Universe) {
+    ///     unimplemented!();
+    /// }
+    /// ```
+    ///
+    /// The function is safe, so there shouldn't be any preconditions
+    /// that have to be explained for safety reasons.
+    ///
+    /// ```no_run
+    ///# type Universe = ();
+    /// /// This function should really be documented
+    /// pub fn start_apocalypse(u: &mut Universe) {
+    ///     unimplemented!();
+    /// }
+    /// ```
+    #[clippy::version = "1.67.0"]
+    pub UNNECESSARY_SAFETY_DOC,
+    restriction,
+    "`pub fn` or `pub trait` with `# Safety` docs"
+}
+
+impl_lint_pass!(Documentation => [
+    DOC_BROKEN_LINK,
+    DOC_COMMENT_DOUBLE_SPACE_LINEBREAKS,
+    DOC_INCLUDE_WITHOUT_CFG,
+    DOC_LAZY_CONTINUATION,
+    DOC_LINK_CODE,
+    DOC_LINK_WITH_QUOTES,
+    DOC_MARKDOWN,
+    DOC_NESTED_REFDEFS,
+    DOC_OVERINDENTED_LIST_ITEMS,
+    DOC_PARAGRAPHS_MISSING_PUNCTUATION,
+    DOC_SUSPICIOUS_FOOTNOTES,
+    EMPTY_DOCS,
+    MISSING_ERRORS_DOC,
+    MISSING_PANICS_DOC,
+    MISSING_SAFETY_DOC,
+    NEEDLESS_DOCTEST_MAIN,
+    SUSPICIOUS_DOC_COMMENTS,
+    TEST_ATTR_IN_DOCTEST,
+    TOO_LONG_FIRST_DOC_PARAGRAPH,
+    UNNECESSARY_SAFETY_DOC,
+]);
+
 pub struct Documentation {
-    valid_idents: FxHashSet<String>,
+    valid_idents: &'static FxHashSet<String>,
     check_private_items: bool,
 }
 
 impl Documentation {
     pub fn new(conf: &'static Conf) -> Self {
         Self {
-            valid_idents: conf.doc_valid_idents.iter().cloned().collect(),
+            valid_idents: &conf.doc_valid_idents,
             check_private_items: conf.check_private_items,
         }
     }
 }
-
-impl_lint_pass!(Documentation => [
-    DOC_LINK_CODE,
-    DOC_LINK_WITH_QUOTES,
-    DOC_BROKEN_LINK,
-    DOC_MARKDOWN,
-    DOC_NESTED_REFDEFS,
-    MISSING_SAFETY_DOC,
-    MISSING_ERRORS_DOC,
-    MISSING_PANICS_DOC,
-    NEEDLESS_DOCTEST_MAIN,
-    TEST_ATTR_IN_DOCTEST,
-    UNNECESSARY_SAFETY_DOC,
-    SUSPICIOUS_DOC_COMMENTS,
-    EMPTY_DOCS,
-    DOC_LAZY_CONTINUATION,
-    DOC_OVERINDENTED_LIST_ITEMS,
-    TOO_LONG_FIRST_DOC_PARAGRAPH,
-    DOC_INCLUDE_WITHOUT_CFG,
-    DOC_COMMENT_DOUBLE_SPACE_LINEBREAKS,
-    DOC_SUSPICIOUS_FOOTNOTES,
-    DOC_PARAGRAPHS_MISSING_PUNCTUATION,
-]);
 
 impl EarlyLintPass for Documentation {
     fn check_attributes(&mut self, cx: &EarlyContext<'_>, attrs: &[rustc_ast::Attribute]) {
@@ -749,35 +761,45 @@ impl EarlyLintPass for Documentation {
 
 impl<'tcx> LateLintPass<'tcx> for Documentation {
     fn check_attributes(&mut self, cx: &LateContext<'tcx>, attrs: &'tcx [Attribute]) {
-        let Some(headers) = check_attrs(cx, &self.valid_idents, attrs) else {
+        let Some(headers) = check_attrs(cx, self.valid_idents, attrs) else {
             return;
         };
 
         match cx.tcx.hir_node(cx.last_node_with_lint_attrs) {
+            Node::Field(FieldDef { span, safety, .. }) => match (headers.safety, safety) {
+                (false, Safety::Unsafe) => span_lint(
+                    cx,
+                    MISSING_SAFETY_DOC,
+                    *span,
+                    "docs for unsafe field missing `# Safety` section",
+                ),
+                (true, Safety::Safe) if cx.tcx.features().unsafe_fields() => span_lint_and_help(
+                    cx,
+                    UNNECESSARY_SAFETY_DOC,
+                    *span,
+                    "field with `# Safety` documentation is not marked unsafe",
+                    None,
+                    "if the field has safety invariants, mark it `unsafe`",
+                ),
+                _ => (),
+            },
             Node::Item(item) => {
                 too_long_first_doc_paragraph::check(
                     cx,
                     item,
                     attrs,
-                    headers.first_paragraph_len,
+                    headers.first_paragraph_text_len,
+                    headers.first_paragraph_md_len,
                     self.check_private_items,
                 );
                 match item.kind {
-                    ItemKind::Fn { sig, body, .. } => {
+                    ItemKind::Fn { sig, body, .. }
                         if !(is_entrypoint_fn(cx, item.owner_id.to_def_id())
-                            || item.span.in_external_macro(cx.tcx.sess.source_map()))
-                        {
-                            missing_headers::check(
-                                cx,
-                                item.owner_id,
-                                sig,
-                                headers,
-                                Some(body),
-                                self.check_private_items,
-                            );
-                        }
+                            || item.span.in_external_macro(cx.tcx.sess.source_map())) =>
+                    {
+                        missing_headers::check(cx, item.owner_id, sig, headers, Some(body), self.check_private_items);
                     },
-                    ItemKind::Trait(_, _, unsafety, ..) => match (headers.safety, unsafety) {
+                    ItemKind::Trait { safety, .. } => match (headers.safety, safety) {
                         (false, Safety::Unsafe) => span_lint(
                             cx,
                             MISSING_SAFETY_DOC,
@@ -842,7 +864,8 @@ struct DocHeaders {
     safety: bool,
     errors: bool,
     panics: bool,
-    first_paragraph_len: usize,
+    first_paragraph_md_len: usize,
+    first_paragraph_text_len: usize,
 }
 
 /// Does some pre-processing on raw, desugared `#[doc]` attributes such as parsing them and
@@ -865,16 +888,32 @@ fn check_attrs(cx: &LateContext<'_>, valid_idents: &FxHashSet<String>, attrs: &[
         return None;
     }
 
-    let (fragments, _) = attrs_to_doc_fragments(
-        attrs.iter().filter_map(|attr| {
-            if attr.doc_str_and_fragment_kind().is_none() || attr.span().in_external_macro(cx.sess().source_map()) {
-                None
-            } else {
-                Some((attr, None))
-            }
-        }),
-        true,
-    );
+    for attr in attrs {
+        let Some((_, kind, attr_span)) = attr.doc_str_and_fragment_kind() else {
+            continue;
+        };
+
+        let (is_raw, doc_str_span) = match kind {
+            DocFragmentKind::Sugared(_) => (false, attr_span),
+            DocFragmentKind::Raw(span) => (true, span),
+        };
+
+        let from_include_str_macro = is_raw
+            && !attr_span.in_external_macro(cx.sess().source_map())
+            && originated_from_include_str_macro(cx, doc_str_span);
+
+        // we can handle docs that aren't produced by macros except `include_str!` which could track
+        // errors from other files
+        if !doc_str_span.in_external_macro(cx.sess().source_map()) || from_include_str_macro {
+            continue;
+        }
+
+        // an unknown external macro generated a doc attr to avoid false positive results
+        // or inaccurate spans, silence all of the doc lints
+        return None;
+    }
+
+    let (fragments, _) = attrs_to_doc_fragments(attrs.iter().map(|attr| (attr, None)), true);
 
     let mut doc = String::with_capacity(fragments.iter().map(|frag| frag.doc.as_str().len() + 1).sum());
 
@@ -897,29 +936,35 @@ fn check_attrs(cx: &LateContext<'_>, valid_idents: &FxHashSet<String>, attrs: &[
         return Some(DocHeaders::default());
     }
 
-    check_for_code_clusters(
-        cx,
-        pulldown_cmark::Parser::new_with_broken_link_callback(
+    // Only emits the allow-by-default `DOC_LINK_CODE`; skip its extra markdown reparse when it's off.
+    if !clippy_utils::is_lint_allowed(cx, DOC_LINK_CODE, cx.last_node_with_lint_attrs) {
+        check_for_code_clusters(
+            cx,
+            pulldown_cmark::Parser::new_with_broken_link_callback(
+                &doc,
+                main_body_opts() - Options::ENABLE_SMART_PUNCTUATION,
+                Some(&mut fake_broken_link_callback),
+            )
+            .into_offset_iter(),
             &doc,
-            main_body_opts() - Options::ENABLE_SMART_PUNCTUATION,
-            Some(&mut fake_broken_link_callback),
-        )
-        .into_offset_iter(),
-        &doc,
-        Fragments {
-            doc: &doc,
-            fragments: &fragments,
-        },
-    );
+            Fragments {
+                doc: &doc,
+                fragments: &fragments,
+            },
+        );
+    }
 
-    doc_paragraphs_missing_punctuation::check(
-        cx,
-        &doc,
-        Fragments {
-            doc: &doc,
-            fragments: &fragments,
-        },
-    );
+    // Same for the allow-by-default `DOC_PARAGRAPHS_MISSING_PUNCTUATION`, which also reparses.
+    if !clippy_utils::is_lint_allowed(cx, DOC_PARAGRAPHS_MISSING_PUNCTUATION, cx.last_node_with_lint_attrs) {
+        doc_paragraphs_missing_punctuation::check(
+            cx,
+            &doc,
+            Fragments {
+                doc: &doc,
+                fragments: &fragments,
+            },
+        );
+    }
 
     // NOTE: check_doc uses it own cb function,
     // to avoid causing duplicated diagnostics for the broken link checker.
@@ -944,6 +989,10 @@ fn check_attrs(cx: &LateContext<'_>, valid_idents: &FxHashSet<String>, attrs: &[
         },
         attrs,
     ))
+}
+
+fn originated_from_include_str_macro(cx: &LateContext<'_>, span: Span) -> bool {
+    root_macro_call(span).is_some_and(|macro_call| cx.tcx.is_diagnostic_item(sym::include_str_macro, macro_call.def_id))
 }
 
 enum Container {
@@ -1016,6 +1065,7 @@ struct CodeTags {
     no_run: bool,
     ignore: bool,
     compile_fail: bool,
+    test_harness: bool,
 
     rust: bool,
 }
@@ -1026,6 +1076,7 @@ impl Default for CodeTags {
             no_run: false,
             ignore: false,
             compile_fail: false,
+            test_harness: false,
 
             rust: true,
         }
@@ -1059,7 +1110,11 @@ impl CodeTags {
                     tags.compile_fail = true;
                     seen_rust_tags = !seen_other_tags || seen_rust_tags;
                 },
-                "test_harness" | "standalone_crate" => {
+                "test_harness" => {
+                    tags.test_harness = true;
+                    seen_rust_tags = !seen_other_tags || seen_rust_tags;
+                },
+                "standalone_crate" => {
                     seen_rust_tags = !seen_other_tags || seen_rust_tags;
                 },
                 _ if item.starts_with("ignore-") => seen_rust_tags = true,
@@ -1102,6 +1157,9 @@ fn check_doc<'a, Events: Iterator<Item = (pulldown_cmark::Event<'a>, Range<usize
     let mut is_first_paragraph = true;
 
     let mut containers = Vec::new();
+
+    // Skip collecting text and the per-word scan when `DOC_MARKDOWN` (pedantic) is allowed.
+    let check_doc_markdown = !clippy_utils::is_lint_allowed(cx, DOC_MARKDOWN, cx.last_node_with_lint_attrs);
 
     let mut events = events.peekable();
 
@@ -1206,38 +1264,48 @@ fn check_doc<'a, Events: Iterator<Item = (pulldown_cmark::Event<'a>, Range<usize
                 ticks_unbalanced = false;
                 paragraph_range = range;
                 if is_first_paragraph {
-                    headers.first_paragraph_len = doc[paragraph_range.clone()].chars().count();
-                    is_first_paragraph = false;
+                    headers.first_paragraph_md_len = doc[paragraph_range.clone()].chars().count();
                 }
             },
             End(TagEnd::Heading(_) | TagEnd::Paragraph | TagEnd::Item) => {
+                if is_first_paragraph {
+                    is_first_paragraph = false;
+                }
                 if let End(TagEnd::Heading(_)) = event {
                     in_heading = false;
                 }
                 if let End(TagEnd::Item) = event {
                     containers.pop();
                 }
-                if ticks_unbalanced && let Some(span) = fragments.span(cx, paragraph_range.clone()) {
-                    span_lint_and_help(
-                        cx,
-                        DOC_MARKDOWN,
-                        span,
-                        "backticks are unbalanced",
-                        None,
-                        "a backtick may be missing a pair",
-                    );
-                    text_to_check.clear();
-                } else {
-                    for (text, range, assoc_code_level) in text_to_check.drain(..) {
-                        markdown::check(cx, valid_idents, &text, &fragments, range, assoc_code_level, blockquote_level);
+                if check_doc_markdown {
+                    if ticks_unbalanced && let Some(span) = fragments.span(cx, paragraph_range.clone())
+                    .or_else(|| span_of_fragments(fragments.fragments)) {
+                        span_lint_and_help(
+                            cx,
+                            DOC_MARKDOWN,
+                            span,
+                            "backticks are unbalanced",
+                            None,
+                            "a backtick may be missing a pair",
+                        );
+                        text_to_check.clear();
+                    } else {
+                        for (text, range, assoc_code_level) in text_to_check.drain(..) {
+                            markdown::check(
+                                cx, valid_idents, &text, &fragments, range, assoc_code_level, blockquote_level
+                            );
+                        }
                     }
                 }
             },
             Start(FootnoteDefinition(..)) => in_footnote_definition = true,
             End(TagEnd::FootnoteDefinition) => in_footnote_definition = false,
             Start(_) | End(_)  // We don't care about other tags
-            | TaskListMarker(_) | Code(_) | Rule | InlineMath(..) | DisplayMath(..) => (),
+            | TaskListMarker(_) | Rule => (),
             SoftBreak | HardBreak => {
+                if is_first_paragraph {
+                    headers.first_paragraph_text_len += 1;
+                }
                 if !containers.is_empty()
                     && !in_footnote_definition
                     // Tabs aren't handled correctly vvvv
@@ -1263,7 +1331,15 @@ fn check_doc<'a, Events: Iterator<Item = (pulldown_cmark::Event<'a>, Range<usize
                     collected_breaks.push(span);
                 }
             },
+            Code(code) | InlineMath(code) | DisplayMath(code) => {
+                if is_first_paragraph {
+                    headers.first_paragraph_text_len += code.chars().count();
+                }
+            }
             Text(text) => {
+                if is_first_paragraph {
+                    headers.first_paragraph_text_len += text.chars().count();
+                }
                 paragraph_range.end = range.end;
                 let range_ = range.clone();
                 ticks_unbalanced |= text.contains('`')
@@ -1295,7 +1371,7 @@ fn check_doc<'a, Events: Iterator<Item = (pulldown_cmark::Event<'a>, Range<usize
                     if tags.rust && !tags.compile_fail && !tags.ignore {
                         needless_doctest_main::check(cx, &text, range.start, fragments);
 
-                        if !tags.no_run {
+                        if !tags.no_run && !tags.test_harness {
                             test_attr_in_doctest::check(cx, &text, range.start, fragments);
                         }
                     }
@@ -1310,7 +1386,9 @@ fn check_doc<'a, Events: Iterator<Item = (pulldown_cmark::Event<'a>, Range<usize
                         // Don't check the text associated with external URLs
                         continue;
                     }
-                    text_to_check.push((text, range.clone(), code_level));
+                    if check_doc_markdown {
+                        text_to_check.push((text, range.clone(), code_level));
+                    }
                     doc_suspicious_footnotes::check(cx, doc, range, &fragments, attrs);
                 }
             }

@@ -1,15 +1,28 @@
 //! Library containing Id types from `rustc_hir`, split out so crates can use it without depending
 //! on all of `rustc_hir` (which is large and depends on other large things like `rustc_target`).
+
+// tidy-alphabetical-start
 #![allow(internal_features)]
 #![feature(negative_impls)]
+#![feature(register_tool)]
 #![feature(rustc_attrs)]
+#![register_tool(lint)]
+// tidy-alphabetical-end
+
+pub mod def_path_hash_map;
+pub mod definitions;
+
+#[cfg(test)]
+mod tests;
 
 use std::fmt::{self, Debug};
 
-use rustc_data_structures::stable_hasher::{HashStable, StableHasher, StableOrd, ToStableHashKey};
-use rustc_macros::{Decodable, Encodable, HashStable_Generic};
-pub use rustc_span::HashStableContext;
-use rustc_span::def_id::{CRATE_DEF_ID, DefId, DefIndex, DefPathHash, LocalDefId};
+use rustc_data_structures::stable_hash::{
+    StableHash, StableHashCtxt, StableHasher, StableOrd, ToStableHashKey,
+};
+use rustc_macros::{Decodable, Encodable, StableHash};
+use rustc_serialize::ContextOrd;
+use rustc_span::def_id::{CRATE_DEF_ID, DefId, DefIndex, DefPathHash, LocalDefId, LocalModId};
 
 #[derive(Copy, Clone, PartialEq, Eq, Hash, Encodable, Decodable)]
 pub struct OwnerId {
@@ -35,6 +48,12 @@ impl From<OwnerId> for DefId {
     }
 }
 
+impl From<LocalModId> for OwnerId {
+    fn from(value: LocalModId) -> Self {
+        OwnerId { def_id: value.to_local_def_id() }
+    }
+}
+
 impl OwnerId {
     #[inline]
     pub fn to_def_id(self) -> DefId {
@@ -54,19 +73,19 @@ impl rustc_index::Idx for OwnerId {
     }
 }
 
-impl<CTX: HashStableContext> HashStable<CTX> for OwnerId {
+impl StableHash for OwnerId {
     #[inline]
-    fn hash_stable(&self, hcx: &mut CTX, hasher: &mut StableHasher) {
-        self.to_stable_hash_key(hcx).hash_stable(hcx, hasher);
+    fn stable_hash<Hcx: StableHashCtxt>(&self, hcx: &mut Hcx, hasher: &mut StableHasher) {
+        self.to_stable_hash_key(hcx).stable_hash(hcx, hasher);
     }
 }
 
-impl<CTX: HashStableContext> ToStableHashKey<CTX> for OwnerId {
+impl ToStableHashKey for OwnerId {
     type KeyType = DefPathHash;
 
     #[inline]
-    fn to_stable_hash_key(&self, hcx: &CTX) -> DefPathHash {
-        hcx.def_path_hash(self.to_def_id())
+    fn to_stable_hash_key<Hcx: StableHashCtxt>(&self, hcx: &mut Hcx) -> DefPathHash {
+        self.to_def_id().to_stable_hash_key(hcx)
     }
 }
 
@@ -80,8 +99,9 @@ impl<CTX: HashStableContext> ToStableHashKey<CTX> for OwnerId {
 /// the `local_id` part of the `HirId` changing, which is a very useful property in
 /// incremental compilation where we have to persist things through changes to
 /// the code base.
-#[derive(Copy, Clone, PartialEq, Eq, Hash, Encodable, Decodable, HashStable_Generic)]
-#[rustc_pass_by_value]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Encodable, Decodable, StableHash)]
+#[cfg_attr(bootstrap, rustc_pass_by_value)]
+#[cfg_attr(not(bootstrap), lint::pass_by_value)]
 pub struct HirId {
     pub owner: OwnerId,
     pub local_id: ItemLocalId,
@@ -134,6 +154,12 @@ impl fmt::Display for HirId {
     }
 }
 
+impl From<LocalModId> for HirId {
+    fn from(id: LocalModId) -> Self {
+        HirId::make_owner(id.to_local_def_id())
+    }
+}
+
 rustc_data_structures::define_stable_id_collections!(HirIdMap, HirIdSet, HirIdMapEntry, HirId);
 rustc_data_structures::define_id_collections!(
     ItemLocalMap,
@@ -151,10 +177,16 @@ rustc_index::newtype_index! {
     /// integers starting at zero, so a mapping that maps all or most nodes within
     /// an "item-like" to something else can be implemented by a `Vec` instead of a
     /// tree or hash map.
-    #[derive(HashStable_Generic)]
+    #[stable_hash]
     #[encodable]
     #[orderable]
     pub struct ItemLocalId {}
+}
+
+impl<E> ContextOrd<E> for ItemLocalId {
+    fn stable_cmp_with_context(_context: E) -> impl FnMut(&Self, &Self) -> std::cmp::Ordering {
+        <Self as Ord>::cmp
+    }
 }
 
 impl ItemLocalId {
@@ -175,22 +207,3 @@ pub const CRATE_HIR_ID: HirId =
     HirId { owner: OwnerId { def_id: CRATE_DEF_ID }, local_id: ItemLocalId::ZERO };
 
 pub const CRATE_OWNER_ID: OwnerId = OwnerId { def_id: CRATE_DEF_ID };
-
-impl<CTX: rustc_span::HashStableContext> ToStableHashKey<CTX> for HirId {
-    type KeyType = (DefPathHash, ItemLocalId);
-
-    #[inline]
-    fn to_stable_hash_key(&self, hcx: &CTX) -> (DefPathHash, ItemLocalId) {
-        let def_path_hash = self.owner.def_id.to_stable_hash_key(hcx);
-        (def_path_hash, self.local_id)
-    }
-}
-
-impl<CTX: HashStableContext> ToStableHashKey<CTX> for ItemLocalId {
-    type KeyType = ItemLocalId;
-
-    #[inline]
-    fn to_stable_hash_key(&self, _: &CTX) -> ItemLocalId {
-        *self
-    }
-}

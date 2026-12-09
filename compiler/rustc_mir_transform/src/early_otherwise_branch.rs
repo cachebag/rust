@@ -1,10 +1,14 @@
 use std::fmt::Debug;
 
+use rustc_index::bit_set::DenseBitSet;
+use rustc_middle::mir::visit::{NonMutatingUseContext, PlaceContext, VisitPlacesWith, Visitor};
 use rustc_middle::mir::*;
-use rustc_middle::ty::{Ty, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use tracing::trace;
 
 use super::simplify::simplify_cfg;
+use super::ssa::SsaLocals;
+use crate::PassPolicy;
 use crate::patch::MirPatch;
 
 /// This pass optimizes something like
@@ -93,26 +97,31 @@ use crate::patch::MirPatch;
 pub(super) struct EarlyOtherwiseBranch;
 
 impl<'tcx> crate::MirPass<'tcx> for EarlyOtherwiseBranch {
-    fn is_enabled(&self, sess: &rustc_session::Session) -> bool {
-        sess.mir_opt_level() >= 2
+    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        PassPolicy::optional(ctx.mir_opt_level() >= 2)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
         trace!("running EarlyOtherwiseBranch on {:?}", body.source);
 
         let mut should_cleanup = false;
+        // The transform only writes fresh temporaries, so argument facts survive CFG changes.
+        let mut unchanged_arguments = None;
 
         // Also consider newly generated bbs in the same pass
         for parent in body.basic_blocks.indices() {
             let bbs = &*body.basic_blocks;
-            let Some(opt_data) = evaluate_candidate(tcx, body, parent) else { continue };
+            let Some(opt_data) = evaluate_candidate(tcx, body, parent, &mut unchanged_arguments)
+            else {
+                continue;
+            };
 
             trace!("SUCCESS: found optimization possibility to apply: {opt_data:?}");
 
             should_cleanup = true;
 
             let TerminatorKind::SwitchInt { discr: parent_op, targets: parent_targets } =
-                &bbs[parent].terminator().kind
+                &bbs[parent].terminator.kind
             else {
                 unreachable!()
             };
@@ -155,8 +164,7 @@ impl<'tcx> crate::MirPass<'tcx> for EarlyOtherwiseBranch {
             );
 
             let eq_new_targets = parent_targets.iter().map(|(value, child)| {
-                let TerminatorKind::SwitchInt { targets, .. } = &bbs[child].terminator().kind
-                else {
+                let TerminatorKind::SwitchInt { targets, .. } = &bbs[child].terminator.kind else {
                     unreachable!()
                 };
                 (value, targets.target_for_value(value))
@@ -166,14 +174,14 @@ impl<'tcx> crate::MirPass<'tcx> for EarlyOtherwiseBranch {
 
             // Create `bbEq` in example above
             let eq_switch = BasicBlockData::new(
-                Some(Terminator {
-                    source_info: bbs[parent].terminator().source_info,
+                Terminator {
+                    source_info: bbs[parent].terminator.source_info,
                     kind: TerminatorKind::SwitchInt {
                         // switch on the first discriminant, so we can mark the second one as dead
                         discr: parent_op,
                         targets: eq_targets,
                     },
-                }),
+                },
                 bbs[parent].is_cleanup,
             );
 
@@ -196,10 +204,6 @@ impl<'tcx> crate::MirPass<'tcx> for EarlyOtherwiseBranch {
             simplify_cfg(tcx, body);
         }
     }
-
-    fn is_required(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Debug)]
@@ -215,13 +219,14 @@ fn evaluate_candidate<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     parent: BasicBlock,
+    unchanged_arguments: &mut Option<UnchangedArguments>,
 ) -> Option<OptimizationData<'tcx>> {
     let bbs = &body.basic_blocks;
     // NB: If this BB is a cleanup, we may need to figure out what else needs to be handled.
     if bbs[parent].is_cleanup {
         return None;
     }
-    let TerminatorKind::SwitchInt { targets, discr: parent_discr } = &bbs[parent].terminator().kind
+    let TerminatorKind::SwitchInt { targets, discr: parent_discr } = &bbs[parent].terminator.kind
     else {
         return None;
     };
@@ -231,7 +236,7 @@ fn evaluate_candidate<'tcx>(
     let Terminator {
         kind: TerminatorKind::SwitchInt { targets: child_targets, discr: child_discr },
         source_info,
-    } = bbs[child].terminator()
+    } = &bbs[child].terminator
     else {
         return None;
     };
@@ -240,7 +245,7 @@ fn evaluate_candidate<'tcx>(
         return None;
     }
 
-    // We only handle:
+    // For now, we only handle:
     // ```
     // bb4: {
     //     _8 = discriminant((_3.1: Enum1));
@@ -259,41 +264,8 @@ fn evaluate_candidate<'tcx>(
 
     // When thie BB has exactly one statement, this statement should be discriminant.
     let need_hoist_discriminant = bbs[child].statements.len() == 1;
+    let otherwise_is_empty_unreachable = bbs[targets.otherwise()].is_empty_unreachable();
     let child_place = if need_hoist_discriminant {
-        if !bbs[targets.otherwise()].is_empty_unreachable() {
-            // Someone could write code like this:
-            // ```rust
-            // let Q = val;
-            // if discriminant(P) == otherwise {
-            //     let ptr = &mut Q as *mut _ as *mut u8;
-            //     // It may be difficult for us to effectively determine whether values are valid.
-            //     // Invalid values can come from all sorts of corners.
-            //     unsafe { *ptr = 10; }
-            // }
-            //
-            // match P {
-            //    A => match Q {
-            //        A => {
-            //            // code
-            //        }
-            //        _ => {
-            //            // don't use Q
-            //        }
-            //    }
-            //    _ => {
-            //        // don't use Q
-            //    }
-            // };
-            // ```
-            //
-            // Hoisting the `discriminant(Q)` out of the `A` arm causes us to compute the discriminant of an
-            // invalid value, which is UB.
-            // In order to fix this, **we would either need to show that the discriminant computation of
-            // `place` is computed in all branches**.
-            // FIXME(#95162) For the moment, we adopt a conservative approach and
-            // consider only the `otherwise` branch has no statements and an unreachable terminator.
-            return None;
-        }
         // Handle:
         // ```
         // bb4: {
@@ -303,8 +275,7 @@ fn evaluate_candidate<'tcx>(
         // ```
         let [
             Statement {
-                kind: StatementKind::Assign(box (_, Rvalue::Discriminant(child_place))),
-                ..
+                kind: StatementKind::Assign((_, Rvalue::Discriminant(child_place))), ..
             },
         ] = bbs[child].statements.as_slice()
         else {
@@ -323,8 +294,7 @@ fn evaluate_candidate<'tcx>(
         };
         *child_place
     };
-    let destination = if need_hoist_discriminant || bbs[targets.otherwise()].is_empty_unreachable()
-    {
+    let destination = if otherwise_is_empty_unreachable {
         child_targets.otherwise()
     } else {
         targets.otherwise()
@@ -341,6 +311,16 @@ fn evaluate_candidate<'tcx>(
         ) {
             return None;
         }
+    }
+    // A stable address does not imply that the child place is initialized on the otherwise path.
+    // Keep discriminant hoisting restricted to exhaustive switches (#95162).
+    if !otherwise_is_empty_unreachable
+        && (need_hoist_discriminant
+            || !unchanged_arguments
+                .get_or_insert_with(|| UnchangedArguments::new(tcx, body))
+                .can_hoist(body, child_place))
+    {
+        return None;
     }
     Some(OptimizationData {
         destination,
@@ -359,7 +339,7 @@ fn verify_candidate_branch<'tcx>(
     need_hoist_discriminant: bool,
 ) -> bool {
     // In order for the optimization to be correct, the terminator must be a `SwitchInt`.
-    let TerminatorKind::SwitchInt { discr: switch_op, targets } = &branch.terminator().kind else {
+    let TerminatorKind::SwitchInt { discr: switch_op, targets } = &branch.terminator.kind else {
         return false;
     };
     if need_hoist_discriminant {
@@ -368,8 +348,7 @@ fn verify_candidate_branch<'tcx>(
             return false;
         };
         // The statement must assign the discriminant of `place`.
-        let StatementKind::Assign(box (discr_place, Rvalue::Discriminant(from_place))) =
-            statement.kind
+        let StatementKind::Assign((discr_place, Rvalue::Discriminant(from_place))) = statement.kind
         else {
             return false;
         };
@@ -400,4 +379,52 @@ fn verify_candidate_branch<'tcx>(
         return false;
     };
     target_value == value
+}
+
+struct UnchangedArguments(DenseBitSet<Local>);
+
+impl UnchangedArguments {
+    fn new<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Self {
+        let ssa = SsaLocals::new(tcx, body, body.typing_env(tcx));
+        let mut arguments = DenseBitSet::new_empty(body.local_decls.len());
+        for arg in body.args_iter() {
+            if ssa.is_ssa(arg) && !ssa.borrowed_locals().contains(arg) {
+                arguments.insert(arg);
+            }
+        }
+        // SSA does not track storage lifetimes or invalidate moved places.
+        VisitPlacesWith(|place: Place<'_>, context: PlaceContext| {
+            if matches!(context, PlaceContext::NonMutatingUse(NonMutatingUseContext::Move))
+                || context.is_storage_marker()
+            {
+                arguments.remove(place.local);
+            }
+        })
+        .visit_body(body);
+        Self(arguments)
+    }
+
+    fn can_hoist<'tcx>(&self, body: &Body<'tcx>, place: Place<'tcx>) -> bool {
+        // New temporaries added by this pass are outside the cached bitset.
+        if !self.0.contains_loose(place.local) {
+            return false;
+        }
+        let mut ty = body.local_decls[place.local].ty;
+        for elem in place.projection.iter() {
+            let ProjectionElem::Field(_, field_ty) = elem else {
+                return false;
+            };
+            // A valid union or enum need not have initialized bytes in every field.
+            let fields_are_valid = match ty.kind() {
+                ty::Tuple(_) => true,
+                ty::Adt(def, _) => def.is_struct(),
+                _ => false,
+            };
+            if !fields_are_valid {
+                return false;
+            }
+            ty = field_ty;
+        }
+        true
+    }
 }

@@ -6,7 +6,7 @@ use crate::{CompletionContext, Completions};
 
 pub(crate) fn complete_for_and_where(
     acc: &mut Completions,
-    ctx: &CompletionContext<'_>,
+    ctx: &CompletionContext<'_, '_>,
     keyword_item: &ast::Item,
 ) {
     let mut add_keyword = |kw, snippet| acc.add_keyword_snippet(ctx, kw, snippet);
@@ -840,6 +840,67 @@ fn main() {
             r#"
 fn main() {
     if { let mut $1 = $0; } {}
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn completes_let_in_match_arm() {
+        check_edit(
+            "let",
+            r#"
+fn main() {
+    match () {
+        () => $0
+    }
+}
+"#,
+            r#"
+fn main() {
+    match () {
+        () => {
+    let $1 = $0;
+}
+    }
+}
+"#,
+        );
+        check_edit(
+            "letm",
+            r#"
+fn main() {
+    match () {
+        () => letm$0
+    }
+}
+"#,
+            r#"
+fn main() {
+    match () {
+        () => {
+    let mut $1 = $0;
+}
+    }
+}
+"#,
+        );
+    }
+
+    #[test]
+    fn completes_let_in_closure_expr() {
+        check_edit(
+            "let",
+            r#"
+fn main() {
+    || $0
+}
+"#,
+            r#"
+fn main() {
+    || {
+    let $1 = $0;
+}
 }
 "#,
         );

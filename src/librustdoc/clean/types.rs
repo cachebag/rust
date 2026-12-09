@@ -7,33 +7,35 @@ use std::{fmt, iter};
 use arrayvec::ArrayVec;
 use itertools::Either;
 use rustc_abi::{ExternAbi, VariantIdx};
-use rustc_ast::attr::AttributeExt;
+use rustc_ast as ast;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_attr_ir::{
+    AttributeKind, ConstStability, DeprecatedSince, Deprecation, DocAttribute, Stability,
+    StableSince, find_attr,
+};
 use rustc_data_structures::fx::{FxHashSet, FxIndexMap, FxIndexSet};
 use rustc_data_structures::thin_vec::ThinVec;
-use rustc_hir::attrs::{AttributeKind, DeprecatedSince, Deprecation, DocAttribute};
-use rustc_hir::def::{CtorKind, DefKind, Res};
+use rustc_hir as hir;
+use rustc_hir::def::{CtorKind, DefKind, MacroKinds, Res};
 use rustc_hir::def_id::{CrateNum, DefId, LOCAL_CRATE, LocalDefId};
-use rustc_hir::lang_items::LangItem;
-use rustc_hir::{Attribute, BodyId, ConstStability, Mutability, Stability, StableSince, find_attr};
+use rustc_hir::{BodyId, Mutability};
 use rustc_index::IndexVec;
 use rustc_metadata::rendered_const;
-use rustc_middle::span_bug;
-use rustc_middle::ty::fast_reject::SimplifiedType;
-use rustc_middle::ty::{self, TyCtxt, Visibility};
+use rustc_middle::ty::fast_reject::{DeepRejectCtxt, SimplifiedType};
+use rustc_middle::ty::{self, Ty, TyCtxt, Visibility};
 use rustc_resolve::rustdoc::{
-    DocFragment, add_doc_fragment, attrs_to_doc_fragments, inner_docs, span_of_fragments,
+    DocFragment, add_doc_fragment, attrs_to_doc_fragments, span_of_fragments,
 };
 use rustc_session::Session;
+use rustc_span::def_id::{CRATE_DEF_ID, ModId};
 use rustc_span::hygiene::MacroKind;
 use rustc_span::symbol::{Symbol, kw, sym};
-use rustc_span::{DUMMY_SP, FileName, Ident, Loc, RemapPathScopeComponents};
+use rustc_span::{DUMMY_SP, FileName, Ident, Loc, RemapPathScopeComponents, span_bug};
 use tracing::{debug, trace};
-use {rustc_ast as ast, rustc_hir as hir};
 
-pub(crate) use self::ItemKind::*;
 pub(crate) use self::Type::{
     Array, BareFunction, BorrowedRef, DynTrait, Generic, ImplTrait, Infer, Primitive, QPath,
-    RawPointer, SelfTy, Slice, Tuple, UnsafeBinder,
+    RawPointer, SelfTy, Slice, Tuple, UnsafeBinder, View,
 };
 use crate::clean::cfg::Cfg;
 use crate::clean::clean_middle_path;
@@ -59,6 +61,29 @@ pub(crate) enum ItemId {
     Auto { trait_: DefId, for_: DefId },
     /// Identifier that is used for blanket implementations.
     Blanket { impl_id: DefId, for_: DefId },
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Defaultness {
+    Implicit,
+    Default,
+    Final,
+}
+
+impl Defaultness {
+    pub(crate) fn from_trait_item(defaultness: hir::Defaultness) -> Self {
+        match defaultness {
+            hir::Defaultness::Default { .. } => Self::Implicit,
+            hir::Defaultness::Final => Self::Final,
+        }
+    }
+
+    pub(crate) fn from_impl_item(defaultness: hir::Defaultness) -> Self {
+        match defaultness {
+            hir::Defaultness::Default { .. } => Self::Default,
+            hir::Defaultness::Final => Self::Implicit,
+        }
+    }
 }
 
 impl ItemId {
@@ -123,6 +148,10 @@ impl Crate {
     pub(crate) fn src(&self, tcx: TyCtxt<'_>) -> FileName {
         ExternalCrate::LOCAL.src(tcx)
     }
+
+    pub(crate) fn src_root(&self, tcx: TyCtxt<'_>) -> PathBuf {
+        ExternalCrate::LOCAL.src_root(tcx)
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -150,12 +179,7 @@ impl ExternalCrate {
     pub(crate) fn src_root(&self, tcx: TyCtxt<'_>) -> PathBuf {
         match self.src(tcx) {
             FileName::Real(ref p) => {
-                match p
-                    .local_path()
-                    .or(Some(p.path(RemapPathScopeComponents::DOCUMENTATION)))
-                    .unwrap()
-                    .parent()
-                {
+                match p.path(RemapPathScopeComponents::DOCUMENTATION).parent() {
                     Some(p) => p.to_path_buf(),
                     None => PathBuf::new(),
                 }
@@ -180,7 +204,14 @@ impl ExternalCrate {
             if !url.ends_with('/') {
                 url.push('/');
             }
-            Remote(url)
+            let is_absolute = url.starts_with('/')
+                || url.split_once(':').is_some_and(|(scheme, _)| {
+                    scheme.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
+                        && scheme
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                });
+            Remote { url, is_absolute }
         }
 
         // See if there's documentation generated into the local directory
@@ -198,42 +229,19 @@ impl ExternalCrate {
         // Failing that, see if there's an attribute specifying where to find this
         // external crate
         let did = self.crate_num.as_def_id();
-        tcx.get_all_attrs(did)
-            .iter()
-            .find_map(|a| match a {
-                Attribute::Parsed(AttributeKind::Doc(d)) => d.html_root_url.map(|(url, _)| url),
-                _ => None,
-            })
+        find_attr!(tcx, did, Doc(d) =>d.html_root_url.map(|(url, _)| url))
+            .flatten()
             .map(to_remote)
             .or_else(|| extern_url.map(to_remote)) // NOTE: only matters if `extern_url_takes_precedence` is false
             .unwrap_or(Unknown) // Well, at least we tried.
     }
 
-    fn mapped_root_modules<T>(
+    fn fake_doc_items<T>(
         &self,
         tcx: TyCtxt<'_>,
         f: impl Fn(DefId, TyCtxt<'_>) -> Option<(DefId, T)>,
     ) -> impl Iterator<Item = (DefId, T)> {
-        let root = self.def_id();
-
-        if root.is_local() {
-            Either::Left(
-                tcx.hir_root_module()
-                    .item_ids
-                    .iter()
-                    .filter(move |&&id| matches!(tcx.hir_item(id).kind, hir::ItemKind::Mod(..)))
-                    .filter_map(move |&id| f(id.owner_id.into(), tcx)),
-            )
-        } else {
-            Either::Right(
-                tcx.module_children(root)
-                    .iter()
-                    .filter_map(|item| {
-                        if let Res::Def(DefKind::Mod, did) = item.res { Some(did) } else { None }
-                    })
-                    .filter_map(move |did| f(did, tcx)),
-            )
-        }
+        tcx.fake_doc_items(self.crate_num).into_iter().filter_map(move |did| f(*did, tcx))
     }
 
     pub(crate) fn keywords(&self, tcx: TyCtxt<'_>) -> impl Iterator<Item = (DefId, Symbol)> {
@@ -252,15 +260,9 @@ impl ExternalCrate {
         callback: F,
     ) -> impl Iterator<Item = (DefId, Symbol)> {
         let as_target = move |did: DefId, tcx: TyCtxt<'_>| -> Option<(DefId, Symbol)> {
-            tcx.get_all_attrs(did)
-                .iter()
-                .find_map(|attr| match attr {
-                    Attribute::Parsed(AttributeKind::Doc(d)) => callback(d),
-                    _ => None,
-                })
-                .map(|value| (did, value))
+            find_attr!(tcx, did, Doc(d) => callback(d)).flatten().map(|value| (did, value))
         };
-        self.mapped_root_modules(tcx, as_target)
+        self.fake_doc_items(tcx, as_target)
     }
 
     pub(crate) fn primitives(
@@ -285,20 +287,17 @@ impl ExternalCrate {
         // duplicately for the same primitive. This is handled later on when
         // rendering by delegating everything to a hash map.
         fn as_primitive(def_id: DefId, tcx: TyCtxt<'_>) -> Option<(DefId, PrimitiveType)> {
-            tcx.get_attrs(def_id, sym::rustc_doc_primitive).next().map(|attr| {
-                let attr_value = attr.value_str().expect("syntax should already be validated");
-                let Some(prim) = PrimitiveType::from_symbol(attr_value) else {
-                    span_bug!(
-                        attr.span(),
-                        "primitive `{attr_value}` is not a member of `PrimitiveType`"
-                    );
-                };
-
-                (def_id, prim)
-            })
+            let (attr_span, prim_sym) = find_attr!(
+                tcx, def_id,
+                RustcDocPrimitive(span, prim) => (*span, *prim)
+            )?;
+            let Some(prim) = PrimitiveType::from_symbol(prim_sym) else {
+                span_bug!(attr_span, "primitive `{prim_sym}` is not a member of `PrimitiveType`");
+            };
+            Some((def_id, prim))
         }
 
-        self.mapped_root_modules(tcx, as_primitive)
+        self.fake_doc_items(tcx, as_primitive)
     }
 }
 
@@ -306,7 +305,7 @@ impl ExternalCrate {
 #[derive(Debug)]
 pub(crate) enum ExternalLocation {
     /// Remote URL root of the external crate
-    Remote(String),
+    Remote { url: String, is_absolute: bool },
     /// This external crate can be found in the local doc/ folder
     Local,
     /// The external crate could not be found.
@@ -388,6 +387,23 @@ fn is_field_vis_inherited(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 }
 
 impl Item {
+    pub(crate) fn cfg_parent_ids_for_detached_item(&self, tcx: TyCtxt<'_>) -> Vec<LocalDefId> {
+        let Some(def_id) = self.inline_stmt_id.or(self.item_id.as_local_def_id()) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        let mut next = def_id;
+        while let Some(parent) = tcx.opt_local_parent(next) {
+            if parent == CRATE_DEF_ID {
+                break;
+            }
+            ids.push(parent);
+            next = parent;
+        }
+        ids.reverse();
+        ids
+    }
+
     /// Returns the effective stability of the item.
     ///
     /// This method should only be called after the `propagate-stability` pass has been run.
@@ -411,8 +427,8 @@ impl Item {
             // versions; the paths that are exposed through it are "deprecated" because they
             // were never supposed to work at all.
             let stab = self.stability(tcx)?;
-            if let rustc_hir::StabilityLevel::Stable {
-                allowed_through_unstable_modules: Some(note),
+            if let rustc_attr_ir::StabilityLevel::Stable {
+                allowed_through_unstable_modules: Some((note, _)),
                 ..
             } = stab.level
             {
@@ -431,19 +447,41 @@ impl Item {
         self.deprecation(tcx).is_some_and(|deprecation| deprecation.is_in_effect())
     }
 
+    pub(crate) fn is_unstable(&self) -> bool {
+        crate::clean::utils::stability_is_unstable(self.stability)
+    }
+
+    pub(crate) fn is_exported_decl_macro(&self) -> bool {
+        match self.kind {
+            ItemKind::DeclMacro(..) => find_attr!(&self.attrs.other_attrs, MacroExport { .. }),
+            _ => false,
+        }
+    }
+
     pub(crate) fn inner_docs(&self, tcx: TyCtxt<'_>) -> bool {
-        self.item_id.as_def_id().map(|did| inner_docs(tcx.get_all_attrs(did))).unwrap_or(false)
+        use rustc_ast::attr::AttributeExt;
+
+        self.item_id
+            .as_def_id()
+            .map(|did| {
+                #[allow(deprecated)]
+                tcx.get_all_attrs(did).iter().any(|attr| {
+                    attr.doc_resolution_scope().is_some_and(|style| style == ast::AttrStyle::Inner)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns true if item is an associated function with a `self` parameter.
+    pub(crate) fn has_self_param(&self) -> bool {
+        matches!(&self.inner.kind, ItemKind::AssocFunction(f) if f.decl.receiver_type().is_some())
     }
 
     pub(crate) fn span(&self, tcx: TyCtxt<'_>) -> Option<Span> {
-        let kind = match &self.kind {
-            ItemKind::StrippedItem(k) => k,
-            _ => &self.kind,
-        };
-        match kind {
-            ItemKind::ModuleItem(Module { span, .. }) => Some(*span),
-            ItemKind::ImplItem(box Impl { kind: ImplKind::Auto, .. }) => None,
-            ItemKind::ImplItem(box Impl { kind: ImplKind::Blanket(_), .. }) => {
+        match self.kind.unstripped() {
+            ItemKind::Module(Module { span, .. }) => Some(*span),
+            ItemKind::Impl(Impl { kind: ImplKind::Auto, .. }) => None,
+            ItemKind::Impl(Impl { kind: ImplKind::Blanket(_), .. }) => {
                 if let ItemId::Blanket { impl_id, .. } = self.item_id {
                     Some(rustc_span(impl_id, tcx))
                 } else {
@@ -455,11 +493,7 @@ impl Item {
     }
 
     pub(crate) fn attr_span(&self, tcx: TyCtxt<'_>) -> rustc_span::Span {
-        let deprecation_notes = self
-            .attrs
-            .other_attrs
-            .iter()
-            .filter_map(|attr| attr.deprecation_note().map(|note| note.span));
+        let deprecation_notes = find_attr!(&self.attrs.other_attrs, Deprecated { deprecation, .. } => deprecation.note.map(|note| note.span)).flatten();
 
         span_of_fragments(&self.attrs.doc_strings)
             .into_iter()
@@ -484,9 +518,10 @@ impl Item {
         def_id: DefId,
         name: Option<Symbol>,
         kind: ItemKind,
-        cx: &mut DocContext<'_>,
+        tcx: TyCtxt<'_>,
     ) -> Item {
-        let hir_attrs = cx.tcx.get_all_attrs(def_id);
+        #[allow(deprecated)]
+        let hir_attrs = tcx.get_all_attrs(def_id);
 
         Self::from_def_id_and_attrs_and_parts(
             def_id,
@@ -536,20 +571,20 @@ impl Item {
     }
 
     pub(crate) fn links(&self, cx: &Context<'_>) -> Vec<RenderedLink> {
-        use crate::html::format::{href, link_tooltip};
+        use crate::html::format::{href_with_path_check, link_tooltip};
 
-        let Some(links) = cx.cache().intra_doc_links.get(&self.item_or_reexport_id()) else {
+        let Some(links) = cx.cache.intra_doc_links.get(&self.item_or_reexport_id()) else {
             return vec![];
         };
         links
             .iter()
             .filter_map(|ItemLink { link: s, link_text, page_id: id, fragment }| {
                 debug!(?id);
-                if let Ok(HrefInfo { mut url, .. }) = href(*id, cx) {
+                if let Ok(HrefInfo { mut url, .. }) = href_with_path_check(*id, cx, link_text) {
                     debug!(?url);
                     match fragment {
                         Some(UrlFragment::Item(def_id)) => {
-                            write!(url, "{}", crate::html::format::fragment(*def_id, cx.tcx()))
+                            write!(url, "{}", crate::html::format::fragment(*def_id, cx.tcx))
                                 .unwrap();
                         }
                         Some(UrlFragment::UserWritten(raw)) => {
@@ -561,7 +596,7 @@ impl Item {
                     Some(RenderedLink {
                         original_text: s.clone(),
                         new_text: link_text.clone(),
-                        tooltip: link_tooltip(*id, fragment, cx).to_string(),
+                        tooltip: link_tooltip(*id, fragment, cx, Some(link_text)).to_string(),
                         href: url,
                     })
                 } else {
@@ -606,23 +641,26 @@ impl Item {
     pub(crate) fn is_variant(&self) -> bool {
         self.type_() == ItemType::Variant
     }
-    pub(crate) fn is_associated_type(&self) -> bool {
-        matches!(self.kind, AssocTypeItem(..) | StrippedItem(box AssocTypeItem(..)))
+    pub(crate) fn is_assoc_ty_with_body(&self) -> bool {
+        matches!(self.kind.unstripped(), ItemKind::AssocType(AssocType { type_: Some(_), .. }))
     }
-    pub(crate) fn is_required_associated_type(&self) -> bool {
-        matches!(self.kind, RequiredAssocTypeItem(..) | StrippedItem(box RequiredAssocTypeItem(..)))
+    pub(crate) fn is_assoc_ty_without_body(&self) -> bool {
+        matches!(self.kind.unstripped(), ItemKind::AssocType(AssocType { type_: None, .. }))
     }
-    pub(crate) fn is_associated_const(&self) -> bool {
-        matches!(self.kind, ProvidedAssocConstItem(..) | ImplAssocConstItem(..) | StrippedItem(box (ProvidedAssocConstItem(..) | ImplAssocConstItem(..))))
+    pub(crate) fn is_assoc_const_with_body(&self) -> bool {
+        matches!(
+            self.kind.unstripped(),
+            ItemKind::AssocConstant(AssocConstant { body: Some(_), .. })
+        )
     }
-    pub(crate) fn is_required_associated_const(&self) -> bool {
-        matches!(self.kind, RequiredAssocConstItem(..) | StrippedItem(box RequiredAssocConstItem(..)))
+    pub(crate) fn is_assoc_const_without_body(&self) -> bool {
+        matches!(self.kind.unstripped(), ItemKind::AssocConstant(AssocConstant { body: None, .. }))
     }
-    pub(crate) fn is_method(&self) -> bool {
-        self.type_() == ItemType::Method
+    pub(crate) fn is_assoc_fn_with_body(&self) -> bool {
+        self.type_() == ItemType::AssocFnWithBody
     }
-    pub(crate) fn is_ty_method(&self) -> bool {
-        self.type_() == ItemType::TyMethod
+    pub(crate) fn is_assoc_fn_without_body(&self) -> bool {
+        self.type_() == ItemType::AssocFnWithoutBody
     }
     pub(crate) fn is_primitive(&self) -> bool {
         self.type_() == ItemType::Primitive
@@ -655,18 +693,18 @@ impl Item {
     }
     pub(crate) fn is_stripped(&self) -> bool {
         match self.kind {
-            StrippedItem(..) => true,
-            ImportItem(ref i) => !i.should_be_displayed,
+            ItemKind::Stripped(..) => true,
+            ItemKind::Import(ref i) => !i.should_be_displayed,
             _ => false,
         }
     }
     pub(crate) fn has_stripped_entries(&self) -> Option<bool> {
         match self.kind {
-            StructItem(ref struct_) => Some(struct_.has_stripped_entries()),
-            UnionItem(ref union_) => Some(union_.has_stripped_entries()),
-            EnumItem(ref enum_) => Some(enum_.has_stripped_entries()),
-            VariantItem(ref v) => v.has_stripped_entries(),
-            TypeAliasItem(ref type_alias) => {
+            ItemKind::Struct(ref struct_) => Some(struct_.has_stripped_entries()),
+            ItemKind::Union(ref union_) => Some(union_.has_stripped_entries()),
+            ItemKind::Enum(ref enum_) => Some(enum_.has_stripped_entries()),
+            ItemKind::Variant(ref v) => v.has_stripped_entries(),
+            ItemKind::TypeAlias(ref type_alias) => {
                 type_alias.inner_type.as_ref().and_then(|t| t.has_stripped_entries())
             }
             _ => None,
@@ -695,21 +733,40 @@ impl Item {
     }
 
     pub(crate) fn is_non_exhaustive(&self) -> bool {
-        find_attr!(&self.attrs.other_attrs, AttributeKind::NonExhaustive(..))
+        find_attr!(&self.attrs.other_attrs, NonExhaustive(..))
     }
 
-    /// Returns a documentation-level item type from the item.
+    /// Returns a documentation-level item type from the item. In case of a `macro_rules!` which
+    /// contains an attr/derive kind, it will always return `ItemType::Macro`. If you want all
+    /// kinds, you need to use [`Item::types`].
     pub(crate) fn type_(&self) -> ItemType {
         ItemType::from(self)
     }
 
-    pub(crate) fn is_default(&self) -> bool {
-        match self.kind {
-            ItemKind::MethodItem(_, Some(defaultness)) => {
-                defaultness.has_value() && !defaultness.is_final()
-            }
-            _ => false,
+    /// Returns an item types. There is only one case where it can return more than one kind:
+    /// for `macro_rules!` items which contain an attr/derive kind.
+    pub(crate) fn types(&self) -> impl Iterator<Item = ItemType> {
+        if let ItemKind::DeclMacro(_, macro_kinds) = self.kind {
+            Either::Right(macro_kinds.iter().map(|kind| match kind {
+                MacroKinds::ATTR => ItemType::DeclMacroAttribute,
+                MacroKinds::DERIVE => ItemType::DeclMacroDerive,
+                MacroKinds::BANG => ItemType::Macro,
+                _ => panic!("unsupported macro kind {kind:?}"),
+            }))
+        } else {
+            Either::Left(std::iter::once(self.type_()))
         }
+    }
+
+    /// Returns true if this is a macro declared with a `macro_rules!` or `macro` item
+    /// unless it was defined with only `derive()` or `attr()` branches.
+    pub(crate) fn is_decl_macro(&self) -> bool {
+        matches!(self.kind, ItemKind::DeclMacro(..))
+    }
+
+    /// Generates the HTML file name based on the item kind.
+    pub(crate) fn html_filename(&self) -> String {
+        format!("{type_}.{name}.html", type_ = self.type_(), name = self.name.unwrap())
     }
 
     /// Returns a `FnHeader` if `self` is a function item, otherwise returns `None`.
@@ -730,7 +787,7 @@ impl Item {
                 {
                     hir::Constness::NotConst
                 } else {
-                    hir::Constness::Const
+                    hir::Constness::Const { always: false }
                 }
             } else {
                 hir::Constness::NotConst
@@ -751,7 +808,7 @@ impl Item {
             }
         }
         let header = match self.kind {
-            ItemKind::ForeignFunctionItem(_, safety) => {
+            ItemKind::ForeignFunction(_, safety) => {
                 let def_id = self.def_id().unwrap();
                 let abi = tcx.fn_sig(def_id).skip_binder().abi();
                 hir::FnHeader {
@@ -761,17 +818,12 @@ impl Item {
                         safety.into()
                     },
                     abi,
-                    constness: if tcx.is_const_fn(def_id) {
-                        hir::Constness::Const
-                    } else {
-                        hir::Constness::NotConst
-                    },
+                    // Foreign functions can never be const or comptime
+                    constness: hir::Constness::NotConst,
                     asyncness: hir::IsAsync::NotAsync,
                 }
             }
-            ItemKind::FunctionItem(_)
-            | ItemKind::MethodItem(_, _)
-            | ItemKind::RequiredMethodItem(_) => {
+            ItemKind::Function(_) | ItemKind::AssocFunction(..) => {
                 let def_id = self.def_id().unwrap();
                 build_fn_header(def_id, tcx, tcx.asyncness(def_id))
             }
@@ -782,7 +834,7 @@ impl Item {
 
     /// Returns the visibility of the current item. If the visibility is "inherited", then `None`
     /// is returned.
-    pub(crate) fn visibility(&self, tcx: TyCtxt<'_>) -> Option<Visibility<DefId>> {
+    pub(crate) fn visibility(&self, tcx: TyCtxt<'_>) -> Option<Visibility<ModId>> {
         let def_id = match self.item_id {
             // Anything but DefId *shouldn't* matter, but return a reasonable value anyway.
             ItemId::Auto { .. } | ItemId::Blanket { .. } => return None,
@@ -793,23 +845,17 @@ impl Item {
             // Primitives and Keywords are written in the source code as private modules.
             // The modules need to be private so that nobody actually uses them, but the
             // keywords and primitives that they are documenting are public.
-            ItemKind::KeywordItem | ItemKind::PrimitiveItem(_) | ItemKind::AttributeItem => {
+            ItemKind::Keyword | ItemKind::PrimitiveType(_) | ItemKind::Attribute => {
                 return Some(Visibility::Public);
             }
             // Variant fields inherit their enum's visibility.
-            StructFieldItem(..) if is_field_vis_inherited(tcx, def_id) => {
+            ItemKind::StructField(..) if is_field_vis_inherited(tcx, def_id) => {
                 return None;
             }
             // Variants always inherit visibility
-            VariantItem(..) | ImplItem(..) => return None,
+            ItemKind::Variant(..) | ItemKind::Impl(..) => return None,
             // Trait items inherit the trait's visibility
-            RequiredAssocConstItem(..)
-            | ProvidedAssocConstItem(..)
-            | ImplAssocConstItem(..)
-            | AssocTypeItem(..)
-            | RequiredAssocTypeItem(..)
-            | RequiredMethodItem(..)
-            | MethodItem(..) => {
+            ItemKind::AssocConstant(..) | ItemKind::AssocType(..) | ItemKind::AssocFunction(..) => {
                 match tcx.associated_item(def_id).container {
                     // Trait impl items always inherit the impl's visibility --
                     // we don't want to show `pub`.
@@ -839,59 +885,53 @@ impl Item {
 
 #[derive(Clone, Debug)]
 pub(crate) enum ItemKind {
-    ExternCrateItem {
+    ExternCrate {
         /// The crate's name, *not* the name it's imported as.
         src: Option<Symbol>,
     },
-    ImportItem(Import),
-    StructItem(Struct),
-    UnionItem(Union),
-    EnumItem(Enum),
-    FunctionItem(Box<Function>),
-    ModuleItem(Module),
-    TypeAliasItem(Box<TypeAlias>),
-    StaticItem(Static),
-    TraitItem(Box<Trait>),
-    TraitAliasItem(TraitAlias),
-    ImplItem(Box<Impl>),
-    /// A required method in a trait declaration meaning it's only a function signature.
-    RequiredMethodItem(Box<Function>),
-    /// A method in a trait impl or a provided method in a trait declaration.
-    ///
-    /// Compared to [RequiredMethodItem], it also contains a method body.
-    MethodItem(Box<Function>, Option<hir::Defaultness>),
-    StructFieldItem(Type),
-    VariantItem(Variant),
+    Import(Import),
+    Struct(Struct),
+    Union(Union),
+    Enum(Enum),
+    Function(Box<Function>),
+    Module(Module),
+    TypeAlias(Box<TypeAlias>),
+    Static(Static),
+    Trait(Box<Trait>),
+    TraitAlias(TraitAlias),
+    Impl(Box<Impl>),
+    /// This variant is used only as a placeholder for trait impls in order to correctly compute
+    /// `doc_cfg` as trait impls are added to `clean::Crate` after we went through the whole tree.
+    PlaceholderImpl,
+    AssocFunction(Box<AssocFunction>),
+    StructField(Type),
+    Variant(Variant),
     /// `fn`s from an extern block
-    ForeignFunctionItem(Box<Function>, hir::Safety),
+    ForeignFunction(Box<Function>, hir::Safety),
     /// `static`s from an extern block
-    ForeignStaticItem(Static, hir::Safety),
+    ForeignStatic(Static, hir::Safety),
     /// `type`s from an extern block
-    ForeignTypeItem,
-    MacroItem(Macro),
-    ProcMacroItem(ProcMacro),
-    PrimitiveItem(PrimitiveType),
-    /// A required associated constant in a trait declaration.
-    RequiredAssocConstItem(Generics, Box<Type>),
-    ConstantItem(Box<Constant>),
-    /// An associated constant in a trait declaration with provided default value.
-    ProvidedAssocConstItem(Box<Constant>),
-    /// An associated constant in an inherent impl or trait impl.
-    ImplAssocConstItem(Box<Constant>),
-    /// A required associated type in a trait declaration.
+    ForeignType,
+    /// A macro defined with `macro_rules` or the `macro` keyword. It can be multiple things (macro,
+    /// derive and attribute, potentially multiple at once). Don't forget to look into the
+    ///`MacroKinds` values.
     ///
-    /// The bounds may be non-empty if there is a `where` clause.
-    RequiredAssocTypeItem(Generics, Vec<GenericBound>),
-    /// An associated type in a trait impl or a provided one in a trait declaration.
-    AssocTypeItem(Box<TypeAlias>, Vec<GenericBound>),
+    /// If a `macro_rules!` only contains a `attr`/`derive` branch, then it's not stored in this
+    /// variant but in the `ProcMacroItem` variant.
+    DeclMacro(DeclMacro, MacroKinds),
+    ProcMacro(ProcMacro),
+    PrimitiveType(PrimitiveType),
+    Constant(Box<Constant>),
+    AssocConstant(Box<AssocConstant>),
+    AssocType(Box<AssocType>),
     /// An item that has been stripped by a rustdoc pass
-    StrippedItem(Box<ItemKind>),
-    /// This item represents a module with a `#[doc(keyword = "...")]` attribute which is used
+    Stripped(Box<ItemKind>),
+    /// This item represents an anonymous constant with a `#[doc(keyword = "...")]` attribute which is used
     /// to generate documentation for Rust keywords.
-    KeywordItem,
-    /// This item represents a module with a `#[doc(attribute = "...")]` attribute which is used
+    Keyword,
+    /// This item represents an anonymous constant with a `#[doc(attribute = "...")]` attribute which is used
     /// to generate documentation for Rust builtin attributes.
-    AttributeItem,
+    Attribute,
 }
 
 impl ItemKind {
@@ -899,41 +939,45 @@ impl ItemKind {
     /// (for their variants). This method returns those contained items.
     pub(crate) fn inner_items(&self) -> impl Iterator<Item = &Item> {
         match self {
-            StructItem(s) => s.fields.iter(),
-            UnionItem(u) => u.fields.iter(),
-            VariantItem(v) => match &v.kind {
+            Self::Struct(s) => s.fields.iter(),
+            Self::Union(u) => u.fields.iter(),
+            Self::Variant(v) => match &v.kind {
                 VariantKind::CLike => [].iter(),
                 VariantKind::Tuple(t) => t.iter(),
                 VariantKind::Struct(s) => s.fields.iter(),
             },
-            EnumItem(e) => e.variants.iter(),
-            TraitItem(t) => t.items.iter(),
-            ImplItem(i) => i.items.iter(),
-            ModuleItem(m) => m.items.iter(),
-            ExternCrateItem { .. }
-            | ImportItem(_)
-            | FunctionItem(_)
-            | TypeAliasItem(_)
-            | StaticItem(_)
-            | ConstantItem(_)
-            | TraitAliasItem(_)
-            | RequiredMethodItem(_)
-            | MethodItem(_, _)
-            | StructFieldItem(_)
-            | ForeignFunctionItem(_, _)
-            | ForeignStaticItem(_, _)
-            | ForeignTypeItem
-            | MacroItem(_)
-            | ProcMacroItem(_)
-            | PrimitiveItem(_)
-            | RequiredAssocConstItem(..)
-            | ProvidedAssocConstItem(..)
-            | ImplAssocConstItem(..)
-            | RequiredAssocTypeItem(..)
-            | AssocTypeItem(..)
-            | StrippedItem(_)
-            | KeywordItem
-            | AttributeItem => [].iter(),
+            Self::Enum(e) => e.variants.iter(),
+            Self::Trait(t) => t.items.iter(),
+            Self::Impl(i) => i.items.iter(),
+            Self::Module(m) => m.items.iter(),
+            Self::ExternCrate { .. }
+            | Self::Import(_)
+            | Self::Function(_)
+            | Self::TypeAlias(_)
+            | Self::Static(_)
+            | Self::Constant(_)
+            | Self::TraitAlias(_)
+            | Self::AssocFunction(..)
+            | Self::StructField(_)
+            | Self::ForeignFunction(_, _)
+            | Self::ForeignStatic(_, _)
+            | Self::ForeignType
+            | Self::DeclMacro(..)
+            | Self::ProcMacro(_)
+            | Self::PrimitiveType(_)
+            | Self::AssocConstant(..)
+            | Self::AssocType(..)
+            | Self::Stripped(_)
+            | Self::Keyword
+            | Self::Attribute
+            | Self::PlaceholderImpl => [].iter(),
+        }
+    }
+
+    pub(crate) fn unstripped(&self) -> &Self {
+        match self {
+            Self::Stripped(kind) => kind,
+            _ => self,
         }
     }
 }
@@ -982,27 +1026,25 @@ pub struct RenderedLink {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Attributes {
     pub(crate) doc_strings: Vec<DocFragment>,
-    pub(crate) other_attrs: ThinVec<hir::Attribute>,
+    pub(crate) other_attrs: ThinVec<rustc_attr_ir::Attribute>,
 }
 
 impl Attributes {
     pub(crate) fn has_doc_flag<F: Fn(&DocAttribute) -> bool>(&self, callback: F) -> bool {
-        self.other_attrs
-            .iter()
-            .any(|a| matches!(a, Attribute::Parsed(AttributeKind::Doc(d)) if callback(d)))
+        find_attr!(&self.other_attrs, Doc(d) if callback(d))
     }
 
     pub(crate) fn is_doc_hidden(&self) -> bool {
-        find_attr!(&self.other_attrs, AttributeKind::Doc(d) if d.hidden.is_some())
+        find_attr!(&self.other_attrs, Doc(d) if d.hidden.is_some())
     }
 
-    pub(crate) fn from_hir(attrs: &[hir::Attribute]) -> Attributes {
+    pub(crate) fn from_hir(attrs: &[rustc_attr_ir::Attribute]) -> Attributes {
         Attributes::from_hir_iter(attrs.iter().map(|attr| (attr, None)), false)
     }
 
     pub(crate) fn from_hir_with_additional(
-        attrs: &[hir::Attribute],
-        (additional_attrs, def_id): (&[hir::Attribute], DefId),
+        attrs: &[rustc_attr_ir::Attribute],
+        (additional_attrs, def_id): (&[rustc_attr_ir::Attribute], DefId),
     ) -> Attributes {
         // Additional documentation should be shown before the original documentation.
         let attrs1 = additional_attrs.iter().map(|attr| (attr, Some(def_id)));
@@ -1011,7 +1053,7 @@ impl Attributes {
     }
 
     pub(crate) fn from_hir_iter<'a>(
-        attrs: impl Iterator<Item = (&'a hir::Attribute, Option<DefId>)>,
+        attrs: impl Iterator<Item = (&'a rustc_attr_ir::Attribute, Option<DefId>)>,
         doc_only: bool,
     ) -> Attributes {
         let (doc_strings, other_attrs) = attrs_to_doc_fragments(attrs, doc_only);
@@ -1041,13 +1083,19 @@ impl Attributes {
         let mut aliases = FxIndexSet::default();
 
         for attr in &self.other_attrs {
-            if let Attribute::Parsed(AttributeKind::Doc(d)) = attr {
+            if let rustc_attr_ir::Attribute::Parsed(AttributeKind::Doc(d)) = attr {
                 for (alias, _) in &d.aliases {
                     aliases.insert(*alias);
                 }
             }
         }
         aliases.into_iter().collect::<Vec<_>>().into()
+    }
+
+    pub(crate) fn merge_with(&mut self, other: Self) {
+        let Self { doc_strings, other_attrs } = other;
+        self.doc_strings.extend(doc_strings);
+        self.other_attrs.extend(other_attrs);
     }
 }
 
@@ -1086,20 +1134,17 @@ impl GenericBound {
         matches!(self, Self::TraitBound(..))
     }
 
-    pub(crate) fn is_sized_bound(&self, cx: &DocContext<'_>) -> bool {
-        self.is_bounded_by_lang_item(cx, LangItem::Sized)
+    pub(crate) fn is_sized_bound(&self, tcx: TyCtxt<'_>) -> bool {
+        self.is_bounded_by_lang_item(tcx, LangItem::Sized)
     }
 
-    pub(crate) fn is_meta_sized_bound(&self, cx: &DocContext<'_>) -> bool {
-        self.is_bounded_by_lang_item(cx, LangItem::MetaSized)
+    pub(crate) fn is_meta_sized_bound(&self, tcx: TyCtxt<'_>) -> bool {
+        self.is_bounded_by_lang_item(tcx, LangItem::MetaSized)
     }
 
-    fn is_bounded_by_lang_item(&self, cx: &DocContext<'_>, lang_item: LangItem) -> bool {
-        if let GenericBound::TraitBound(
-            PolyTrait { ref trait_, .. },
-            rustc_hir::TraitBoundModifiers::NONE,
-        ) = *self
-            && cx.tcx.is_lang_item(trait_.def_id(), lang_item)
+    fn is_bounded_by_lang_item(&self, tcx: TyCtxt<'_>, lang_item: LangItem) -> bool {
+        if let GenericBound::TraitBound(poly_trait_ref, rustc_hir::TraitBoundModifiers::NONE) = self
+            && tcx.is_lang_item(poly_trait_ref.trait_.def_id(), lang_item)
         {
             return true;
         }
@@ -1107,8 +1152,8 @@ impl GenericBound {
     }
 
     pub(crate) fn get_trait_path(&self) -> Option<Path> {
-        if let GenericBound::TraitBound(PolyTrait { ref trait_, .. }, _) = *self {
-            Some(trait_.clone())
+        if let GenericBound::TraitBound(poly_trait_ref, _) = self {
+            Some(poly_trait_ref.trait_.clone())
         } else {
             None
         }
@@ -1147,7 +1192,7 @@ impl PreciseCapturingArg {
 pub(crate) enum WherePredicate {
     BoundPredicate { ty: Type, bounds: Vec<GenericBound>, bound_params: Vec<GenericParamDef> },
     RegionPredicate { lifetime: Lifetime, bounds: Vec<GenericBound> },
-    EqPredicate { lhs: QPathData, rhs: Term },
+    ProjectionPredicate { lhs: QPathData, rhs: Term },
 }
 
 impl WherePredicate {
@@ -1220,8 +1265,15 @@ impl Generics {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Function {
-    pub(crate) decl: FnDecl,
     pub(crate) generics: Generics,
+    pub(crate) decl: FnDecl,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssocFunction {
+    pub(crate) generics: Generics,
+    pub(crate) decl: FnDecl,
+    pub(crate) body: Option<Defaultness>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
@@ -1245,6 +1297,9 @@ pub(crate) struct Parameter {
     /// This field is used to represent "const" arguments from the `rustc_legacy_const_generics`
     /// feature. More information in <https://github.com/rust-lang/rust/issues/83167>.
     pub(crate) is_const: bool,
+    /// Flags whether this parameter is actually a splat (e.g., `#[rustc_splat]`).
+    /// Refer to <github.com/rust-lang/rust/issues/153629>
+    pub(crate) is_splat: bool,
 }
 
 impl Parameter {
@@ -1266,7 +1321,7 @@ impl Trait {
         tcx.trait_is_auto(self.def_id)
     }
     pub(crate) fn is_notable_trait(&self, tcx: TyCtxt<'_>) -> bool {
-        tcx.is_doc_notable_trait(self.def_id)
+        tcx.doc_notable_trait(self.def_id).is_some()
     }
     pub(crate) fn safety(&self, tcx: TyCtxt<'_>) -> hir::Safety {
         tcx.trait_def(self.def_id).safety
@@ -1290,6 +1345,22 @@ pub(crate) struct TraitAlias {
 pub(crate) struct PolyTrait {
     pub(crate) trait_: Path,
     pub(crate) generic_params: Vec<GenericParamDef>,
+}
+
+// Also used in `write_shared.rs` when generating the JS `impl` file for aliased types.
+//
+// FIXME(checked_type_alias): Once the feature is complete or stable, rewrite this
+// to use type unification.
+// Be aware of `tests/rustdoc-html/type-alias/deeply-nested-112515.rs` which might
+// regress.
+pub(crate) fn impl_may_apply_to_type_alias(
+    tcx: TyCtxt<'_>,
+    alias_def_id: DefId,
+    impl_def_id: DefId,
+) -> bool {
+    let alias_ty = tcx.type_of(alias_def_id).skip_binder();
+    let for_ty = tcx.type_of(impl_def_id).skip_binder();
+    DeepRejectCtxt::relate_infer_infer(tcx).types_may_unify(alias_ty, for_ty)
 }
 
 /// Rustdoc's representation of types, mostly based on the [`hir::Ty`].
@@ -1321,6 +1392,7 @@ pub(crate) enum Type {
     /// The `String` field is a stringified version of the array's length parameter.
     Array(Box<Type>, Box<str>),
     Pat(Box<Type>, Box<str>),
+    FieldOf(Box<Type>, Box<str>),
     /// A raw pointer type: `*const i32`, `*mut i32`
     RawPointer(Mutability, Box<Type>),
     /// A reference type: `&i32`, `&'a mut Foo`
@@ -1332,6 +1404,8 @@ pub(crate) enum Type {
 
     /// A qualified path to an associated item: `<Type as Trait>::Name`
     QPath(Box<QPathData>),
+
+    View(Box<Path>, Box<str>),
 
     /// A type that is inferred: `_`
     Infer,
@@ -1372,7 +1446,7 @@ impl Type {
     /// use rustdoc::format::cache::Cache;
     /// use rustdoc::clean::types::{Type, PrimitiveType};
     /// let cache = Cache::new(false);
-    /// let generic = Type::Generic(rustc_span::symbol::sym::Any);
+    /// let generic = Type::Generic(Symbol::intern("T"));
     /// let unit = Type::Primitive(PrimitiveType::Unit);
     /// assert!(!generic.is_doc_subtype_of(&unit, &cache));
     /// assert!(unit.is_doc_subtype_of(&generic, &cache));
@@ -1380,7 +1454,7 @@ impl Type {
     ///
     /// An owned type is also the same as its borrowed variants (this is commutative),
     /// but `&T` is not the same as `&mut T`.
-    pub(crate) fn is_doc_subtype_of(&self, other: &Self, cache: &Cache) -> bool {
+    pub(crate) fn is_doc_subtype_of(&self, other: &Self, cx: &Context<'_>) -> bool {
         // Strip the references so that it can compare the actual types, unless both are references.
         // If both are references, leave them alone and compare the mutabilities later.
         let (self_cleared, other_cleared) = if !self.is_borrowed_ref() || !other.is_borrowed_ref() {
@@ -1389,29 +1463,36 @@ impl Type {
             (self, other)
         };
 
-        // FIXME: `Cache` does not have the data required to unwrap type aliases,
-        // so we just assume they are equal.
-        // This is only remotely acceptable because we were previously
-        // assuming all types were equal when used
-        // as a generic parameter of a type in `Deref::Target`.
+        // FIXME(checked_type_alias): Once the feature is complete or stable, rewrite this
+        // to use type unification.
+        // Be aware of `tests/rustdoc-html/type-alias/deeply-nested-112515.rs` which might
+        // regress.
+        //
+        // Extra note: we want to call `impl_may_apply_to_type_alias` only on `DefId` where
+        // `type_of` would work, otherwise it'll panic (so not primitives and `dyn` for example).
+        // Hence why we use `.real_def_id()` and not `.def_id()`.
         if self_cleared.is_type_alias() || other_cleared.is_type_alias() {
-            return true;
+            if let Some(self_def_id) = self_cleared.real_def_id()
+                && let Some(other_def_id) = other_cleared.real_def_id()
+            {
+                return impl_may_apply_to_type_alias(cx.tcx, self_def_id, other_def_id);
+            }
         }
 
         match (self_cleared, other_cleared) {
             // Recursive cases.
             (Type::Tuple(a), Type::Tuple(b)) => {
-                a.iter().eq_by(b, |a, b| a.is_doc_subtype_of(b, cache))
+                a.iter().eq_by(b, |a, b| a.is_doc_subtype_of(b, cx))
             }
-            (Type::Slice(a), Type::Slice(b)) => a.is_doc_subtype_of(b, cache),
-            (Type::Array(a, al), Type::Array(b, bl)) => al == bl && a.is_doc_subtype_of(b, cache),
+            (Type::Slice(a), Type::Slice(b)) => a.is_doc_subtype_of(b, cx),
+            (Type::Array(a, al), Type::Array(b, bl)) => al == bl && a.is_doc_subtype_of(b, cx),
             (Type::RawPointer(mutability, type_), Type::RawPointer(b_mutability, b_type_)) => {
-                mutability == b_mutability && type_.is_doc_subtype_of(b_type_, cache)
+                mutability == b_mutability && type_.is_doc_subtype_of(b_type_, cx)
             }
             (
                 Type::BorrowedRef { mutability, type_, .. },
                 Type::BorrowedRef { mutability: b_mutability, type_: b_type_, .. },
-            ) => mutability == b_mutability && type_.is_doc_subtype_of(b_type_, cache),
+            ) => mutability == b_mutability && type_.is_doc_subtype_of(b_type_, cx),
             // Placeholders are equal to all other types.
             (Type::Infer, _) | (_, Type::Infer) => true,
             // Generics match everything on the right, but not on the left.
@@ -1425,13 +1506,13 @@ impl Type {
                 a.def_id() == b.def_id()
                     && a.generics()
                         .zip(b.generics())
-                        .map(|(ag, bg)| ag.zip(bg).all(|(at, bt)| at.is_doc_subtype_of(bt, cache)))
+                        .map(|(ag, bg)| ag.zip(bg).all(|(at, bt)| at.is_doc_subtype_of(bt, cx)))
                         .unwrap_or(true)
             }
             // Other cases, such as primitives, just use recursion.
             (a, b) => a
-                .def_id(cache)
-                .and_then(|a| Some((a, b.def_id(cache)?)))
+                .def_id(&cx.cache)
+                .and_then(|a| Some((a, b.def_id(&cx.cache)?)))
                 .map(|(a, b)| a == b)
                 .unwrap_or(false),
         }
@@ -1439,9 +1520,9 @@ impl Type {
 
     pub(crate) fn primitive_type(&self) -> Option<PrimitiveType> {
         match *self {
-            Primitive(p) | BorrowedRef { type_: box Primitive(p), .. } => Some(p),
-            Slice(..) | BorrowedRef { type_: box Slice(..), .. } => Some(PrimitiveType::Slice),
-            Array(..) | BorrowedRef { type_: box Array(..), .. } => Some(PrimitiveType::Array),
+            Primitive(p) | BorrowedRef { type_: Primitive(p), .. } => Some(p),
+            Slice(..) | BorrowedRef { type_: Slice(..), .. } => Some(PrimitiveType::Slice),
+            Array(..) | BorrowedRef { type_: Array(..), .. } => Some(PrimitiveType::Array),
             Tuple(ref tys) => {
                 if tys.is_empty() {
                     Some(PrimitiveType::Unit)
@@ -1513,6 +1594,31 @@ impl Type {
         matches!(self, Type::Tuple(v) if v.is_empty())
     }
 
+    /// Only returns "real" `DefId`s. ie that exists without the rustdoc's `Cache`.
+    pub(crate) fn real_def_id(&self) -> Option<DefId> {
+        match self {
+            Type::Path { path } => Some(path.def_id()),
+            BorrowedRef { type_: Generic(..), .. } => None,
+            BorrowedRef { type_, .. } => type_.real_def_id(),
+            QPath(QPathData { self_type, .. }) => self_type.real_def_id(),
+            View(path, _) => Some(path.def_id()),
+            DynTrait(..)
+            | Primitive(..)
+            | Tuple(..)
+            | BareFunction(..)
+            | Slice(..)
+            | Array(..)
+            | Type::Pat(..)
+            | Type::FieldOf(..)
+            | RawPointer(..)
+            | Generic(_)
+            | SelfTy
+            | Infer
+            | ImplTrait(_)
+            | UnsafeBinder(_) => None,
+        }
+    }
+
     /// Use this method to get the [DefId] of a [clean] AST node, including [PrimitiveType]s.
     ///
     /// [clean]: crate::clean
@@ -1521,7 +1627,7 @@ impl Type {
             Type::Path { path } => return Some(path.def_id()),
             DynTrait(bounds, _) => return bounds.first().map(|b| b.trait_.def_id()),
             Primitive(p) => return cache.primitive_locations.get(p).cloned(),
-            BorrowedRef { type_: box Generic(..), .. } => PrimitiveType::Reference,
+            BorrowedRef { type_: Generic(..), .. } => PrimitiveType::Reference,
             BorrowedRef { type_, .. } => return type_.def_id(cache),
             Tuple(tys) => {
                 if tys.is_empty() {
@@ -1534,8 +1640,10 @@ impl Type {
             Slice(..) => PrimitiveType::Slice,
             Array(..) => PrimitiveType::Array,
             Type::Pat(..) => PrimitiveType::Pat,
+            Type::FieldOf(..) => PrimitiveType::FieldOf,
             RawPointer(..) => PrimitiveType::RawPointer,
-            QPath(box QPathData { self_type, .. }) => return self_type.def_id(cache),
+            QPath(QPathData { self_type, .. }) => return self_type.def_id(cache),
+            Type::View(path, _) => return Some(path.def_id()),
             Generic(_) | SelfTy | Infer | ImplTrait(_) | UnsafeBinder(_) => return None,
         };
         Primitive(t).def_id(cache)
@@ -1581,6 +1689,7 @@ pub(crate) enum PrimitiveType {
     Slice,
     Array,
     Pat,
+    FieldOf,
     Tuple,
     Unit,
     RawPointer,
@@ -1649,6 +1758,41 @@ impl PrimitiveType {
         }
     }
 
+    pub(crate) fn from_ty(ty: Ty<'_>) -> Option<Self> {
+        match ty.kind() {
+            ty::Array(..) => Some(Self::Array),
+            ty::Bool => Some(Self::Bool),
+            ty::Char => Some(Self::Char),
+            ty::FnDef(..) | ty::FnPtr(..) => Some(Self::Fn),
+            ty::Int(int) => Some(Self::from(int)),
+            ty::Uint(uint) => Some(Self::from(uint)),
+            ty::Float(float) => Some(Self::from(float)),
+            ty::Never => Some(Self::Never),
+            ty::Pat(..) => Some(Self::Pat),
+            ty::RawPtr(..) => Some(Self::RawPointer),
+            ty::Ref(..) => Some(Self::Reference),
+            ty::Slice(..) => Some(Self::Slice),
+            ty::Str => Some(Self::Str),
+            ty::Tuple(elems) if elems.is_empty() => Some(Self::Unit),
+            ty::Tuple(_) => Some(Self::Tuple),
+            ty::Adt(..)
+            | ty::Alias(_, ..)
+            | ty::Bound(..)
+            | ty::Closure(..)
+            | ty::Coroutine(..)
+            | ty::CoroutineClosure(..)
+            | ty::CoroutineWitness(..)
+            | ty::Dynamic(..)
+            | ty::Error(..)
+            | ty::Foreign(..)
+            | ty::View(..)
+            | ty::Infer(..)
+            | ty::Param(..)
+            | ty::Placeholder(..)
+            | ty::UnsafeBinder(..) => None,
+        }
+    }
+
     pub(crate) fn simplified_types() -> &'static SimplifiedTypes {
         use PrimitiveType::*;
         use ty::{FloatTy, IntTy, UintTy};
@@ -1704,14 +1848,6 @@ impl PrimitiveType {
             .copied()
     }
 
-    pub(crate) fn all_impls(tcx: TyCtxt<'_>) -> impl Iterator<Item = DefId> {
-        Self::simplified_types()
-            .values()
-            .flatten()
-            .flat_map(move |&simp| tcx.incoherent_impls(simp).iter())
-            .copied()
-    }
-
     pub(crate) fn as_sym(&self) -> Symbol {
         use PrimitiveType::*;
         match self {
@@ -1736,6 +1872,7 @@ impl PrimitiveType {
             Char => sym::char,
             Array => sym::array,
             Pat => sym::pat,
+            FieldOf => kw::FieldOf,
             Slice => sym::slice,
             Tuple => sym::tuple,
             Unit => sym::unit,
@@ -1758,27 +1895,35 @@ impl PrimitiveType {
     /// `rustc_doc_primitive`, then it's entirely random whether `std` or the other crate is picked.
     /// (no_std crates are usually fine unless multiple dependencies define a primitive.)
     pub(crate) fn primitive_locations(tcx: TyCtxt<'_>) -> &FxIndexMap<PrimitiveType, DefId> {
+        fn as_primitive(def_id: DefId, tcx: TyCtxt<'_>) -> Option<PrimitiveType> {
+            let (attr_span, prim_sym) = find_attr!(
+                tcx, def_id,
+                RustcDocPrimitive(span, prim) => (*span, *prim)
+            )?;
+            let Some(prim) = PrimitiveType::from_symbol(prim_sym) else {
+                span_bug!(attr_span, "primitive `{prim_sym}` is not a member of `PrimitiveType`");
+            };
+            Some(prim)
+        }
+
         static PRIMITIVE_LOCATIONS: OnceCell<FxIndexMap<PrimitiveType, DefId>> = OnceCell::new();
         PRIMITIVE_LOCATIONS.get_or_init(|| {
             let mut primitive_locations = FxIndexMap::default();
             // NOTE: technically this misses crates that are only passed with `--extern` and not loaded when checking the crate.
             // This is a degenerate case that I don't plan to support.
-            for &crate_num in tcx.crates(()) {
-                let e = ExternalCrate { crate_num };
-                let crate_name = e.name(tcx);
-                debug!(?crate_num, ?crate_name);
-                for (def_id, prim) in e.primitives(tcx) {
-                    // HACK: try to link to std instead where possible
-                    if crate_name == sym::core && primitive_locations.contains_key(&prim) {
-                        continue;
-                    }
+
+            let mut ids = tcx.all_fake_doc_items(()).clone();
+
+            // HACK: Primitives are unhygienically duplicated by `include!`.
+            // Sort them with core first, so that if std is present in the crate graph,
+            // core's items are overridden and we link to std preferentially.
+            ids.iter_mut().partition_in_place(|id| tcx.crate_name(id.krate) == sym::core);
+            for def_id in ids {
+                if let Some(prim) = as_primitive(def_id, tcx) {
                     primitive_locations.insert(prim, def_id);
                 }
             }
-            let local_primitives = ExternalCrate { crate_num: LOCAL_CRATE }.primitives(tcx);
-            for (def_id, prim) in local_primitives {
-                primitive_locations.insert(prim, def_id);
-            }
+
             primitive_locations
         })
     }
@@ -2023,13 +2168,17 @@ impl Path {
             }
         })
     }
+
+    pub(crate) fn is_deref_trait(&self, tcx: TyCtxt<'_>) -> bool {
+        tcx.lang_items().deref_trait() == Some(self.def_id())
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub(crate) enum GenericArg {
     Lifetime(Lifetime),
     Type(Type),
-    Const(Box<ConstantKind>),
+    Const(Box<ConstantExpr>),
     Infer,
 }
 
@@ -2054,6 +2203,10 @@ pub(crate) enum GenericArgs {
 }
 
 impl GenericArgs {
+    pub(crate) fn empty_angle_bracketed() -> Self {
+        Self::AngleBracketed { args: Default::default(), constraints: ThinVec::new() }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             GenericArgs::AngleBracketed { args, constraints } => {
@@ -2131,18 +2284,27 @@ impl TypeAliasInnerType {
 
 #[derive(Clone, Debug)]
 pub(crate) struct TypeAlias {
-    pub(crate) type_: Type,
     pub(crate) generics: Generics,
+    pub(crate) type_: Type,
     /// Inner `AdtDef` type, ie `type TyKind = IrTyKind<Adt, Ty>`,
     /// to be shown directly on the typedef page.
     pub(crate) inner_type: Option<TypeAliasInnerType>,
-    /// `type_` can come from either the HIR or from metadata. If it comes from HIR, it may be a type
-    /// alias instead of the final type. This will always have the final type, regardless of whether
-    /// `type_` came from HIR or from metadata.
-    ///
-    /// If `item_type.is_none()`, `type_` is guaranteed to come from metadata (and therefore hold the
-    /// final type).
-    pub(crate) item_type: Option<Type>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssocType {
+    pub(crate) generics: Generics,
+    pub(crate) bounds: Vec<GenericBound>,
+    pub(crate) type_: Option<AliasedType>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AliasedType {
+    pub(crate) type_: Type,
+    // FIXME: Somehow get rid of this field.
+    /// Iff [`Self::type_`] was cleaned from the HIR, this contains
+    /// the corresponding type cleaned from the middle::ty IR.
+    pub(crate) middle_type: Option<Type>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
@@ -2156,7 +2318,7 @@ pub(crate) struct BareFunctionDecl {
 #[derive(Clone, PartialEq, Eq, Debug, Hash)]
 pub(crate) struct UnsafeBinderTy {
     pub(crate) generic_params: Vec<GenericParamDef>,
-    pub(crate) ty: Type,
+    pub(crate) type_: Type,
 }
 
 #[derive(Clone, Debug)]
@@ -2166,17 +2328,24 @@ pub(crate) struct Static {
     pub(crate) expr: Option<BodyId>,
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Constant {
     pub(crate) generics: Generics,
-    pub(crate) kind: ConstantKind,
     pub(crate) type_: Type,
+    pub(crate) body: ConstantExpr,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AssocConstant {
+    pub(crate) generics: Generics,
+    pub(crate) type_: Type,
+    pub(crate) body: Option<ConstantExpr>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Term {
     Type(Type),
-    Constant(ConstantKind),
+    Constant(ConstantExpr),
 }
 
 impl Term {
@@ -2192,13 +2361,13 @@ impl From<Type> for Term {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
-pub(crate) enum ConstantKind {
+pub(crate) enum ConstantExpr {
     /// This is the wrapper around `ty::Const` for a non-local constant. Because it doesn't have a
     /// `BodyId`, we need to handle it on its own.
     ///
     /// Note that `ty::Const` includes generic parameters, and may not always be uniquely identified
     /// by a DefId. So this field must be different from `Extern`.
-    TyConst { expr: Box<str> },
+    TypeSystem { expr: Box<str> },
     /// A constant that is just a path (i.e., referring to a const param, free const, etc.).
     // FIXME: this is an unfortunate representation. rustdoc's logic around consts needs to be improved.
     Path { path: Box<str> },
@@ -2214,26 +2383,25 @@ pub(crate) enum ConstantKind {
     Infer,
 }
 
-impl ConstantKind {
-    pub(crate) fn expr(&self, tcx: TyCtxt<'_>) -> String {
+impl ConstantExpr {
+    pub(crate) fn rendered(&self, tcx: TyCtxt<'_>) -> String {
         match *self {
-            ConstantKind::TyConst { ref expr } => expr.to_string(),
-            ConstantKind::Path { ref path } => path.to_string(),
-            ConstantKind::Extern { def_id } => print_inlined_const(tcx, def_id),
-            ConstantKind::Local { body, .. } | ConstantKind::Anonymous { body } => {
+            Self::TypeSystem { ref expr } => expr.to_string(),
+            Self::Path { ref path } => path.to_string(),
+            Self::Extern { def_id } => print_inlined_const(tcx, def_id),
+            Self::Local { body, .. } | Self::Anonymous { body } => {
                 rendered_const(tcx, tcx.hir_body(body), tcx.hir_body_owner_def_id(body))
             }
-            ConstantKind::Infer => "_".to_string(),
+            Self::Infer => "_".to_string(),
         }
     }
 
-    pub(crate) fn value(&self, tcx: TyCtxt<'_>) -> Option<String> {
+    pub(crate) fn evaluated_rendered(&self, tcx: TyCtxt<'_>) -> Option<String> {
         match *self {
-            ConstantKind::TyConst { .. }
-            | ConstantKind::Path { .. }
-            | ConstantKind::Anonymous { .. }
-            | ConstantKind::Infer => None,
-            ConstantKind::Extern { def_id } | ConstantKind::Local { def_id, .. } => {
+            Self::TypeSystem { .. } | Self::Path { .. } | Self::Anonymous { .. } | Self::Infer => {
+                None
+            }
+            Self::Extern { def_id } | Self::Local { def_id, .. } => {
                 print_evaluated_const(tcx, def_id, true, true)
             }
         }
@@ -2241,11 +2409,10 @@ impl ConstantKind {
 
     pub(crate) fn is_literal(&self, tcx: TyCtxt<'_>) -> bool {
         match *self {
-            ConstantKind::TyConst { .. }
-            | ConstantKind::Extern { .. }
-            | ConstantKind::Path { .. }
-            | ConstantKind::Infer => false,
-            ConstantKind::Local { body, .. } | ConstantKind::Anonymous { body } => {
+            Self::TypeSystem { .. } | Self::Extern { .. } | Self::Path { .. } | Self::Infer => {
+                false
+            }
+            Self::Local { body, .. } | Self::Anonymous { body } => {
                 is_literal_expr(tcx, body.hir_id)
             }
         }
@@ -2348,7 +2515,7 @@ pub(crate) struct ImportSource {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct Macro {
+pub(crate) struct DeclMacro {
     pub(crate) source: String,
     /// Whether the macro was defined via `macro_rules!` as opposed to `macro`.
     pub(crate) macro_rules: bool,

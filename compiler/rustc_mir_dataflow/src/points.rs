@@ -31,7 +31,8 @@ impl DenseLocationMap {
         for (bb, bb_data) in body.basic_blocks.iter_enumerated() {
             basic_blocks.extend((0..=bb_data.statements.len()).map(|_| bb));
         }
-
+        // Invariant: no block is preceded by more than all statements.
+        debug_assert!(*statements_before_block.iter().max().unwrap() < num_points);
         Self { statements_before_block, basic_blocks, num_points }
     }
 
@@ -42,10 +43,14 @@ impl DenseLocationMap {
     }
 
     /// Converts a `Location` into a `PointIndex`. O(1).
+    /// [[`Self::point_in_range()`]] guaranteed for the returned index.
     #[inline]
     pub fn point_from_location(&self, location: Location) -> PointIndex {
         let Location { block, statement_index } = location;
         let start_index = self.statements_before_block[block];
+        // Note the invariant in [`Self::new()`]; if the indexing
+        // operation above did not panic then this holds by construction.
+        debug_assert!(start_index < self.num_points);
         PointIndex::new(start_index + statement_index)
     }
 
@@ -54,6 +59,15 @@ impl DenseLocationMap {
     pub fn entry_point(&self, block: BasicBlock) -> PointIndex {
         let start_index = self.statements_before_block[block];
         PointIndex::new(start_index)
+    }
+
+    /// Returns the `PointIndex` for the terminator in the given `BasicBlock`. O(1).
+    #[inline]
+    pub fn terminator(&self, block: BasicBlock) -> PointIndex {
+        let next_block = BasicBlock::new(block.index() + 1);
+        let next_start_index =
+            *self.statements_before_block.get(next_block).unwrap_or(&self.num_points);
+        PointIndex::new(next_start_index - 1)
     }
 
     /// Return the PointIndex for the block start of this index.

@@ -3,10 +3,9 @@ use clippy_utils::diagnostics::{span_lint, span_lint_and_help, span_lint_hir};
 use clippy_utils::str_utils::{camel_case_split, count_match_end, count_match_start, to_camel_case, to_snake_case};
 use clippy_utils::{is_bool, is_from_proc_macro};
 use rustc_data_structures::fx::FxHashSet;
-use rustc_hir::{Body, EnumDef, FieldDef, Item, ItemKind, QPath, TyKind, UseKind, Variant, VariantData};
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_session::impl_lint_pass;
-use rustc_span::symbol::Symbol;
+use rustc_hir::{Body, EnumDef, FieldDef, Item, ItemKind, QPath, TyKind, UseKind, UseTree, Variant, VariantData};
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
+use rustc_span::symbol::{Ident, Symbol};
 
 declare_clippy_lint! {
     /// ### What it does
@@ -43,6 +42,37 @@ declare_clippy_lint! {
     pub ENUM_VARIANT_NAMES,
     style,
     "enums where all variants share a prefix/postfix"
+}
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks for modules that have the same name as their
+    /// parent module
+    ///
+    /// ### Why is this bad?
+    /// A typical beginner mistake is to have `mod foo;` and
+    /// again `mod foo { ..
+    /// }` in `foo.rs`.
+    /// The expectation is that items inside the inner `mod foo { .. }` are then
+    /// available
+    /// through `foo::x`, but they are only available through
+    /// `foo::foo::x`.
+    /// If this is done on purpose, it would be better to choose a more
+    /// representative module name.
+    ///
+    /// ### Example
+    /// ```ignore
+    /// // lib.rs
+    /// mod foo;
+    /// // foo.rs
+    /// mod foo {
+    ///     ...
+    /// }
+    /// ```
+    #[clippy::version = "pre 1.29.0"]
+    pub MODULE_INCEPTION,
+    style,
+    "modules that have the same name as their parent module"
 }
 
 declare_clippy_lint! {
@@ -91,36 +121,6 @@ declare_clippy_lint! {
 
 declare_clippy_lint! {
     /// ### What it does
-    /// Checks for modules that have the same name as their
-    /// parent module
-    ///
-    /// ### Why is this bad?
-    /// A typical beginner mistake is to have `mod foo;` and
-    /// again `mod foo { ..
-    /// }` in `foo.rs`.
-    /// The expectation is that items inside the inner `mod foo { .. }` are then
-    /// available
-    /// through `foo::x`, but they are only available through
-    /// `foo::foo::x`.
-    /// If this is done on purpose, it would be better to choose a more
-    /// representative module name.
-    ///
-    /// ### Example
-    /// ```ignore
-    /// // lib.rs
-    /// mod foo;
-    /// // foo.rs
-    /// mod foo {
-    ///     ...
-    /// }
-    /// ```
-    #[clippy::version = "pre 1.29.0"]
-    pub MODULE_INCEPTION,
-    style,
-    "modules that have the same name as their parent module"
-}
-declare_clippy_lint! {
-    /// ### What it does
     /// Detects struct fields that are prefixed or suffixed
     /// by the same characters or the name of the struct itself.
     ///
@@ -154,6 +154,13 @@ declare_clippy_lint! {
     pedantic,
     "structs where all fields share a prefix/postfix or contain the name of the struct"
 }
+
+impl_lint_pass!(ItemNameRepetitions => [
+    ENUM_VARIANT_NAMES,
+    MODULE_INCEPTION,
+    MODULE_NAME_REPETITIONS,
+    STRUCT_FIELD_NAMES,
+]);
 
 pub struct ItemNameRepetitions {
     /// The module path the lint pass is in.
@@ -193,14 +200,64 @@ impl ItemNameRepetitions {
     fn is_allowed_prefix(&self, prefix: &str) -> bool {
         self.allowed_prefixes.contains(prefix)
     }
-}
 
-impl_lint_pass!(ItemNameRepetitions => [
-    ENUM_VARIANT_NAMES,
-    STRUCT_FIELD_NAMES,
-    MODULE_NAME_REPETITIONS,
-    MODULE_INCEPTION
-]);
+    fn check_item_kind(&self, cx: &LateContext<'_>, item: &Item<'_>) -> Option<Ident> {
+        match item.kind {
+            ItemKind::Mod(ident, _) => {
+                if let [.., prev] = &*self.modules
+                    && prev.name == ident.name
+                    && prev.in_body_count == 0
+                    && (!self.allow_private_module_inception || prev.is_public)
+                    && !item.span.from_expansion()
+                    && !is_from_proc_macro(cx, item)
+                {
+                    span_lint(
+                        cx,
+                        MODULE_INCEPTION,
+                        item.span,
+                        "module has the same name as its containing module",
+                    );
+                }
+                Some(ident)
+            },
+
+            ItemKind::Enum(ident, _, def) => {
+                if !ident.span.in_external_macro(cx.tcx.sess.source_map()) {
+                    self.check_variants(cx, item, &def);
+                }
+                Some(ident)
+            },
+            ItemKind::Struct(ident, _, data) => {
+                if let VariantData::Struct { fields, .. } = data
+                    && !ident.span.in_external_macro(cx.tcx.sess.source_map())
+                {
+                    self.check_fields(cx, item, fields);
+                }
+                Some(ident)
+            },
+
+            ItemKind::Const(ident, ..)
+            | ItemKind::ExternCrate(_, ident)
+            | ItemKind::Fn { ident, .. }
+            | ItemKind::Macro(ident, ..)
+            | ItemKind::Static(_, ident, ..)
+            | ItemKind::Trait { ident, .. }
+            | ItemKind::TraitAlias(_, ident, ..)
+            | ItemKind::TyAlias(ident, ..)
+            | ItemKind::Union(ident, ..)
+            | ItemKind::Use(UseTree {
+                kind: UseKind::Single(ident),
+                ..
+            }) => Some(ident),
+
+            ItemKind::ForeignMod { .. }
+            | ItemKind::GlobalAsm { .. }
+            | ItemKind::Impl(_)
+            | ItemKind::Use(..)
+            | ItemKind::TestBinderConstraints { .. } => None,
+        }
+    }
+}
 
 #[must_use]
 fn have_no_extra_prefix(prefixes: &[&str]) -> bool {
@@ -293,10 +350,11 @@ impl ItemNameRepetitions {
     fn check_struct_common_affix(&self, cx: &LateContext<'_>, item: &Item<'_>, fields: &[FieldDef<'_>]) {
         // if the SyntaxContext of the identifiers of the fields and struct differ dont lint them.
         // this prevents linting in macros in which the location of the field identifier names differ
-        if !fields
-            .iter()
-            .all(|field| item.kind.ident().is_some_and(|i| i.span.eq_ctxt(field.ident.span)))
-        {
+        if !fields.iter().all(|field| {
+            item.kind
+                .ident()
+                .is_some_and(|i| i.span.ctxt() == field.ident.span.ctxt())
+        }) {
             return;
         }
 
@@ -372,7 +430,7 @@ impl ItemNameRepetitions {
                 continue;
             }
 
-            if !field.ident.span.eq_ctxt(ident.span) {
+            if field.ident.span.ctxt() != ident.span.ctxt() {
                 // consider linting only if the field identifier has the same SyntaxContext as the item(struct)
                 continue;
             }
@@ -403,6 +461,66 @@ impl ItemNameRepetitions {
                         field.hir_id,
                         field.span,
                         "field name ends with the struct's name",
+                    );
+                }
+            }
+        }
+    }
+
+    fn check_use_tree(&self, cx: &LateContext<'_>, item: &Item<'_>, tree: &UseTree<'_>) {
+        match tree.kind {
+            UseKind::Single(ident) => self.check_name_repetition(cx, item, ident),
+            UseKind::Nested { items, .. } => {
+                for (subtree, ..) in items {
+                    self.check_use_tree(cx, item, subtree);
+                }
+            },
+            UseKind::Glob => {},
+        }
+    }
+
+    fn check_name_repetition(&self, cx: &LateContext<'_>, item: &Item<'_>, ident: Ident) {
+        let item_name = ident.name.as_str();
+        let item_camel = to_camel_case(item_name);
+
+        if let [.., prev] = &*self.modules
+            && prev.is_public
+            && prev.in_body_count == 0
+            && !item.span.from_expansion()
+            && !matches!(item.kind, ItemKind::Macro(..))
+            && cx.tcx.visibility(item.owner_id).is_public()
+        {
+            if !self.allow_exact_repetitions && item_camel == prev.name_camel {
+                if !is_from_proc_macro(cx, item) {
+                    span_lint(
+                        cx,
+                        MODULE_NAME_REPETITIONS,
+                        ident.span,
+                        "item name is the same as its containing module's name",
+                    );
+                }
+            } else if item_camel.len() > prev.name_camel.len() {
+                if let Some(s) = item_camel.strip_prefix(&prev.name_camel)
+                    && let Some(c) = s.chars().next()
+                    && (c == '_' || c.is_uppercase() || c.is_numeric())
+                {
+                    if !is_from_proc_macro(cx, item) {
+                        span_lint(
+                            cx,
+                            MODULE_NAME_REPETITIONS,
+                            ident.span,
+                            "item name starts with its containing module's name",
+                        );
+                    }
+                } else if let Some(s) = item_camel.strip_suffix(&prev.name_camel)
+                    && !self.is_allowed_prefix(s)
+                    && !is_from_proc_macro(cx, item)
+                {
+                    span_lint(
+                        cx,
+                        MODULE_NAME_REPETITIONS,
+                        ident.span,
+                        "item name ends with its containing module's name",
                     );
                 }
             }
@@ -488,104 +606,21 @@ impl LateLintPass<'_> for ItemNameRepetitions {
     }
 
     fn check_item(&mut self, cx: &LateContext<'_>, item: &Item<'_>) {
-        let ident = match item.kind {
-            ItemKind::Mod(ident, _) => {
-                if let [.., prev] = &*self.modules
-                    && prev.name == ident.name
-                    && prev.in_body_count == 0
-                    && (!self.allow_private_module_inception || prev.is_public)
-                    && !item.span.from_expansion()
-                    && !is_from_proc_macro(cx, item)
-                {
-                    span_lint(
-                        cx,
-                        MODULE_INCEPTION,
-                        item.span,
-                        "module has the same name as its containing module",
-                    );
-                }
-                ident
-            },
+        if let ItemKind::Use(tree) = item.kind {
+            self.check_use_tree(cx, item, &tree);
+            return;
+        }
 
-            ItemKind::Enum(ident, _, def) => {
-                if !ident.span.in_external_macro(cx.tcx.sess.source_map()) {
-                    self.check_variants(cx, item, &def);
-                }
-                ident
-            },
-            ItemKind::Struct(ident, _, data) => {
-                if let VariantData::Struct { fields, .. } = data
-                    && !ident.span.in_external_macro(cx.tcx.sess.source_map())
-                {
-                    self.check_fields(cx, item, fields);
-                }
-                ident
-            },
-
-            ItemKind::Const(ident, ..)
-            | ItemKind::ExternCrate(_, ident)
-            | ItemKind::Fn { ident, .. }
-            | ItemKind::Macro(ident, ..)
-            | ItemKind::Static(_, ident, ..)
-            | ItemKind::Trait(_, _, _, ident, ..)
-            | ItemKind::TraitAlias(_, ident, ..)
-            | ItemKind::TyAlias(ident, ..)
-            | ItemKind::Union(ident, ..)
-            | ItemKind::Use(_, UseKind::Single(ident)) => ident,
-
-            ItemKind::ForeignMod { .. } | ItemKind::GlobalAsm { .. } | ItemKind::Impl(_) | ItemKind::Use(..) => return,
+        let Some(ident) = self.check_item_kind(cx, item) else {
+            return;
         };
 
-        let item_name = ident.name.as_str();
-        let item_camel = to_camel_case(item_name);
-
-        if let [.., prev] = &*self.modules
-            && prev.is_public
-            && prev.in_body_count == 0
-            && !item.span.from_expansion()
-            && !matches!(item.kind, ItemKind::Macro(..))
-            && cx.tcx.visibility(item.owner_id).is_public()
-        {
-            if !self.allow_exact_repetitions && item_camel == prev.name_camel {
-                if !is_from_proc_macro(cx, item) {
-                    span_lint(
-                        cx,
-                        MODULE_NAME_REPETITIONS,
-                        ident.span,
-                        "item name is the same as its containing module's name",
-                    );
-                }
-            } else if item_camel.len() > prev.name_camel.len() {
-                if let Some(s) = item_camel.strip_prefix(&prev.name_camel)
-                    && let Some(c) = s.chars().next()
-                    && (c == '_' || c.is_uppercase() || c.is_numeric())
-                {
-                    if !is_from_proc_macro(cx, item) {
-                        span_lint(
-                            cx,
-                            MODULE_NAME_REPETITIONS,
-                            ident.span,
-                            "item name starts with its containing module's name",
-                        );
-                    }
-                } else if let Some(s) = item_camel.strip_suffix(&prev.name_camel)
-                    && !self.is_allowed_prefix(s)
-                    && !is_from_proc_macro(cx, item)
-                {
-                    span_lint(
-                        cx,
-                        MODULE_NAME_REPETITIONS,
-                        ident.span,
-                        "item name ends with its containing module's name",
-                    );
-                }
-            }
-        }
+        self.check_name_repetition(cx, item, ident);
 
         if matches!(item.kind, ItemKind::Mod(..)) {
             self.modules.push(ModInfo {
                 name: ident.name,
-                name_camel: item_camel,
+                name_camel: to_camel_case(ident.name.as_str()),
                 is_public: cx.tcx.visibility(item.owner_id).is_public(),
                 in_body_count: 0,
             });

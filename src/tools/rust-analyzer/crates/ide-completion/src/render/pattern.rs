@@ -15,7 +15,7 @@ use crate::{
 };
 
 pub(crate) fn render_struct_pat(
-    ctx: RenderContext<'_>,
+    ctx: RenderContext<'_, '_>,
     pattern_ctx: &PatternContext,
     strukt: hir::Struct,
     local_name: Option<Name>,
@@ -44,12 +44,11 @@ pub(crate) fn render_struct_pat(
 }
 
 pub(crate) fn render_variant_pat(
-    ctx: RenderContext<'_>,
+    ctx: RenderContext<'_, '_>,
     pattern_ctx: &PatternContext,
     path_ctx: Option<&PathCompletionCtx<'_>>,
-    variant: hir::Variant,
-    local_name: Option<Name>,
-    path: Option<&hir::ModPath>,
+    variant: hir::EnumVariant,
+    path: &hir::ModPath,
 ) -> Option<CompletionItem> {
     let _p = tracing::info_span!("render_variant_pat").entered();
 
@@ -57,20 +56,10 @@ pub(crate) fn render_variant_pat(
     let (visible_fields, fields_omitted) = visible_fields(ctx.completion, &fields, variant)?;
     let enum_ty = variant.parent_enum(ctx.db()).ty(ctx.db());
 
-    let (name, escaped_name) = match path {
-        Some(path) => (
-            path.display_verbatim(ctx.db()).to_smolstr(),
-            path.display(ctx.db(), ctx.completion.edition).to_smolstr(),
-        ),
-        None => {
-            let name = local_name.unwrap_or_else(|| variant.name(ctx.db()));
-
-            (
-                name.as_str().to_smolstr(),
-                name.display(ctx.db(), ctx.completion.edition).to_smolstr(),
-            )
-        }
-    };
+    let (name, escaped_name) = (
+        path.display_verbatim(ctx.db()).to_smolstr(),
+        path.display(ctx.db(), ctx.completion.edition).to_smolstr(),
+    );
 
     let (label, lookup, pat) = match path_ctx {
         Some(PathCompletionCtx { has_call_parens: true, .. }) => {
@@ -103,21 +92,21 @@ pub(crate) fn render_variant_pat(
     ))
 }
 
-fn build_completion(
-    ctx: RenderContext<'_>,
+fn build_completion<'db>(
+    ctx: RenderContext<'_, 'db>,
     label: SmolStr,
     lookup: SmolStr,
     pat: String,
     def: impl HasDocs,
-    adt_ty: hir::Type<'_>,
+    adt_ty: hir::Type<'db>,
     // Missing in context of match statement completions
     is_variant_missing: bool,
 ) -> CompletionItem {
     let mut relevance = ctx.completion_relevance();
+    let adt_ty = ctx.completion.rebase_ty(&adt_ty);
 
-    if is_variant_missing {
-        relevance.type_match = super::compute_type_match(ctx.completion, &adt_ty);
-    }
+    relevance.type_match = super::compute_type_match(ctx.completion, &adt_ty);
+    relevance.is_missing = is_variant_missing;
 
     let mut item = CompletionItem::new(
         CompletionItemKind::Binding,
@@ -126,7 +115,9 @@ fn build_completion(
         ctx.completion.edition,
     );
     item.set_documentation(ctx.docs(def))
-        .set_deprecated(ctx.is_deprecated(def))
+        .set_deprecated(
+            ctx.is_deprecated(def, None /* the two current `def` arguments to this function, `Struct` and `EnumVariant`, both can't be assoc items */),
+        )
         .detail(&pat)
         .lookup_by(lookup)
         .set_relevance(relevance);
@@ -138,7 +129,7 @@ fn build_completion(
 }
 
 fn render_pat(
-    ctx: &RenderContext<'_>,
+    ctx: &RenderContext<'_, '_>,
     pattern_ctx: &PatternContext,
     name: &str,
     kind: StructKind,

@@ -1,9 +1,9 @@
-use rustc_hir::{self as hir, LangItem};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_hir as hir;
+use rustc_lint_defs::{declare_lint, fcw, impl_lint_pass};
 use rustc_middle::ty::{self, Ty};
-use rustc_session::lint::fcw;
-use rustc_session::{declare_lint, impl_lint_pass};
 
-use crate::lints::{ShadowedIntoIterDiag, ShadowedIntoIterDiagSub};
+use crate::diagnostics::{ShadowedIntoIterDiag, ShadowedIntoIterDiagSub};
 use crate::{LateContext, LateLintPass, LintContext};
 
 declare_lint! {
@@ -31,7 +31,7 @@ declare_lint! {
     "detects calling `into_iter` on arrays in Rust 2015 and 2018",
     @future_incompatible = FutureIncompatibleInfo {
         reason: fcw!(EditionSemanticsChange 2021 "IntoIterator-for-arrays"),
-    };
+    },
 }
 
 declare_lint! {
@@ -59,7 +59,7 @@ declare_lint! {
     "detects calling `into_iter` on boxed slices in Rust 2015, 2018, and 2021",
     @future_incompatible = FutureIncompatibleInfo {
         reason: fcw!(EditionSemanticsChange 2024 "intoiterator-box-slice"),
-    };
+    },
 }
 
 #[derive(Copy, Clone)]
@@ -90,10 +90,10 @@ impl<'tcx> LateLintPass<'tcx> for ShadowedIntoIter {
             [receiver_ty].into_iter().chain(adjustments.iter().map(|adj| adj.target)).collect();
 
         fn is_ref_to_array(ty: Ty<'_>) -> bool {
-            if let ty::Ref(_, pointee_ty, _) = *ty.kind() { pointee_ty.is_array() } else { false }
+            if let ty::Ref(_, pointee_ty, _) = ty.kind() { pointee_ty.is_array() } else { false }
         }
         fn is_ref_to_boxed_slice(ty: Ty<'_>) -> bool {
-            if let ty::Ref(_, pointee_ty, _) = *ty.kind() {
+            if let ty::Ref(_, pointee_ty, _) = ty.kind() {
                 pointee_ty.boxed_ty().is_some_and(Ty::is_slice)
             } else {
                 false

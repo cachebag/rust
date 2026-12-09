@@ -7,43 +7,37 @@ use crate::{Completions, context::CompletionContext, item::CompletionItem};
 
 pub(super) fn complete_repr(
     acc: &mut Completions,
-    ctx: &CompletionContext<'_>,
-    input: ast::TokenTree,
+    ctx: &CompletionContext<'_, '_>,
+    existing_reprs: &[ast::Expr],
 ) {
-    if let Some(existing_reprs) = super::parse_comma_sep_expr(input) {
-        for &ReprCompletion { label, snippet, lookup, collides } in REPR_COMPLETIONS {
-            let repr_already_annotated = existing_reprs
-                .iter()
-                .filter_map(|expr| match expr {
+    for &ReprCompletion { label, snippet, lookup, collides } in REPR_COMPLETIONS {
+        let repr_already_annotated = existing_reprs
+            .iter()
+            .filter_map(|expr| match expr {
+                ast::Expr::PathExpr(path) => path.path()?.as_single_name_ref(),
+                ast::Expr::CallExpr(call) => match call.expr()? {
                     ast::Expr::PathExpr(path) => path.path()?.as_single_name_ref(),
-                    ast::Expr::CallExpr(call) => match call.expr()? {
-                        ast::Expr::PathExpr(path) => path.path()?.as_single_name_ref(),
-                        _ => None,
-                    },
                     _ => None,
-                })
-                .any(|it| {
-                    let text = it.text();
-                    lookup.unwrap_or(label) == text || collides.contains(&text.as_str())
-                });
-            if repr_already_annotated {
-                continue;
-            }
-
-            let mut item = CompletionItem::new(
-                SymbolKind::BuiltinAttr,
-                ctx.source_range(),
-                label,
-                ctx.edition,
-            );
-            if let Some(lookup) = lookup {
-                item.lookup_by(lookup);
-            }
-            if let Some((snippet, cap)) = snippet.zip(ctx.config.snippet_cap) {
-                item.insert_snippet(cap, snippet);
-            }
-            item.add_to(acc, ctx.db);
+                },
+                _ => None,
+            })
+            .any(|it| {
+                let text = it.text();
+                lookup.unwrap_or(label) == text || collides.contains(&text)
+            });
+        if repr_already_annotated {
+            continue;
         }
+
+        let mut item =
+            CompletionItem::new(SymbolKind::BuiltinAttr, ctx.source_range(), label, ctx.edition);
+        if let Some(lookup) = lookup {
+            item.lookup_by(lookup);
+        }
+        if let Some((snippet, cap)) = snippet.zip(ctx.config.snippet_cap) {
+            item.insert_snippet(cap, snippet);
+        }
+        item.add_to(acc, ctx.db);
     }
 }
 
@@ -62,7 +56,7 @@ const fn attr(label: &'static str, collides: &'static [&'static str]) -> ReprCom
 const REPR_COMPLETIONS: &[ReprCompletion] = &[
     ReprCompletion { label: "align($0)", snippet: Some("align($0)"), lookup: Some("align"), collides: &["transparent", "packed"] },
     attr("packed", &["transparent", "align"]),
-    attr("transparent", &["C", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]),
+    attr("transparent", &["C", "align", "packed", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]),
     attr("C", &["transparent"]),
     attr("u8",     &["transparent", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]),
     attr("u16",    &["transparent", "u8", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128", "isize"]),
@@ -74,6 +68,6 @@ const REPR_COMPLETIONS: &[ReprCompletion] = &[
     attr("i16",    &["transparent", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i32", "i64", "i128", "isize"]),
     attr("i32",    &["transparent", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i64", "i128", "isize"]),
     attr("i64",    &["transparent", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i128", "isize"]),
-    attr("i28",    &["transparent", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "isize"]),
+    attr("i128",   &["transparent", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "isize"]),
     attr("isize",  &["transparent", "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128"]),
 ];

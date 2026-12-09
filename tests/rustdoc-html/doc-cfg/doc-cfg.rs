@@ -1,10 +1,11 @@
+//@ compile-flags: --check-cfg 'cfg(x, y, z)'
 #![feature(doc_cfg)]
-#![feature(target_feature, cfg_target_feature)]
+#![feature(cfg_version)] // only for some test cases
 
 //@ has doc_cfg/struct.Portable.html
 //@ !has - '//*[@id="main-content"]/*[@class="item-info"]/*[@class="stab portability"]' ''
 //@ has - '//*[@id="method.unix_and_arm_only_function"]' 'fn unix_and_arm_only_function()'
-//@ has - '//*[@class="stab portability"]' 'Available on Unix and ARM only.'
+//@ has - '//*[@class="stab portability"]' 'Available on ARM and Unix only.'
 //@ has - '//*[@id="method.wasi_and_wasm32_only_function"]' 'fn wasi_and_wasm32_only_function()'
 //@ has - '//*[@class="stab portability"]' 'Available on WASI and WebAssembly only.'
 pub struct Portable;
@@ -26,7 +27,7 @@ pub mod unix_only {
 
     //@ has doc_cfg/unix_only/trait.ArmOnly.html \
     //  '//*[@id="main-content"]/*[@class="item-info"]/*[@class="stab portability"]' \
-    //  'Available on Unix and ARM only.'
+    //  'Available on ARM and Unix only.'
     //@ count - '//*[@class="stab portability"]' 1
     #[doc(cfg(target_arch = "arm"))]
     pub trait ArmOnly {
@@ -99,3 +100,15 @@ pub fn uses_cfg_target_feature() {
 #[doc(cfg(x))]
 #[doc(cfg(y), cfg(z))]
 pub fn multiple_attrs() {}
+
+//@ has doc_cfg/fn.rust_version_predicate.html \
+//  '//*[@id="main-content"]/*[@class="item-info"]/*[@class="stab portability"]' \
+//  'Available on Rust version 1.42.0 or later only.'
+#[doc(cfg(version("1.42.0")))]
+pub fn rust_version_predicate() {}
+
+//@ has doc_cfg/fn.unknown_rust_version.html \
+//  '//*[@id="main-content"]/*[@class="item-info"]/*[@class="stab portability"]' \
+//  'Available on unknown Rust version only.'
+#[doc(cfg(version("foo")))]
+pub fn unknown_rust_version() {}

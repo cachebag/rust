@@ -8,7 +8,11 @@ LL |     S.a();
    |       ^
    |
    = help: items from traits can only be used if the trait is implemented and in scope
-   = help: trait `method::A` which provides `a` is implemented but not reachable
+help: trait `crate::method::A` which provides `a` is implemented but not reachable
+  --> $DIR/item-privacy.rs:7:5
+   |
+LL |     trait A {
+   |     ^^^^^^^
 help: there is a method `b` with a similar name
    |
 LL -     S.a();
@@ -21,16 +25,22 @@ error[E0599]: no method named `b` found for struct `S` in the current scope
 LL | struct S;
    | -------- method `b` not found for this struct
 ...
-LL |         fn b(&self) { }
-   |            - the method is available for `S` here
-...
 LL |     S.b();
    |       ^
    |
+note: the method is available on trait `B` for `S`
+  --> $DIR/item-privacy.rs:20:5
+   |
+LL |     pub trait B {
+LL |         fn b(&self) { }
+   |            - the method is available here
+...
+LL |     impl B for crate::S {}
+   |     ^^^^^^^^^^^^^^^^^^^ the trait is implemented here
    = help: items from traits can only be used if the trait is in scope
 help: trait `B` which provides `b` is implemented but not in scope; perhaps you want to import it
    |
-LL + use method::B;
+LL + use crate::method::B;
    |
 help: there is a method `c` with a similar name
    |
@@ -47,41 +57,47 @@ LL |         fn a(&self) { }
 LL |     c.a();
    |       ^ private method
 
-error[E0599]: no function or associated item named `a` found for struct `S` in the current scope
+error[E0599]: no associated function or constant named `a` found for struct `S` in the current scope
   --> $DIR/item-privacy.rs:79:8
    |
 LL | struct S;
-   | -------- function or associated item `a` not found for this struct
+   | -------- associated function or constant `a` not found for this struct
 ...
 LL |     S::a(&S);
-   |        ^ function or associated item not found in `S`
+   |        ^ associated function or constant not found in `S`
    |
    = help: items from traits can only be used if the trait is implemented and in scope
-   = help: trait `method::A` which provides `a` is implemented but not reachable
+help: trait `crate::method::A` which provides `a` is implemented but not reachable
+  --> $DIR/item-privacy.rs:7:5
+   |
+LL |     trait A {
+   |     ^^^^^^^
 help: there is an associated constant `B` with a similar name
   --> $DIR/item-privacy.rs:30:9
    |
+LL |     pub trait B {
 LL |         const B: u8 = 0;
    |         ^^^^^^^^^^^
 
-error[E0599]: no function or associated item named `b` found for struct `S` in the current scope
+error[E0599]: no associated function or constant named `b` found for struct `S` in the current scope
   --> $DIR/item-privacy.rs:81:8
    |
 LL | struct S;
-   | -------- function or associated item `b` not found for this struct
+   | -------- associated function or constant `b` not found for this struct
 ...
 LL |     S::b(&S);
-   |        ^ function or associated item not found in `S`
+   |        ^ associated function or constant not found in `S`
    |
    = help: items from traits can only be used if the trait is in scope
 help: there is an associated constant `B` with a similar name
   --> $DIR/item-privacy.rs:30:9
    |
+LL |     pub trait B {
 LL |         const B: u8 = 0;
    |         ^^^^^^^^^^^
 help: trait `B` which provides `b` is implemented but not in scope; perhaps you want to import it
    |
-LL + use method::B;
+LL + use crate::method::B;
    |
 
 error[E0624]: method `a` is private
@@ -93,41 +109,46 @@ LL |         fn a(&self) { }
 LL |     <dyn C>::a(&S);
    |              ^ private method
 
-error[E0599]: no associated item named `A` found for struct `S` in the current scope
+error[E0599]: no associated function or constant named `A` found for struct `S` in the current scope
   --> $DIR/item-privacy.rs:98:8
    |
 LL | struct S;
-   | -------- associated item `A` not found for this struct
+   | -------- associated function or constant `A` not found for this struct
 ...
 LL |     S::A;
-   |        ^ associated item not found in `S`
+   |        ^ associated function or constant not found in `S`
    |
    = help: items from traits can only be used if the trait is implemented and in scope
-   = help: trait `assoc_const::A` which provides `A` is implemented but not reachable
+help: trait `crate::assoc_const::A` which provides `A` is implemented but not reachable
+  --> $DIR/item-privacy.rs:25:5
+   |
+LL |     trait A {
+   |     ^^^^^^^
 help: there is an associated constant `B` with a similar name
    |
 LL -     S::A;
 LL +     S::B;
    |
 
-error[E0599]: no associated item named `B` found for struct `S` in the current scope
+error[E0599]: no associated function or constant named `B` found for struct `S` in the current scope
   --> $DIR/item-privacy.rs:99:8
    |
 LL | struct S;
-   | -------- associated item `B` not found for this struct
+   | -------- associated function or constant `B` not found for this struct
 ...
 LL |     S::B;
-   |        ^ associated item not found in `S`
+   |        ^ associated function or constant not found in `S`
    |
    = help: items from traits can only be used if the trait is in scope
 help: there is a method `b` with a similar name
   --> $DIR/item-privacy.rs:12:9
    |
+LL |     pub trait B {
 LL |         fn b(&self) { }
    |         ^^^^^^^^^^^
 help: trait `B` which provides `B` is implemented but not in scope; perhaps you want to import it
    |
-LL + use assoc_const::B;
+LL + use crate::assoc_const::B;
    |
 
 error[E0038]: the trait `assoc_const::C` is not dyn compatible
@@ -150,9 +171,9 @@ LL |     pub trait C: A + B {
    |               - this trait is not dyn compatible...
 LL |         const C: u8 = 0;
    |               ^ ...because it contains associated const `C`
-   = help: consider moving `C` to another trait
    = help: consider moving `A` to another trait
    = help: consider moving `B` to another trait
+   = help: consider moving `C` to another trait
    = help: only type `S` implements `assoc_const::C`; consider using it directly instead.
 
 error[E0038]: the trait `assoc_const::C` is not dyn compatible
@@ -175,9 +196,9 @@ LL |     pub trait C: A + B {
    |               - this trait is not dyn compatible...
 LL |         const C: u8 = 0;
    |               ^ ...because it contains associated const `C`
-   = help: consider moving `C` to another trait
    = help: consider moving `A` to another trait
    = help: consider moving `B` to another trait
+   = help: consider moving `C` to another trait
    = help: only type `S` implements `assoc_const::C`; consider using it directly instead.
 
 error[E0223]: ambiguous associated type

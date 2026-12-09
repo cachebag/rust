@@ -5,7 +5,7 @@
 //! annotations. These annotations can be used to test whether paths
 //! exist in the graph. These checks run after codegen, so they view the
 //! the final state of the dependency graph. Note that there are
-//! similar assertions found in `persist::dirty_clean` which check the
+//! similar assertions found in `persist::clean` which check the
 //! **initial** state of the dependency graph, just after it has been
 //! loaded from disk.
 //!
@@ -37,27 +37,32 @@ use std::env;
 use std::fs::{self, File};
 use std::io::Write;
 
+use rustc_attr_ir::{Attribute, AttributeKind};
 use rustc_data_structures::fx::FxIndexSet;
 use rustc_data_structures::graph::linked_graph::{Direction, INCOMING, NodeIndex, OUTGOING};
+use rustc_graphviz::{self as dot, FillColor, Style};
+use rustc_hir as hir;
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LocalDefId};
 use rustc_hir::intravisit::{self, Visitor};
 use rustc_middle::dep_graph::{
-    DepGraphQuery, DepKind, DepNode, DepNodeExt, DepNodeFilter, EdgeFilter, dep_kinds,
+    DepGraph, DepKind, DepNode, DepNodeColor, DepNodeFilter, EdgeFilter, RetainedDepGraph,
 };
 use rustc_middle::hir::nested_filter;
-use rustc_middle::ty::TyCtxt;
-use rustc_middle::{bug, span_bug};
-use rustc_span::{Span, Symbol, sym};
+use rustc_middle::ty::{TyCtxt, tls};
+use rustc_span::{Span, Symbol, bug, sym};
 use tracing::debug;
-use {rustc_graphviz as dot, rustc_hir as hir};
 
-use crate::errors;
+use crate::diagnostics;
 
 #[allow(missing_docs)]
 pub(crate) fn assert_dep_graph(tcx: TyCtxt<'_>) {
     tcx.dep_graph.with_ignore(|| {
+        // Clone the retained dep graph once and share it between the graph dump and the path
+        // checks below, rather than locking and cloning it separately for each.
+        let retained_dep_graph = tcx.dep_graph.retained_dep_graph();
+
         if tcx.sess.opts.unstable_opts.dump_dep_graph {
-            tcx.dep_graph.with_query(dump_graph);
+            dump_graph(&tcx.dep_graph);
         }
 
         if !tcx.sess.opts.unstable_opts.query_dep_graph {
@@ -91,7 +96,7 @@ pub(crate) fn assert_dep_graph(tcx: TyCtxt<'_>) {
         }
 
         // Check paths.
-        check_paths(tcx, &if_this_changed, &then_this_would_need);
+        check_paths(tcx, retained_dep_graph.as_ref(), &if_this_changed, &then_this_would_need);
     })
 }
 
@@ -105,67 +110,40 @@ struct IfThisChanged<'tcx> {
 }
 
 impl<'tcx> IfThisChanged<'tcx> {
-    fn argument(&self, attr: &hir::Attribute) -> Option<Symbol> {
-        let mut value = None;
-        for list_item in attr.meta_item_list().unwrap_or_default() {
-            match list_item.ident() {
-                Some(ident) if list_item.is_word() && value.is_none() => value = Some(ident.name),
-                _ =>
-                // FIXME better-encapsulate meta_item (don't directly access `node`)
-                {
-                    span_bug!(list_item.span(), "unexpected meta-item {:?}", list_item)
-                }
-            }
-        }
-        value
-    }
-
     fn process_attrs(&mut self, def_id: LocalDefId) {
         let def_path_hash = self.tcx.def_path_hash(def_id.to_def_id());
         let hir_id = self.tcx.local_def_id_to_hir_id(def_id);
         let attrs = self.tcx.hir_attrs(hir_id);
         for attr in attrs {
-            if attr.has_name(sym::rustc_if_this_changed) {
-                let dep_node_interned = self.argument(attr);
-                let dep_node = match dep_node_interned {
-                    None => DepNode::from_def_path_hash(
-                        self.tcx,
-                        def_path_hash,
-                        dep_kinds::opt_hir_owner_nodes,
-                    ),
-                    Some(n) => {
-                        match DepNode::from_label_string(self.tcx, n.as_str(), def_path_hash) {
-                            Ok(n) => n,
-                            Err(()) => self.tcx.dcx().emit_fatal(errors::UnrecognizedDepNode {
-                                span: attr.span(),
-                                name: n,
-                            }),
-                        }
-                    }
-                };
-                self.if_this_changed.push((attr.span(), def_id.to_def_id(), dep_node));
-            } else if attr.has_name(sym::rustc_then_this_would_need) {
-                let dep_node_interned = self.argument(attr);
-                let dep_node = match dep_node_interned {
-                    Some(n) => {
-                        match DepNode::from_label_string(self.tcx, n.as_str(), def_path_hash) {
-                            Ok(n) => n,
-                            Err(()) => self.tcx.dcx().emit_fatal(errors::UnrecognizedDepNode {
-                                span: attr.span(),
-                                name: n,
-                            }),
-                        }
-                    }
+            if let Attribute::Parsed(AttributeKind::RustcIfThisChanged(span, dep_node)) = *attr {
+                let dep_node = match dep_node {
                     None => {
-                        self.tcx.dcx().emit_fatal(errors::MissingDepNode { span: attr.span() });
+                        DepNode::from_def_path_hash(self.tcx, def_path_hash, DepKind::hir_owner)
+                    }
+                    Some(n) => {
+                        match DepNode::from_label_string(self.tcx, n.as_str(), def_path_hash) {
+                            Ok(n) => n,
+                            Err(()) => self
+                                .tcx
+                                .dcx()
+                                .emit_fatal(diagnostics::UnrecognizedDepNode { span, name: n }),
+                        }
                     }
                 };
-                self.then_this_would_need.push((
-                    attr.span(),
-                    dep_node_interned.unwrap(),
-                    hir_id,
-                    dep_node,
-                ));
+                self.if_this_changed.push((span, def_id.to_def_id(), dep_node));
+            } else if let Attribute::Parsed(AttributeKind::RustcThenThisWouldNeed(dep_nodes)) = attr
+            {
+                for &n in dep_nodes {
+                    let Ok(dep_node) =
+                        DepNode::from_label_string(self.tcx, n.as_str(), def_path_hash)
+                    else {
+                        self.tcx.dcx().emit_fatal(diagnostics::UnrecognizedDepNode {
+                            span: n.span,
+                            name: n.name,
+                        });
+                    };
+                    self.then_this_would_need.push((n.span, n.name, hir_id, dep_node));
+                }
             }
         }
     }
@@ -199,33 +177,40 @@ impl<'tcx> Visitor<'tcx> for IfThisChanged<'tcx> {
     }
 }
 
-fn check_paths<'tcx>(tcx: TyCtxt<'tcx>, if_this_changed: &Sources, then_this_would_need: &Targets) {
-    // Return early here so as not to construct the query, which is not cheap.
+fn check_paths<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    retained_dep_graph: Option<&RetainedDepGraph>,
+    if_this_changed: &Sources,
+    then_this_would_need: &Targets,
+) {
     if if_this_changed.is_empty() {
         for &(target_span, _, _, _) in then_this_would_need {
-            tcx.dcx().emit_err(errors::MissingIfThisChanged { span: target_span });
+            tcx.dcx().emit_err(diagnostics::MissingIfThisChanged { span: target_span });
         }
         return;
     }
-    tcx.dep_graph.with_query(|query| {
-        for &(_, source_def_id, ref source_dep_node) in if_this_changed {
-            let dependents = query.transitive_predecessors(source_dep_node);
-            for &(target_span, ref target_pass, _, ref target_dep_node) in then_this_would_need {
-                if !dependents.contains(&target_dep_node) {
-                    tcx.dcx().emit_err(errors::NoPath {
-                        span: target_span,
-                        source: tcx.def_path_str(source_def_id),
-                        target: *target_pass,
-                    });
-                } else {
-                    tcx.dcx().emit_err(errors::Ok { span: target_span });
-                }
+    let Some(query) = retained_dep_graph else { return };
+    for &(_, source_def_id, ref source_dep_node) in if_this_changed {
+        let dependents = query.transitive_predecessors(source_dep_node);
+        for &(target_span, ref target_pass, _, ref target_dep_node) in then_this_would_need {
+            if !dependents.contains(&target_dep_node) {
+                tcx.dcx().emit_err(diagnostics::NoPath {
+                    span: target_span,
+                    source: tcx.def_path_str(source_def_id),
+                    target: *target_pass,
+                });
+            } else {
+                tcx.dcx().emit_err(diagnostics::Ok { span: target_span });
             }
         }
-    });
+    }
 }
 
-fn dump_graph(query: &DepGraphQuery) {
+fn dump_graph(graph: &DepGraph) {
+    let Some(retained) = &graph.retained_dep_graph() else {
+        return;
+    };
+
     let path: String = env::var("RUST_DEP_GRAPH").unwrap_or_else(|_| "dep_graph".to_string());
 
     let nodes = match env::var("RUST_DEP_GRAPH_FILTER") {
@@ -233,13 +218,13 @@ fn dump_graph(query: &DepGraphQuery) {
             // Expect one of: "-> target", "source -> target", or "source ->".
             let edge_filter =
                 EdgeFilter::new(&string).unwrap_or_else(|e| bug!("invalid filter: {}", e));
-            let sources = node_set(query, &edge_filter.source);
-            let targets = node_set(query, &edge_filter.target);
-            filter_nodes(query, &sources, &targets)
+            let sources = node_set(retained, &edge_filter.source);
+            let targets = node_set(retained, &edge_filter.target);
+            filter_nodes(retained, &sources, &targets)
         }
-        Err(_) => query.nodes().into_iter().map(|n| n.kind).collect(),
+        Err(_) => retained.nodes().into_iter().collect(),
     };
-    let edges = filter_edges(query, &nodes);
+    let edges = filter_edges(retained, &nodes);
 
     {
         // dump a .txt file with just the edges:
@@ -254,39 +239,51 @@ fn dump_graph(query: &DepGraphQuery) {
         // dump a .dot file in graphviz format:
         let dot_path = format!("{path}.dot");
         let mut v = Vec::new();
-        dot::render(&GraphvizDepGraph(nodes, edges), &mut v).unwrap();
+        dot::render(
+            &GraphvizDepGraph {
+                dep_graph: graph.clone(),
+                nodes: nodes.clone(),
+                edges: edges.into_iter().map(|(&a, &b)| (a, b)).clone().collect(),
+            },
+            &mut v,
+        )
+        .unwrap();
         fs::write(dot_path, v).unwrap();
     }
 }
 
 #[allow(missing_docs)]
-struct GraphvizDepGraph(FxIndexSet<DepKind>, Vec<(DepKind, DepKind)>);
+struct GraphvizDepGraph<'g> {
+    dep_graph: DepGraph,
+    nodes: FxIndexSet<&'g DepNode>,
+    edges: Vec<(DepNode, DepNode)>,
+}
 
-impl<'a> dot::GraphWalk<'a> for GraphvizDepGraph {
-    type Node = DepKind;
-    type Edge = (DepKind, DepKind);
-    fn nodes(&self) -> dot::Nodes<'_, DepKind> {
-        let nodes: Vec<_> = self.0.iter().cloned().collect();
+impl<'a> dot::GraphWalk<'a> for GraphvizDepGraph<'a> {
+    type Node = DepNode;
+    type Edge = (DepNode, DepNode);
+    fn nodes(&self) -> dot::Nodes<'_, DepNode> {
+        let nodes: Vec<_> = self.nodes.iter().cloned().map(|&a| a).collect();
         nodes.into()
     }
-    fn edges(&self) -> dot::Edges<'_, (DepKind, DepKind)> {
-        self.1[..].into()
+    fn edges(&self) -> dot::Edges<'_, (DepNode, DepNode)> {
+        self.edges[..].into()
     }
-    fn source(&self, edge: &(DepKind, DepKind)) -> DepKind {
+    fn source(&self, edge: &(DepNode, DepNode)) -> DepNode {
         edge.0
     }
-    fn target(&self, edge: &(DepKind, DepKind)) -> DepKind {
+    fn target(&self, edge: &(DepNode, DepNode)) -> DepNode {
         edge.1
     }
 }
 
-impl<'a> dot::Labeller<'a> for GraphvizDepGraph {
-    type Node = DepKind;
-    type Edge = (DepKind, DepKind);
+impl<'a> dot::Labeller<'a> for GraphvizDepGraph<'a> {
+    type Node = DepNode;
+    type Edge = (DepNode, DepNode);
     fn graph_id(&self) -> dot::Id<'_> {
         dot::Id::new("DependencyGraph").unwrap()
     }
-    fn node_id(&self, n: &DepKind) -> dot::Id<'_> {
+    fn node_id(&self, n: &DepNode) -> dot::Id<'_> {
         let s: String = format!("{n:?}")
             .chars()
             .map(|c| if c == '_' || c.is_alphanumeric() { c } else { '_' })
@@ -294,60 +291,77 @@ impl<'a> dot::Labeller<'a> for GraphvizDepGraph {
         debug!("n={:?} s={:?}", n, s);
         dot::Id::new(s).unwrap()
     }
-    fn node_label(&self, n: &DepKind) -> dot::LabelText<'_> {
-        dot::LabelText::label(format!("{n:?}"))
+    fn node_label(&self, n: &DepNode) -> dot::LabelText<'_> {
+        tls::with_opt(|opt_tcx| {
+            if let Some(tcx) = opt_tcx
+                && let Some(def_id) = n.extract_def_id(tcx)
+            {
+                dot::LabelText::label(format!("{:?} ({})", n.kind, tcx.def_path_debug_str(def_id)))
+            } else {
+                dot::LabelText::label(format!("{:?}", n.kind))
+            }
+        })
+    }
+
+    /// Maps `n` to a style that will be used in the rendered output.
+    fn node_style(&'a self, n: &DepNode) -> Style {
+        Style::Filled(match self.dep_graph.node_color(n) {
+            DepNodeColor::Green(_) => FillColor::Green,
+            DepNodeColor::Red => FillColor::Red,
+            DepNodeColor::Unknown => FillColor::Unspecified,
+        })
     }
 }
 
 // Given an optional filter like `"x,y,z"`, returns either `None` (no
 // filter) or the set of nodes whose labels contain all of those
 // substrings.
-fn node_set<'q>(
-    query: &'q DepGraphQuery,
+fn node_set<'g>(
+    graph: &'g RetainedDepGraph,
     filter: &DepNodeFilter,
-) -> Option<FxIndexSet<&'q DepNode>> {
+) -> Option<FxIndexSet<&'g DepNode>> {
     debug!("node_set(filter={:?})", filter);
 
     if filter.accepts_all() {
         return None;
     }
 
-    Some(query.nodes().into_iter().filter(|n| filter.test(n)).collect())
+    Some(graph.nodes().into_iter().filter(|n| filter.test(n)).collect())
 }
 
-fn filter_nodes<'q>(
-    query: &'q DepGraphQuery,
-    sources: &Option<FxIndexSet<&'q DepNode>>,
-    targets: &Option<FxIndexSet<&'q DepNode>>,
-) -> FxIndexSet<DepKind> {
+fn filter_nodes<'g>(
+    graph: &'g RetainedDepGraph,
+    sources: &Option<FxIndexSet<&'g DepNode>>,
+    targets: &Option<FxIndexSet<&'g DepNode>>,
+) -> FxIndexSet<&'g DepNode> {
     if let Some(sources) = sources {
         if let Some(targets) = targets {
-            walk_between(query, sources, targets)
+            walk_between(graph, sources, targets)
         } else {
-            walk_nodes(query, sources, OUTGOING)
+            walk_nodes(graph, sources, OUTGOING)
         }
     } else if let Some(targets) = targets {
-        walk_nodes(query, targets, INCOMING)
+        walk_nodes(graph, targets, INCOMING)
     } else {
-        query.nodes().into_iter().map(|n| n.kind).collect()
+        graph.nodes().into_iter().collect()
     }
 }
 
-fn walk_nodes<'q>(
-    query: &'q DepGraphQuery,
-    starts: &FxIndexSet<&'q DepNode>,
+fn walk_nodes<'g>(
+    graph: &'g RetainedDepGraph,
+    starts: &FxIndexSet<&'g DepNode>,
     direction: Direction,
-) -> FxIndexSet<DepKind> {
+) -> FxIndexSet<&'g DepNode> {
     let mut set = FxIndexSet::default();
     for &start in starts {
         debug!("walk_nodes: start={:?} outgoing?={:?}", start, direction == OUTGOING);
-        if set.insert(start.kind) {
-            let mut stack = vec![query.indices[start]];
+        if set.insert(start) {
+            let mut stack = vec![graph.indices[start]];
             while let Some(index) = stack.pop() {
-                for (_, edge) in query.graph.adjacent_edges(index, direction) {
+                for (_, edge) in graph.inner.adjacent_edges(index, direction) {
                     let neighbor_index = edge.source_or_target(direction);
-                    let neighbor = query.graph.node_data(neighbor_index);
-                    if set.insert(neighbor.kind) {
+                    let neighbor = graph.inner.node_data(neighbor_index);
+                    if set.insert(neighbor) {
                         stack.push(neighbor_index);
                     }
                 }
@@ -357,11 +371,11 @@ fn walk_nodes<'q>(
     set
 }
 
-fn walk_between<'q>(
-    query: &'q DepGraphQuery,
-    sources: &FxIndexSet<&'q DepNode>,
-    targets: &FxIndexSet<&'q DepNode>,
-) -> FxIndexSet<DepKind> {
+fn walk_between<'g>(
+    graph: &'g RetainedDepGraph,
+    sources: &FxIndexSet<&'g DepNode>,
+    targets: &FxIndexSet<&'g DepNode>,
+) -> FxIndexSet<&'g DepNode> {
     // This is a bit tricky. We want to include a node only if it is:
     // (a) reachable from a source and (b) will reach a target. And we
     // have to be careful about cycles etc. Luckily efficiency is not
@@ -375,27 +389,26 @@ fn walk_between<'q>(
         Excluded,
     }
 
-    let mut node_states = vec![State::Undecided; query.graph.len_nodes()];
+    let mut node_states = vec![State::Undecided; graph.inner.len_nodes()];
 
     for &target in targets {
-        node_states[query.indices[target].0] = State::Included;
+        node_states[graph.indices[target].0] = State::Included;
     }
 
-    for source in sources.iter().map(|&n| query.indices[n]) {
-        recurse(query, &mut node_states, source);
+    for source in sources.iter().map(|&n| graph.indices[n]) {
+        recurse(graph, &mut node_states, source);
     }
 
-    return query
+    return graph
         .nodes()
         .into_iter()
         .filter(|&n| {
-            let index = query.indices[n];
+            let index = graph.indices[n];
             node_states[index.0] == State::Included
         })
-        .map(|n| n.kind)
         .collect();
 
-    fn recurse(query: &DepGraphQuery, node_states: &mut [State], node: NodeIndex) -> bool {
+    fn recurse(graph: &RetainedDepGraph, node_states: &mut [State], node: NodeIndex) -> bool {
         match node_states[node.0] {
             // known to reach a target
             State::Included => return true,
@@ -411,8 +424,8 @@ fn walk_between<'q>(
 
         node_states[node.0] = State::Deciding;
 
-        for neighbor_index in query.graph.successor_nodes(node) {
-            if recurse(query, node_states, neighbor_index) {
+        for neighbor_index in graph.inner.successor_nodes(node) {
+            if recurse(graph, node_states, neighbor_index) {
                 node_states[node.0] = State::Included;
             }
         }
@@ -428,12 +441,14 @@ fn walk_between<'q>(
     }
 }
 
-fn filter_edges(query: &DepGraphQuery, nodes: &FxIndexSet<DepKind>) -> Vec<(DepKind, DepKind)> {
-    let uniq: FxIndexSet<_> = query
+fn filter_edges<'g>(
+    graph: &'g RetainedDepGraph,
+    nodes: &'g FxIndexSet<&'g DepNode>,
+) -> Vec<(&'g DepNode, &'g DepNode)> {
+    let uniq: FxIndexSet<_> = graph
         .edges()
         .into_iter()
-        .map(|(s, t)| (s.kind, t.kind))
-        .filter(|(source, target)| nodes.contains(source) && nodes.contains(target))
+        .filter(|&(&source, &target)| nodes.contains(&source) && nodes.contains(&target))
         .collect();
     uniq.into_iter().collect()
 }

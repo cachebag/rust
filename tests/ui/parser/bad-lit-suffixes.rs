@@ -33,15 +33,12 @@ fn f() {}
 
 #[must_use = "string"suffix]
 //~^ ERROR suffixes on string literals are invalid
-//~| ERROR malformed `must_use` attribute input
 fn g() {}
 
 #[link(name = "string"suffix)]
 //~^ ERROR suffixes on string literals are invalid
 extern "C" {}
 
-#[rustc_layout_scalar_valid_range_start(0suffix)]
-//~^ ERROR invalid suffix `suffix` for number literal
 struct S;
 
 impl S {

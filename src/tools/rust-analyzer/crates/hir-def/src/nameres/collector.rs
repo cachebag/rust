@@ -3,9 +3,9 @@
 //! `DefCollector::collect` contains the fixed-point iteration loop which
 //! resolves imports and expands macros.
 
-use std::{iter, mem};
+use std::{iter, mem, ops::Range};
 
-use base_db::{BuiltDependency, Crate, CrateOrigin, LangCrateOrigin};
+use base_db::{BuiltDependency, Crate, CrateOrigin, LangCrateOrigin, SourceDatabase};
 use cfg::{CfgAtom, CfgExpr, CfgOptions};
 use either::Either;
 use hir_expand::{
@@ -15,14 +15,14 @@ use hir_expand::{
     builtin::{BuiltinDeriveExpander, find_builtin_attr, find_builtin_derive, find_builtin_macro},
     mod_path::{ModPath, PathKind},
     name::{AsName, Name},
-    proc_macro::CustomProcMacroExpander,
+    proc_macro::{CustomProcMacroExpander, ProcMacros},
 };
 use intern::{Interned, Symbol, sym};
 use itertools::izip;
 use la_arena::Idx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use span::{Edition, FileAstId, SyntaxContext};
+use span::{Edition, FileAstId, ROOT_ERASED_FILE_AST_ID, SyntaxContext};
 use stdx::always;
 use syntax::ast;
 use triomphe::Arc;
@@ -33,12 +33,12 @@ use crate::{
     ImplLoc, Intern, ItemContainerId, Lookup, Macro2Id, Macro2Loc, MacroExpander, MacroId,
     MacroRulesId, MacroRulesLoc, MacroRulesLocFlags, ModuleDefId, ModuleId, ProcMacroId,
     ProcMacroLoc, StaticLoc, StructLoc, TraitLoc, TypeAliasLoc, UnionLoc, UnresolvedMacro, UseId,
-    UseLoc,
-    db::DefDatabase,
+    UseLoc, file_item_tree,
     item_scope::{GlobId, ImportId, ImportOrExternCrate, PerNsGlobImports},
     item_tree::{
-        self, Attrs, AttrsOrCfg, FieldsShape, ImportAlias, ImportKind, ItemTree, ItemTreeAstId,
-        Macro2, MacroCall, MacroRules, Mod, ModItemId, ModKind, TreeId,
+        self, Attrs, AttrsOrCfg, ImportAlias, ImportKind, ItemTree, ItemTreeAstId, Macro2,
+        MacroCall, MacroRules, Mod, ModItemId, ModItemKind, ModKind, StructValueNsCtor, TreeId,
+        Use,
     },
     macro_call_as_call_id,
     nameres::{
@@ -61,7 +61,7 @@ const GLOB_RECURSION_LIMIT: usize = 100;
 const FIXED_POINT_LIMIT: usize = 8192;
 
 pub(super) fn collect_defs(
-    db: &dyn DefDatabase,
+    db: &dyn SourceDatabase,
     def_map: DefMap,
     tree_id: TreeId,
     crate_local_def_map: Option<&LocalDefMap>,
@@ -78,10 +78,10 @@ pub(super) fn collect_defs(
         deps.insert(dep.as_name(), dep.clone());
     }
 
-    let proc_macros = if krate.is_proc_macro {
-        db.proc_macros_for_crate(def_map.krate)
+    let proc_macros = if krate.target_kind.is_proc_macro() {
+        ProcMacros::get_for_crate(db, def_map.krate)
             .and_then(|proc_macros| {
-                proc_macros.list(db.syntax_context(tree_id.file_id(), krate.edition))
+                proc_macros.list(tree_id.file_id().syntax_context(db, krate.edition))
             })
             .unwrap_or_default()
     } else {
@@ -105,7 +105,7 @@ pub(super) fn collect_defs(
         skip_attrs: Default::default(),
         prev_active_attrs: Default::default(),
         unresolved_extern_crates: Default::default(),
-        is_proc_macro: krate.is_proc_macro,
+        is_proc_macro: krate.target_kind.is_proc_macro(),
         deferred_builtin_derives: Default::default(),
     };
     if tree_id.is_block() {
@@ -158,14 +158,13 @@ struct Import {
 impl Import {
     fn from_use(
         tree: &ItemTree,
-        item: FileAstId<ast::Use>,
+        item: &Use,
         id: UseId,
         is_prelude: bool,
         mut cb: impl FnMut(Self),
     ) {
-        let it = &tree[item];
-        let visibility = &tree[it.visibility];
-        it.expand(|idx, path, kind, alias| {
+        let visibility = &tree[item.visibility];
+        item.expand(|idx, path, kind, alias| {
             cb(Self {
                 path,
                 alias,
@@ -187,7 +186,7 @@ struct ImportDirective {
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct MacroDirective<'db> {
     module_id: ModuleId,
-    depth: usize,
+    depth: u32,
     kind: MacroDirectiveKind<'db>,
     container: ItemContainerId,
 }
@@ -222,15 +221,16 @@ struct DeferredBuiltinDerive {
     call_id: MacroCallId,
     derive: BuiltinDeriveExpander,
     module_id: ModuleId,
-    depth: usize,
+    depth: u32,
     container: ItemContainerId,
     derive_attr_id: AttrId,
     derive_index: u32,
+    helpers_range: Range<usize>,
 }
 
 /// Walks the tree of module recursively
 struct DefCollector<'db> {
-    db: &'db dyn DefDatabase,
+    db: &'db dyn SourceDatabase,
     def_map: DefMap,
     local_def_map: LocalDefMap,
     /// Set only in case of blocks.
@@ -261,7 +261,7 @@ struct DefCollector<'db> {
     /// This also stores the attributes to skip when we resolve derive helpers and non-macro
     /// non-builtin attributes in general.
     // FIXME: There has to be a better way to do this
-    skip_attrs: FxHashMap<AstId<ast::Item>, AttrId>,
+    skip_attrs: FxHashMap<InFile<ModItemId>, AttrId>,
     /// When we expand attributes, we need to censor all previous active attributes
     /// on the same item. Therefore, this holds all active attributes that we already
     /// expanded.
@@ -278,10 +278,11 @@ impl<'db> DefCollector<'db> {
         let _p = tracing::info_span!("seed_with_top_level").entered();
 
         let file_id = self.def_map.krate.root_file_id(self.db);
-        let item_tree = self.db.file_item_tree(file_id.into());
+        let item_tree = file_item_tree(self.db, file_id.into(), self.def_map.krate);
         let attrs = match item_tree.top_level_attrs() {
-            AttrsOrCfg::Enabled { attrs } => attrs.as_ref(),
-            AttrsOrCfg::CfgDisabled(it) => it.1.as_ref(),
+            Some(AttrsOrCfg::Enabled { attrs }) => attrs.as_ref(),
+            None => Attrs::EMPTY,
+            Some(AttrsOrCfg::CfgDisabled(it)) => it.1.as_ref(),
         };
         let crate_data = Arc::get_mut(&mut self.def_map.data).unwrap();
 
@@ -315,7 +316,7 @@ impl<'db> DefCollector<'db> {
                                 _ => None,
                             },
                         );
-                    crate_data.unstable_features.extend(features);
+                    features.for_each(|feature| crate_data.unstable_features.enable(feature));
                 }
                 () if *attr_name == sym::register_tool => {
                     if let Some(ident) = attr.single_ident_value() {
@@ -368,7 +369,14 @@ impl<'db> DefCollector<'db> {
 
         self.inject_prelude();
 
-        if matches!(item_tree.top_level_attrs(), AttrsOrCfg::CfgDisabled(_)) {
+        if let Some(AttrsOrCfg::CfgDisabled(attrs)) = item_tree.top_level_attrs() {
+            let (cfg_expr, _) = &**attrs;
+            self.def_map.diagnostics.push(DefDiagnostic::unconfigured_code(
+                self.def_map.root,
+                InFile::new(file_id.into(), ROOT_ERASED_FILE_AST_ID),
+                cfg_expr.clone(),
+                self.cfg_options.clone(),
+            ));
             return;
         }
 
@@ -386,15 +394,20 @@ impl<'db> DefCollector<'db> {
     }
 
     fn seed_with_inner(&mut self, tree_id: TreeId) {
-        let item_tree = tree_id.item_tree(self.db);
-        let is_cfg_enabled = matches!(item_tree.top_level_attrs(), AttrsOrCfg::Enabled { .. });
+        let item_tree = tree_id.item_tree(self.db, self.def_map.krate);
+        let is_cfg_enabled =
+            matches!(item_tree.top_level_attrs(), Some(AttrsOrCfg::Enabled { .. }) | None);
         if is_cfg_enabled {
             self.inject_prelude();
 
             let module_id = self.def_map.root;
+            // A block `DefMap` is collected from scratch, but it may itself live inside a macro
+            // expansion. Continue that chain's budget instead of restarting it, or a macro
+            // expanding to an item that invokes the macro again never reaches the limit.
+            let macro_depth = tree_id.file_id().macro_expansion_depth(self.db);
             ModCollector {
                 def_collector: self,
-                macro_depth: 0,
+                macro_depth,
                 module_id,
                 tree_id,
                 item_tree,
@@ -491,7 +504,7 @@ impl<'db> DefCollector<'db> {
                         (*attr.path).clone(),
                     ));
 
-                    self.skip_attrs.insert(ast_id.ast_id.with_value(mod_item.ast_id()), *attr_id);
+                    self.skip_attrs.insert(ast_id.ast_id.with_value(*mod_item), *attr_id);
 
                     Some((idx, directive, *mod_item, *tree, *item_tree))
                 }
@@ -608,7 +621,7 @@ impl<'db> DefCollector<'db> {
         let (expander, kind) = match self.proc_macros.iter().find(|(n, _, _)| n == &def.name) {
             Some(_)
                 if kind == hir_expand::proc_macro::ProcMacroKind::Attr
-                    && !self.db.expand_proc_attr_macros() =>
+                    && !crate::ExpandProcAttrMacros::get(self.db).enabled(self.db) =>
             {
                 (CustomProcMacroExpander::disabled_proc_attr(), kind)
             }
@@ -633,6 +646,7 @@ impl<'db> DefCollector<'db> {
             crate_data.exported_derives.insert(proc_macro_id.into(), helpers);
         }
         crate_data.fn_proc_macro_mapping.insert(fn_id, proc_macro_id);
+        crate_data.fn_proc_macro_mapping_back.insert(proc_macro_id, fn_id);
     }
 
     /// Define a macro with `macro_rules`.
@@ -1018,8 +1032,13 @@ impl<'db> DefCollector<'db> {
                             .enum_variants(self.db)
                             .variants
                             .iter()
-                            .map(|&(variant, ref name, _)| {
-                                let res = PerNs::both(variant.into(), variant.into(), vis, None);
+                            .map(|(name, &(variant, shape))| {
+                                // We don't need to reduce the visibility, since enum variants and their fields do not have visibility on their own.
+                                let res = if shape.has_value_ns_ctor() {
+                                    PerNs::both(variant.into(), variant.into(), vis, None)
+                                } else {
+                                    PerNs::types(variant.into(), vis, None)
+                                };
                                 (Some(name.clone()), res)
                             })
                             .collect::<Vec<_>>();
@@ -1208,42 +1227,69 @@ impl<'db> DefCollector<'db> {
             // `ItemScope::push_res_with_import()`.
             if let Some(def) = defs.types
                 && let Some(prev_def) = prev_defs.types
-                && def.def == prev_def.def
-                && self.from_glob_import.contains_type(module_id, name.clone())
-                && def.vis != prev_def.vis
-                && def.vis.max(self.db, prev_def.vis, &self.def_map) == Some(def.vis)
             {
-                changed = true;
-                // This import is being handled here, don't pass it down to
-                // `ItemScope::push_res_with_import()`.
-                defs.types = None;
-                self.def_map.modules[module_id].scope.update_visibility_types(name, def.vis);
+                if def.def == prev_def.def
+                    && self.from_glob_import.contains_type(module_id, name.clone())
+                    && def.vis != prev_def.vis
+                    && def.vis.max(self.db, prev_def.vis, &self.def_map) == Some(def.vis)
+                {
+                    changed = true;
+                    // This import is being handled here, don't pass it down to
+                    // `ItemScope::push_res_with_import()`.
+                    defs.types = None;
+                    self.def_map.modules[module_id].scope.update_visibility_types(name, def.vis);
+                }
+                // When the source module's definition changed (e.g., due to an explicit import
+                // shadowing a glob), propagate the new definition to modules that glob-import from it.
+                // We check that the previous definition came from the same glob import to avoid
+                // incorrectly overwriting definitions from different glob sources.
+                //
+                // Note this is not a perfect fix, but it makes
+                // https://github.com/rust-lang/rust-analyzer/issues/19224 work for now until we
+                // implement a proper glob graph
+                else if def.def != prev_def.def && prev_def.import == def_import_type {
+                    changed = true;
+                    defs.types = None;
+                    self.def_map.modules[module_id].scope.update_def_types(name, def.def, def.vis);
+                }
             }
 
             if let Some(def) = defs.values
                 && let Some(prev_def) = prev_defs.values
-                && def.def == prev_def.def
-                && self.from_glob_import.contains_value(module_id, name.clone())
-                && def.vis != prev_def.vis
-                && def.vis.max(self.db, prev_def.vis, &self.def_map) == Some(def.vis)
             {
-                changed = true;
-                // See comment above.
-                defs.values = None;
-                self.def_map.modules[module_id].scope.update_visibility_values(name, def.vis);
+                if def.def == prev_def.def
+                    && self.from_glob_import.contains_value(module_id, name.clone())
+                    && def.vis != prev_def.vis
+                    && def.vis.max(self.db, prev_def.vis, &self.def_map) == Some(def.vis)
+                {
+                    changed = true;
+                    defs.values = None;
+                    self.def_map.modules[module_id].scope.update_visibility_values(name, def.vis);
+                } else if def.def != prev_def.def
+                    && prev_def.import.map(ImportOrExternCrate::from) == def_import_type
+                {
+                    changed = true;
+                    defs.values = None;
+                    self.def_map.modules[module_id].scope.update_def_values(name, def.def, def.vis);
+                }
             }
 
             if let Some(def) = defs.macros
                 && let Some(prev_def) = prev_defs.macros
-                && def.def == prev_def.def
-                && self.from_glob_import.contains_macro(module_id, name.clone())
-                && def.vis != prev_def.vis
-                && def.vis.max(self.db, prev_def.vis, &self.def_map) == Some(def.vis)
             {
-                changed = true;
-                // See comment above.
-                defs.macros = None;
-                self.def_map.modules[module_id].scope.update_visibility_macros(name, def.vis);
+                if def.def == prev_def.def
+                    && self.from_glob_import.contains_macro(module_id, name.clone())
+                    && def.vis != prev_def.vis
+                    && def.vis.max(self.db, prev_def.vis, &self.def_map) == Some(def.vis)
+                {
+                    changed = true;
+                    defs.macros = None;
+                    self.def_map.modules[module_id].scope.update_visibility_macros(name, def.vis);
+                } else if def.def != prev_def.def && prev_def.import == def_import_type {
+                    changed = true;
+                    defs.macros = None;
+                    self.def_map.modules[module_id].scope.update_def_macros(name, def.def, def.vis);
+                }
             }
         }
 
@@ -1300,7 +1346,7 @@ impl<'db> DefCollector<'db> {
                     BuiltinShadowMode::Module,
                     Some(subns),
                 );
-                resolved_res.resolved_def.take_macros().map(|it| (it, self.db.macro_def(it)))
+                resolved_res.resolved_def.take_macros().map(|it| (it, it.definition(self.db)))
             };
             let resolver_def_id = |path: &_| resolver(&self.def_map, path).map(|(_, it)| it);
 
@@ -1313,6 +1359,8 @@ impl<'db> DefCollector<'db> {
                         *call_site,
                         *expand_to,
                         self.def_map.krate,
+                        directive.depth,
+                        self.def_map.recursion_limit(),
                         resolver_def_id,
                         &mut |ptr, call_id| {
                             eager_callback_buffer.push((directive.module_id, ptr, call_id));
@@ -1349,12 +1397,13 @@ impl<'db> DefCollector<'db> {
                         self.def_map.krate,
                         |path| resolver(&self.def_map, path),
                         *derive_macro_id,
+                        directive.depth,
                     );
 
                     if let Ok((macro_id, def_id, call_id)) = id {
                         self.def_map.modules[directive.module_id].scope.set_derive_macro_invoc(
                             ast_id.ast_id,
-                            call_id,
+                            Either::Left(call_id),
                             *derive_attr,
                             *derive_pos,
                         );
@@ -1369,7 +1418,7 @@ impl<'db> DefCollector<'db> {
                                     .extend(izip!(
                                         helpers.iter().cloned(),
                                         iter::repeat(macro_id),
-                                        iter::repeat(call_id),
+                                        iter::repeat(Either::Left(call_id)),
                                     ));
                             }
                         }
@@ -1394,9 +1443,7 @@ impl<'db> DefCollector<'db> {
                     let mut recollect_without = |collector: &mut Self| {
                         // Remove the original directive since we resolved it.
                         let mod_dir = collector.mod_dirs[&directive.module_id].clone();
-                        collector
-                            .skip_attrs
-                            .insert(InFile::new(file_id, mod_item.ast_id()), *attr_id);
+                        collector.skip_attrs.insert(InFile::new(file_id, *mod_item), *attr_id);
 
                         ModCollector {
                             def_collector: collector,
@@ -1454,6 +1501,7 @@ impl<'db> DefCollector<'db> {
                             AttrMacroAttrIds::from_many(active_attrs),
                             self.def_map.krate,
                             def,
+                            directive.depth,
                         )
                     };
                     if matches!(def,
@@ -1464,10 +1512,10 @@ impl<'db> DefCollector<'db> {
                         // normal (as that would just be an identity expansion with extra output)
                         // Instead we treat derive attributes special and apply them separately.
 
-                        let ast_adt_id: FileAstId<ast::Adt> = match *mod_item {
-                            ModItemId::Struct(ast_id) => ast_id.upcast(),
-                            ModItemId::Union(ast_id) => ast_id.upcast(),
-                            ModItemId::Enum(ast_id) => ast_id.upcast(),
+                        let ast_adt_id: FileAstId<ast::Adt> = match item_tree.index(*mod_item) {
+                            ModItemKind::Struct(ast_id, _) => ast_id.upcast(),
+                            ModItemKind::Union(ast_id, _) => ast_id.upcast(),
+                            ModItemKind::Enum(ast_id, _) => ast_id.upcast(),
                             _ => {
                                 let diag = DefDiagnostic::invalid_derive_target(
                                     directive.module_id,
@@ -1492,6 +1540,8 @@ impl<'db> DefCollector<'db> {
                                         Interned::new(path),
                                     );
 
+                                    derive_call_ids.push(None);
+
                                     // Try to resolve the derive immediately. If we succeed, we can also use the fast path
                                     // for builtin derives. If not, we cannot use it, as it can cause the ADT to become
                                     // interned while the derive is still unresolved, which will cause it to get forgotten.
@@ -1504,34 +1554,57 @@ impl<'db> DefCollector<'db> {
                                         self.def_map.krate,
                                         |path| resolver(&self.def_map, path),
                                         call_id,
+                                        directive.depth,
                                     );
 
+                                    let ast_id_without_path = ast_id.ast_id;
+                                    let directive = MacroDirective {
+                                        module_id: directive.module_id,
+                                        depth: directive.depth + 1,
+                                        kind: MacroDirectiveKind::Derive {
+                                            ast_id,
+                                            derive_attr: *attr_id,
+                                            derive_pos: idx,
+                                            ctxt: call_site.ctx,
+                                            derive_macro_id: call_id,
+                                        },
+                                        container: directive.container,
+                                    };
+
                                     if let Ok((macro_id, def_id, call_id)) = id {
-                                        derive_call_ids.push(Some(call_id));
+                                        let (mut helpers_start, mut helpers_end) = (0, 0);
                                         // Record its helper attributes.
                                         if def_id.krate != self.def_map.krate {
                                             let def_map = crate_def_map(self.db, def_id.krate);
                                             if let Some(helpers) =
                                                 def_map.data.exported_derives.get(&macro_id)
                                             {
-                                                self.def_map
+                                                let derive_helpers = self
+                                                    .def_map
                                                     .derive_helpers_in_scope
-                                                    .entry(ast_id.ast_id.map(|it| it.upcast()))
-                                                    .or_default()
-                                                    .extend(izip!(
-                                                        helpers.iter().cloned(),
-                                                        iter::repeat(macro_id),
-                                                        iter::repeat(call_id),
-                                                    ));
+                                                    .entry(
+                                                        ast_id_without_path.map(|it| it.upcast()),
+                                                    )
+                                                    .or_default();
+                                                helpers_start = derive_helpers.len();
+                                                derive_helpers.extend(izip!(
+                                                    helpers.iter().cloned(),
+                                                    iter::repeat(macro_id),
+                                                    iter::repeat(Either::Left(call_id)),
+                                                ));
+                                                helpers_end = derive_helpers.len();
                                             }
                                         }
 
                                         if super::enable_builtin_derive_fast_path()
                                             && let MacroDefKind::BuiltInDerive(_, builtin_derive) =
                                                 def_id.kind
+                                            && crate::builtin_derive::has_builtin_derive_impl(
+                                                builtin_derive,
+                                            )
                                         {
                                             self.deferred_builtin_derives
-                                                .entry(ast_id.ast_id.upcast())
+                                                .entry(ast_id_without_path.upcast())
                                                 .or_default()
                                                 .push(DeferredBuiltinDerive {
                                                     call_id,
@@ -1541,24 +1614,15 @@ impl<'db> DefCollector<'db> {
                                                     depth: directive.depth,
                                                     derive_attr_id: *attr_id,
                                                     derive_index: idx as u32,
+                                                    helpers_range: helpers_start..helpers_end,
                                                 });
                                         } else {
-                                            push_resolved(&mut resolved, directive, call_id);
+                                            push_resolved(&mut resolved, &directive, call_id);
+                                            *derive_call_ids.last_mut().unwrap() =
+                                                Some(Either::Left(call_id));
                                         }
                                     } else {
-                                        derive_call_ids.push(None);
-                                        self.unresolved_macros.push(MacroDirective {
-                                            module_id: directive.module_id,
-                                            depth: directive.depth + 1,
-                                            kind: MacroDirectiveKind::Derive {
-                                                ast_id,
-                                                derive_attr: *attr_id,
-                                                derive_pos: idx,
-                                                ctxt: call_site.ctx,
-                                                derive_macro_id: call_id,
-                                            },
-                                            container: directive.container,
-                                        });
+                                        self.unresolved_macros.push(directive);
                                     }
                                 }
 
@@ -1656,18 +1720,18 @@ impl<'db> DefCollector<'db> {
         &mut self,
         module_id: ModuleId,
         macro_call_id: MacroCallId,
-        depth: usize,
+        depth: u32,
         container: ItemContainerId,
         attr_macro_item: Option<AstId<ast::Item>>,
     ) {
-        if depth > self.def_map.recursion_limit() as usize {
+        if depth > self.def_map.recursion_limit() {
             cov_mark::hit!(macro_expansion_overflow);
             tracing::warn!("macro expansion is too deep");
             return;
         }
         let file_id = macro_call_id.into();
 
-        let item_tree = self.db.file_item_tree(file_id);
+        let item_tree = file_item_tree(self.db, file_id, self.def_map.krate);
 
         // Derive helpers that are in scope for an item are also in scope for attribute macro expansions
         // of that item (but not derive or fn like macros).
@@ -1691,7 +1755,7 @@ impl<'db> DefCollector<'db> {
             for item in item_tree.top_level_items() {
                 self.def_map
                     .derive_helpers_in_scope
-                    .entry(InFile::new(file_id, item.ast_id()))
+                    .entry(InFile::new(file_id, item.ast_id(item_tree)))
                     .or_default()
                     .extend(derive_helpers.iter().cloned());
             }
@@ -1729,6 +1793,8 @@ impl<'db> DefCollector<'db> {
                         *call_site,
                         *expand_to,
                         self.def_map.krate,
+                        directive.depth,
+                        self.def_map.recursion_limit(),
                         |path| {
                             let resolved_res = self.def_map.resolve_path_fp_with_macro(
                                 self.crate_local_def_map.unwrap_or(&self.local_def_map),
@@ -1739,7 +1805,7 @@ impl<'db> DefCollector<'db> {
                                 BuiltinShadowMode::Module,
                                 Some(MacroSubNs::Bang),
                             );
-                            resolved_res.resolved_def.take_macros().map(|it| self.db.macro_def(it))
+                            resolved_res.resolved_def.take_macros().map(|it| it.definition(self.db))
                         },
                         &mut |_, _| (),
                     );
@@ -1817,7 +1883,7 @@ impl<'db> DefCollector<'db> {
 /// Walks a single module, populating defs, imports and macros
 struct ModCollector<'a, 'db> {
     def_collector: &'a mut DefCollector<'db>,
-    macro_depth: usize,
+    macro_depth: u32,
     module_id: ModuleId,
     tree_id: TreeId,
     item_tree: &'db ItemTree,
@@ -1830,7 +1896,6 @@ impl ModCollector<'_, '_> {
     }
 
     fn collect(&mut self, items: &[ModItemId], container: ItemContainerId) {
-        let krate = self.def_collector.def_map.krate;
         let is_crate_root = self.module_id == self.def_collector.def_map.root
             && self.def_collector.def_map.block.is_none();
 
@@ -1838,18 +1903,6 @@ impl ModCollector<'_, '_> {
         // for macros.
         self.def_collector.mod_dirs.insert(self.module_id, self.mod_dir.clone());
 
-        // Prelude module is always considered to be `#[macro_use]`.
-        if let Some((prelude_module, _use)) = self.def_collector.def_map.prelude {
-            // Don't insert macros from the prelude into blocks, as they can be shadowed by other macros.
-            if is_crate_root && prelude_module.krate(self.def_collector.db) != krate {
-                cov_mark::hit!(prelude_is_macro_use);
-                self.def_collector.import_macros_from_extern_crate(
-                    prelude_module.krate(self.def_collector.db),
-                    None,
-                    None,
-                );
-            }
-        }
         let db = self.def_collector.db;
         let module_id = self.module_id;
         let consider_deferred_derives =
@@ -1858,9 +1911,8 @@ impl ModCollector<'_, '_> {
              ast_id: FileAstId<ast::Adt>,
              id: AdtId,
              def_map: &mut DefMap| {
-                let Some(deferred_derives) =
-                    deferred_derives.remove(&InFile::new(file_id, ast_id.upcast()))
-                else {
+                let ast_id = InFile::new(file_id, ast_id.upcast());
+                let Some(deferred_derives) = deferred_derives.remove(&ast_id.upcast()) else {
                     return;
                 };
                 let module = &mut def_map.modules[module_id];
@@ -1876,15 +1928,31 @@ impl ModCollector<'_, '_> {
                             },
                         );
                         module.scope.define_builtin_derive_impl(impl_id);
+                        module.scope.set_derive_macro_invoc(
+                            ast_id,
+                            Either::Right(impl_id),
+                            deferred_derive.derive_attr_id,
+                            deferred_derive.derive_index as usize,
+                        );
+                        // Change its helper attributes to the new id.
+                        if let Some(derive_helpers) =
+                            def_map.derive_helpers_in_scope.get_mut(&ast_id.map(|it| it.upcast()))
+                        {
+                            for (_, _, call_id) in
+                                &mut derive_helpers[deferred_derive.helpers_range.clone()]
+                            {
+                                *call_id = Either::Right(impl_id);
+                            }
+                        }
                     });
                 }
             };
         let update_def =
-            |def_collector: &mut DefCollector<'_>, id, name: &Name, vis, has_constructor| {
+            |def_collector: &mut DefCollector<'_>, id, name: &Name, vis, value_ns_ctor_vis| {
                 def_collector.def_map.modules[module_id].scope.declare(id);
                 def_collector.update(
                     module_id,
-                    &[(Some(name.clone()), PerNs::from_def(id, vis, has_constructor, None))],
+                    &[(Some(name.clone()), PerNs::from_def(id, vis, value_ns_ctor_vis, None))],
                     vis,
                     None,
                 )
@@ -1895,18 +1963,20 @@ impl ModCollector<'_, '_> {
                 .unwrap_or(Visibility::Public)
         };
 
-        let mut process_mod_item = |item: ModItemId| {
-            let attrs = match self.item_tree.attrs(item.ast_id()) {
+        let item_tree = self.item_tree;
+
+        let mut process_mod_item = |item_id: ModItemId| {
+            let attrs = match self.item_tree.attrs(item_id) {
                 Some(AttrsOrCfg::Enabled { attrs }) => attrs.as_ref(),
                 None => Attrs::EMPTY,
                 Some(AttrsOrCfg::CfgDisabled(cfg)) => {
-                    let ast_id = item.ast_id().erase();
+                    let ast_id = item_id.ast_id(self.item_tree).erase();
                     self.emit_unconfigured_diagnostic(InFile::new(self.file_id(), ast_id), &cfg.0);
                     return;
                 }
             };
 
-            if let Err(()) = self.resolve_attributes(attrs, item, container) {
+            if let Err(()) = self.resolve_attributes(attrs, item_id, container) {
                 // Do not process the item. It has at least one non-builtin attribute, so the
                 // fixed-point algorithm is required to resolve the rest of them.
                 return;
@@ -1916,16 +1986,14 @@ impl ModCollector<'_, '_> {
             let local_def_map =
                 self.def_collector.crate_local_def_map.unwrap_or(&self.def_collector.local_def_map);
 
-            match item {
-                ModItemId::Mod(m) => self.collect_module(m, attrs),
-                ModItemId::Use(item_tree_id) => {
-                    let id = UseLoc {
-                        container: module_id,
-                        id: InFile::new(self.file_id(), item_tree_id),
-                    }
-                    .intern(db);
+            match self.item_tree.index(item_id) {
+                ModItemKind::Mod(ast_id, module) => self.collect_module(ast_id, module, attrs),
+                ModItemKind::Use(ast_id, use_) => {
+                    let id =
+                        UseLoc { container: module_id, id: InFile::new(self.file_id(), ast_id) }
+                            .intern(db);
                     let is_prelude = attrs.by_key(sym::prelude_import).exists();
-                    Import::from_use(self.item_tree, item_tree_id, id, is_prelude, |import| {
+                    Import::from_use(self.item_tree, use_, id, is_prelude, |import| {
                         self.def_collector.unresolved_imports.push(ImportDirective {
                             module_id: self.module_id,
                             import,
@@ -1933,13 +2001,12 @@ impl ModCollector<'_, '_> {
                         });
                     })
                 }
-                ModItemId::ExternCrate(item_tree_id) => {
-                    let item_tree::ExternCrate { name, visibility, alias } =
-                        &self.item_tree[item_tree_id];
+                ModItemKind::ExternCrate(ast_id, item) => {
+                    let item_tree::ExternCrate { name, visibility, alias } = item;
 
                     let id = ExternCrateLoc {
                         container: module_id,
-                        id: InFile::new(self.tree_id.file_id(), item_tree_id),
+                        id: InFile::new(self.tree_id.file_id(), ast_id),
                     }
                     .intern(db);
                     def_map.modules[self.module_id].scope.define_extern_crate_decl(id);
@@ -2002,43 +2069,47 @@ impl ModCollector<'_, '_> {
                         self.def_collector.def_map.diagnostics.push(
                             DefDiagnostic::unresolved_extern_crate(
                                 module_id,
-                                InFile::new(self.file_id(), item_tree_id),
+                                InFile::new(self.file_id(), ast_id),
                             ),
                         );
                     }
                 }
-                ModItemId::ExternBlock(block) => {
+                ModItemKind::ExternBlock(ast_id, block) => {
                     let extern_block_id = ExternBlockLoc {
                         container: module_id,
-                        id: InFile::new(self.file_id(), block),
+                        id: InFile::new(self.file_id(), ast_id),
                     }
                     .intern(db);
                     self.def_collector.def_map.modules[self.module_id]
                         .scope
                         .define_extern_block(extern_block_id);
-                    self.collect(
-                        &self.item_tree[block].children,
-                        ItemContainerId::ExternBlockId(extern_block_id),
-                    )
+                    self.collect(&block.children, ItemContainerId::ExternBlockId(extern_block_id))
                 }
-                ModItemId::MacroCall(mac) => self.collect_macro_call(mac, container),
-                ModItemId::MacroRules(id) => self.collect_macro_rules(id, module_id),
-                ModItemId::Macro2(id) => self.collect_macro_def(id, module_id),
-                ModItemId::Impl(imp) => {
+                ModItemKind::MacroCall(ast_id, mac) => {
+                    self.collect_macro_call(ast_id, mac, container)
+                }
+                ModItemKind::MacroRules(ast_id, mac) => {
+                    self.collect_macro_rules(attrs, ast_id, mac, module_id)
+                }
+                ModItemKind::Macro2(ast_id, mac) => {
+                    self.collect_macro_def(attrs, ast_id, mac, module_id)
+                }
+                ModItemKind::Impl(ast_id, imp) => {
                     let impl_id =
-                        ImplLoc { container: module_id, id: InFile::new(self.file_id(), imp) }
+                        ImplLoc { container: module_id, id: InFile::new(self.file_id(), ast_id) }
                             .intern(db);
                     self.def_collector.def_map.modules[self.module_id]
                         .scope
-                        .define_impl(impl_id, self.item_tree[imp].is_trait_impl)
+                        .define_impl(impl_id, imp.is_trait_impl)
                 }
-                ModItemId::Function(id) => {
-                    let it = &self.item_tree[id];
+                ModItemKind::Function(ast_id, it) => {
                     let fn_id =
-                        FunctionLoc { container, id: InFile::new(self.tree_id.file_id(), id) }
+                        FunctionLoc { container, id: InFile::new(self.tree_id.file_id(), ast_id) }
                             .intern(db);
 
                     let vis = resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
+
+                    update_def(self.def_collector, fn_id.into(), &it.name, vis, None);
 
                     if self.def_collector.def_map.block.is_none()
                         && self.def_collector.is_proc_macro
@@ -2047,26 +2118,39 @@ impl ModCollector<'_, '_> {
                     {
                         self.def_collector.export_proc_macro(
                             proc_macro,
-                            InFile::new(self.file_id(), id),
+                            InFile::new(self.file_id(), ast_id),
                             fn_id,
                         );
+
+                        // A proc macro is implemented as a function, but it's treated as a macro, not a function.
+                        // You cannot call it like a function, for example, except in its defining crate.
+                        // So we keep the function definition, but remove it from the scope, leaving only the macro.
+                        self.def_collector.def_map[module_id]
+                            .scope
+                            .remove_from_value_ns(&it.name, fn_id.into());
                     }
-
-                    update_def(self.def_collector, fn_id.into(), &it.name, vis, false);
                 }
-                ModItemId::Struct(id) => {
-                    let it = &self.item_tree[id];
-
+                ModItemKind::Struct(ast_id, it) => {
                     let vis = resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
+                    let value_ns_ctor_vis = match &it.value_ns_ctor {
+                        StructValueNsCtor::NoValueNsCtor => None,
+                        StructValueNsCtor::ValueNsCtorWithVis(vis) => {
+                            Some(resolve_vis(def_map, local_def_map, &self.item_tree[*vis]))
+                        }
+                        StructValueNsCtor::ValueNsCtorWithMinVis(multiple) => multiple
+                            .iter()
+                            .map(|&vis| resolve_vis(def_map, local_def_map, &self.item_tree[vis]))
+                            .fold(None, |a: Option<Visibility>, b| a?.min(db, b, def_map)),
+                    };
                     let interned = StructLoc {
                         container: module_id,
-                        id: InFile::new(self.tree_id.file_id(), id),
+                        id: InFile::new(self.tree_id.file_id(), ast_id),
                     }
                     .intern(db);
                     consider_deferred_derives(
                         self.tree_id.file_id(),
                         &mut self.def_collector.deferred_builtin_derives,
-                        id.upcast(),
+                        ast_id.upcast(),
                         interned.into(),
                         def_map,
                     );
@@ -2075,56 +2159,52 @@ impl ModCollector<'_, '_> {
                         interned.into(),
                         &it.name,
                         vis,
-                        !matches!(it.shape, FieldsShape::Record),
+                        value_ns_ctor_vis,
                     );
                 }
-                ModItemId::Union(id) => {
-                    let it = &self.item_tree[id];
-
+                ModItemKind::Union(ast_id, it) => {
                     let vis = resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
                     let interned = UnionLoc {
                         container: module_id,
-                        id: InFile::new(self.tree_id.file_id(), id),
+                        id: InFile::new(self.tree_id.file_id(), ast_id),
                     }
                     .intern(db);
                     consider_deferred_derives(
                         self.tree_id.file_id(),
                         &mut self.def_collector.deferred_builtin_derives,
-                        id.upcast(),
+                        ast_id.upcast(),
                         interned.into(),
                         def_map,
                     );
-                    update_def(self.def_collector, interned.into(), &it.name, vis, false);
+                    update_def(self.def_collector, interned.into(), &it.name, vis, None);
                 }
-                ModItemId::Enum(id) => {
-                    let it = &self.item_tree[id];
+                ModItemKind::Enum(ast_id, it) => {
                     let enum_ = EnumLoc {
                         container: module_id,
-                        id: InFile::new(self.tree_id.file_id(), id),
+                        id: InFile::new(self.tree_id.file_id(), ast_id),
                     }
                     .intern(db);
 
                     consider_deferred_derives(
                         self.tree_id.file_id(),
                         &mut self.def_collector.deferred_builtin_derives,
-                        id.upcast(),
+                        ast_id.upcast(),
                         enum_.into(),
                         def_map,
                     );
                     let vis = resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
-                    update_def(self.def_collector, enum_.into(), &it.name, vis, false);
+                    update_def(self.def_collector, enum_.into(), &it.name, vis, None);
                 }
-                ModItemId::Const(id) => {
-                    let it = &self.item_tree[id];
+                ModItemKind::Const(ast_id, it) => {
                     let const_id =
-                        ConstLoc { container, id: InFile::new(self.tree_id.file_id(), id) }
+                        ConstLoc { container, id: InFile::new(self.tree_id.file_id(), ast_id) }
                             .intern(db);
 
                     match &it.name {
                         Some(name) => {
                             let vis =
                                 resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
-                            update_def(self.def_collector, const_id.into(), name, vis, false);
+                            update_def(self.def_collector, const_id.into(), name, vis, None);
                         }
                         None => {
                             // const _: T = ...;
@@ -2134,46 +2214,40 @@ impl ModCollector<'_, '_> {
                         }
                     }
                 }
-                ModItemId::Static(id) => {
-                    let it = &self.item_tree[id];
-
+                ModItemKind::Static(ast_id, it) => {
                     let vis = resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
                     update_def(
                         self.def_collector,
-                        StaticLoc { container, id: InFile::new(self.file_id(), id) }
+                        StaticLoc { container, id: InFile::new(self.file_id(), ast_id) }
                             .intern(db)
                             .into(),
                         &it.name,
                         vis,
-                        false,
+                        None,
                     );
                 }
-                ModItemId::Trait(id) => {
-                    let it = &self.item_tree[id];
-
+                ModItemKind::Trait(ast_id, it) => {
                     let vis = resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
                     update_def(
                         self.def_collector,
-                        TraitLoc { container: module_id, id: InFile::new(self.file_id(), id) }
+                        TraitLoc { container: module_id, id: InFile::new(self.file_id(), ast_id) }
                             .intern(db)
                             .into(),
                         &it.name,
                         vis,
-                        false,
+                        None,
                     );
                 }
-                ModItemId::TypeAlias(id) => {
-                    let it = &self.item_tree[id];
-
+                ModItemKind::TypeAlias(ast_id, it) => {
                     let vis = resolve_vis(def_map, local_def_map, &self.item_tree[it.visibility]);
                     update_def(
                         self.def_collector,
-                        TypeAliasLoc { container, id: InFile::new(self.file_id(), id) }
+                        TypeAliasLoc { container, id: InFile::new(self.file_id(), ast_id) }
                             .intern(db)
                             .into(),
                         &it.name,
                         vis,
-                        false,
+                        None,
                     );
                 }
             }
@@ -2185,12 +2259,12 @@ impl ModCollector<'_, '_> {
         if is_crate_root {
             items
                 .iter()
-                .filter(|it| matches!(it, ModItemId::ExternCrate(..)))
+                .filter(move |&&it| matches!(item_tree.index(it), ModItemKind::ExternCrate(..)))
                 .copied()
                 .for_each(&mut process_mod_item);
             items
                 .iter()
-                .filter(|it| !matches!(it, ModItemId::ExternCrate(..)))
+                .filter(move |&&it| !matches!(item_tree.index(it), ModItemKind::ExternCrate(..)))
                 .copied()
                 .for_each(process_mod_item);
         } else {
@@ -2231,10 +2305,14 @@ impl ModCollector<'_, '_> {
         );
     }
 
-    fn collect_module(&mut self, module_ast_id: ItemTreeAstId<Mod>, attrs: Attrs<'_>) {
+    fn collect_module(
+        &mut self,
+        module_ast_id: ItemTreeAstId<Mod>,
+        module: &Mod,
+        attrs: Attrs<'_>,
+    ) {
         let path_attr = attrs.by_key(sym::path).string_value_unescape();
         let is_macro_use = attrs.by_key(sym::macro_use).exists();
-        let module = &self.item_tree[module_ast_id];
         match &module.kind {
             // inline module, just recurse
             ModKind::Inline { items } => {
@@ -2272,18 +2350,19 @@ impl ModCollector<'_, '_> {
                     self.file_id(),
                     &module.name,
                     path_attr.as_deref(),
-                    self.def_collector.def_map.krate,
                 ) {
                     Ok((file_id, is_mod_rs, mod_dir)) => {
-                        let item_tree = db.file_item_tree(file_id.into());
-                        match item_tree.top_level_attrs() {
-                            AttrsOrCfg::CfgDisabled(cfg) => {
+                        let item_tree =
+                            file_item_tree(db, file_id.into(), self.def_collector.def_map.krate);
+                        let top_level_attrs = item_tree.top_level_attrs();
+                        match top_level_attrs {
+                            Some(AttrsOrCfg::CfgDisabled(cfg)) => {
                                 self.emit_unconfigured_diagnostic(
                                     InFile::new(self.file_id(), module_ast_id.erase()),
                                     &cfg.0,
                                 );
                             }
-                            AttrsOrCfg::Enabled { attrs } => {
+                            Some(AttrsOrCfg::Enabled { .. }) | None => {
                                 let module_id = self.push_child_module(
                                     module.name.clone(),
                                     ast_id.value,
@@ -2299,8 +2378,8 @@ impl ModCollector<'_, '_> {
                                     mod_dir,
                                 }
                                 .collect_in_top_module(item_tree.top_level_items());
-                                let is_macro_use =
-                                    is_macro_use || attrs.as_ref().by_key(sym::macro_use).exists();
+                                let is_macro_use = is_macro_use
+                                    || matches!(top_level_attrs, Some(AttrsOrCfg::Enabled { attrs }) if attrs.as_ref().by_key(sym::macro_use).exists());
                                 if is_macro_use {
                                     self.import_all_legacy_macros(module_id);
                                 }
@@ -2358,6 +2437,8 @@ impl ModCollector<'_, '_> {
                 self.def_collector.db,
                 self.def_collector.def_map.krate,
                 self.def_collector.def_map.block_id(),
+                Some(self.module_id),
+                name.clone(),
             )
             .to_static()
         };
@@ -2377,7 +2458,7 @@ impl ModCollector<'_, '_> {
         def_map.modules[self.module_id].scope.declare(def);
         self.def_collector.update(
             self.module_id,
-            &[(Some(name), PerNs::from_def(def, vis, false, None))],
+            &[(Some(name), PerNs::from_def(def, vis, None, None))],
             vis,
             None,
         );
@@ -2397,11 +2478,8 @@ impl ModCollector<'_, '_> {
         mod_item: ModItemId,
         container: ItemContainerId,
     ) -> Result<(), ()> {
-        let ignore_up_to = self
-            .def_collector
-            .skip_attrs
-            .get(&InFile::new(self.file_id(), mod_item.ast_id()))
-            .copied();
+        let ignore_up_to =
+            self.def_collector.skip_attrs.get(&InFile::new(self.file_id(), mod_item)).copied();
         for (attr_id, attr) in attrs.iter_after(ignore_up_to) {
             if self.def_collector.def_map.is_builtin_or_registered_attr(&attr.path) {
                 continue;
@@ -2411,7 +2489,11 @@ impl ModCollector<'_, '_> {
                 attr.path.display(self.def_collector.db, Edition::LATEST)
             );
 
-            let ast_id = AstIdWithPath::new(self.file_id(), mod_item.ast_id(), attr.path.clone());
+            let ast_id = AstIdWithPath::new(
+                self.file_id(),
+                mod_item.ast_id(self.item_tree),
+                attr.path.clone(),
+            );
             self.def_collector.unresolved_macros.push(MacroDirective {
                 module_id: self.module_id,
                 depth: self.macro_depth + 1,
@@ -2432,16 +2514,14 @@ impl ModCollector<'_, '_> {
         Ok(())
     }
 
-    fn collect_macro_rules(&mut self, ast_id: ItemTreeAstId<MacroRules>, module: ModuleId) {
+    fn collect_macro_rules(
+        &mut self,
+        attrs: Attrs<'_>,
+        ast_id: ItemTreeAstId<MacroRules>,
+        mac: &MacroRules,
+        module: ModuleId,
+    ) {
         let krate = self.def_collector.def_map.krate;
-        let mac = &self.item_tree[ast_id];
-        let attrs = match self.item_tree.attrs(ast_id.upcast()) {
-            Some(AttrsOrCfg::Enabled { attrs }) => attrs.as_ref(),
-            None => Attrs::EMPTY,
-            Some(AttrsOrCfg::CfgDisabled(_)) => {
-                unreachable!("we only get here if the macro is not cfg'ed out")
-            }
-        };
         let f_ast_id = InFile::new(self.file_id(), ast_id.upcast());
 
         let export_attr = || attrs.by_key(sym::macro_export);
@@ -2459,12 +2539,8 @@ impl ModCollector<'_, '_> {
         // Case 1: builtin macros
         let expander = if attrs.by_key(sym::rustc_builtin_macro).exists() {
             // `#[rustc_builtin_macro = "builtin_name"]` overrides the `macro_rules!` name.
-            let name;
             let name = match attrs.by_key(sym::rustc_builtin_macro).string_value_with_span() {
-                Some((it, span)) => {
-                    name = Name::new_symbol(Symbol::intern(it), span.ctx);
-                    &name
-                }
+                Some((it, span)) => &Name::new_symbol(Symbol::intern(it), span.ctx),
                 None => {
                     let explicit_name =
                         attrs.by_key(sym::rustc_builtin_macro).tt_values().next().and_then(|tt| {
@@ -2474,10 +2550,7 @@ impl ModCollector<'_, '_> {
                             }
                         });
                     match explicit_name {
-                        Some(ident) => {
-                            name = ident.as_name();
-                            &name
-                        }
+                        Some(ident) => &ident.as_name(),
                         None => &mac.name,
                     }
                 }
@@ -2490,13 +2563,13 @@ impl ModCollector<'_, '_> {
                         .def_map
                         .diagnostics
                         .push(DefDiagnostic::unimplemented_builtin_macro(self.module_id, f_ast_id));
-                    return;
+                    MacroExpander::UnimplementedBuiltIn
                 }
             }
         } else {
             // Case 2: normal `macro_rules!` macro
             let id = InFile::new(self.file_id(), ast_id);
-            let decl_expander = self.def_collector.db.decl_macro_expander(krate, id.upcast());
+            let decl_expander = id.upcast().decl_macro_expander(self.def_collector.db, krate);
             let styles = decl_expander.mac.rule_styles();
             MacroExpander::Declarative { styles }
         };
@@ -2523,16 +2596,14 @@ impl ModCollector<'_, '_> {
         );
     }
 
-    fn collect_macro_def(&mut self, ast_id: ItemTreeAstId<Macro2>, module: ModuleId) {
+    fn collect_macro_def(
+        &mut self,
+        attrs: Attrs<'_>,
+        ast_id: ItemTreeAstId<Macro2>,
+        mac: &Macro2,
+        module: ModuleId,
+    ) {
         let krate = self.def_collector.def_map.krate;
-        let mac = &self.item_tree[ast_id];
-        let attrs = match self.item_tree.attrs(ast_id.upcast()) {
-            Some(AttrsOrCfg::Enabled { attrs }) => attrs.as_ref(),
-            None => Attrs::EMPTY,
-            Some(AttrsOrCfg::CfgDisabled(_)) => {
-                unreachable!("we only get here if the macro is not cfg'ed out")
-            }
-        };
         let f_ast_id = InFile::new(self.file_id(), ast_id.upcast());
 
         // Case 1: builtin macros
@@ -2569,12 +2640,12 @@ impl ModCollector<'_, '_> {
                     .def_map
                     .diagnostics
                     .push(DefDiagnostic::unimplemented_builtin_macro(self.module_id, f_ast_id));
-                return;
+                MacroExpander::UnimplementedBuiltIn
             }
         } else {
             // Case 2: normal `macro`
             let id = InFile::new(self.file_id(), ast_id);
-            let decl_expander = self.def_collector.db.decl_macro_expander(krate, id.upcast());
+            let decl_expander = id.upcast().decl_macro_expander(self.def_collector.db, krate);
             let styles = decl_expander.mac.rule_styles();
             MacroExpander::Declarative { styles }
         };
@@ -2608,9 +2679,10 @@ impl ModCollector<'_, '_> {
     fn collect_macro_call(
         &mut self,
         ast_id: FileAstId<ast::MacroCall>,
+        macro_call: &MacroCall,
         container: ItemContainerId,
     ) {
-        let &MacroCall { ref path, expand_to, ctxt } = &self.item_tree[ast_id];
+        let &MacroCall { ref path, expand_to, ctxt } = macro_call;
         let ast_id = AstIdWithPath::new(self.file_id(), ast_id, path.clone());
         let db = self.def_collector.db;
 
@@ -2627,6 +2699,8 @@ impl ModCollector<'_, '_> {
             ctxt,
             expand_to,
             self.def_collector.def_map.krate,
+            self.macro_depth + 1,
+            self.def_collector.def_map.recursion_limit(),
             |path| {
                 path.as_ident().and_then(|name| {
                     let def_map = &self.def_collector.def_map;
@@ -2637,7 +2711,7 @@ impl ModCollector<'_, '_> {
                         .or_else(|| def_map[self.module_id].scope.get(name).take_macros())
                         .or_else(|| Some(def_map.macro_use_prelude.get(name).copied()?.0))
                         .filter(|&id| sub_namespace_match(db, id, Some(MacroSubNs::Bang)))
-                        .map(|it| self.def_collector.db.macro_def(it))
+                        .map(|it| it.definition(self.def_collector.db))
                 })
             },
             &mut |ptr, call_id| eager_callback_buffer.push((ptr, call_id)),
@@ -2765,11 +2839,11 @@ foo!(KABOOM);
         let fixture = r#"
 //- /lib.rs crate:foo crate-attr:recursion_limit="4" crate-attr:no_core crate-attr:no_std crate-attr:feature(register_tool)
         "#;
-        let (db, file_id) = TestDB::with_single_file(fixture);
-        let def_map = crate_def_map(&db, file_id.krate(&db));
+        let (db, _) = TestDB::with_single_file(fixture);
+        let def_map = crate_def_map(&db, db.test_crate());
         assert_eq!(def_map.recursion_limit(), 4);
         assert!(def_map.is_no_core());
         assert!(def_map.is_no_std());
-        assert!(def_map.is_unstable_feature_enabled(&sym::register_tool));
+        assert!(def_map.features().is_enabled(&sym::register_tool));
     }
 }

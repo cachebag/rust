@@ -5,10 +5,11 @@
 //@ check-pass
 
 #![feature(
-    min_generic_const_args,
+    gca_min_const_items,
+    gca_macroless_args,
     adt_const_params,
     generic_const_parameter_types,
-    unsized_const_params
+    const_param_ty_trait
 )]
 #![expect(incomplete_features)]
 use std::marker::{ConstParamTy, ConstParamTy_};

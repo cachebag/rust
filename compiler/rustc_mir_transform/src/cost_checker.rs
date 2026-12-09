@@ -1,7 +1,7 @@
-use rustc_middle::bug;
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
 use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_span::bug;
 
 const INSTR_COST: usize = 5;
 const CALL_PENALTY: usize = 25;
@@ -39,7 +39,7 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
     pub(super) fn add_function_level_costs(&mut self) {
         // If the only has one Call (or similar), inlining isn't increasing the total
         // number of calls, so give extra encouragement to inlining that.
-        if self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(bbd.terminator())).count()
+        if self.callee_body.basic_blocks.iter().filter(|bbd| is_call_like(&bbd.terminator)).count()
             == 1
         {
             self.bonus += CALL_PENALTY;
@@ -52,7 +52,7 @@ impl<'b, 'tcx> CostChecker<'b, 'tcx> {
 
     fn instantiate_ty(&self, v: Ty<'tcx>) -> Ty<'tcx> {
         if let Some(instance) = self.instance {
-            instance.instantiate_mir(self.tcx, ty::EarlyBinder::bind(&v))
+            instance.instantiate_mir(self.tcx, ty::EarlyBinder::bind(self.tcx, v))
         } else {
             v
         }
@@ -88,6 +88,11 @@ impl<'tcx> Visitor<'tcx> for CostChecker<'_, 'tcx> {
                     NonDivergingIntrinsic::Assume(..) => INSTR_COST,
                     NonDivergingIntrinsic::CopyNonOverlapping(..) => CALL_PENALTY,
                 };
+            }
+            StatementKind::Assign((_, Rvalue::Use(Operand::Constant(ref constant), _)))
+                if matches!(constant.const_, Const::Val(ConstValue::ZeroSized, _)) =>
+            {
+                // Assigning a ZST constant emits no code.
             }
             StatementKind::Assign(..) => self.penalty += INSTR_COST,
             _ => {}

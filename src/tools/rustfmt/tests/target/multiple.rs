@@ -1,6 +1,6 @@
-// rustfmt-normalize_comments: true
-// rustfmt-wrap_comments: true
-// rustfmt-format_strings: true
+//@ rustfmt-normalize_comments: true
+//@ rustfmt-wrap_comments: true
+//@ rustfmt-format_strings: true
 // Test of lots of random stuff.
 // FIXME split this into multiple, self-contained tests.
 
@@ -16,11 +16,7 @@ extern crate foo;
 extern crate foo;
 
 use std::cell::*;
-use std::{
-    self, any, ascii, borrow, borrow, borrow, borrow, borrow, borrow, borrow, borrow, borrow,
-    borrow, borrow, boxed, boxed, boxed, boxed, boxed, boxed, boxed, boxed, boxed, boxed, char,
-    char, char, char, char, char, char, char, char, char,
-};
+use std::{self, any, ascii, borrow, boxed, char};
 
 mod doc;
 mod other;

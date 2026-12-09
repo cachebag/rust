@@ -1,6 +1,6 @@
 //! See [`Parser`].
 
-use std::cell::Cell;
+use std::{cell::Cell, num::NonZeroU32};
 
 use drop_bomb::DropBomb;
 
@@ -11,6 +11,14 @@ use crate::{
     event::Event,
     input::Input,
 };
+
+/// Build a forward-parent offset. The offset is always ≥ 1 because the
+/// forward-parent event is created *after* the event it forwards to, so
+/// `NonZeroU32` is always valid here. Panics only on a parser bug.
+#[inline]
+fn fwd_parent(offset: u32) -> NonZeroU32 {
+    NonZeroU32::new(offset).expect("forward-parent offset must be non-zero")
+}
 
 /// `Parser` struct provides the low-level API for
 /// navigating through the stream of tokens and
@@ -25,6 +33,9 @@ pub(crate) struct Parser<'t> {
     inp: &'t Input,
     pos: usize,
     events: Vec<Event>,
+    /// Side table of error messages. `Event::Error { err }` carries an index
+    /// into this vec, keeping `Event` itself a flat 8-byte enum.
+    errors: Vec<String>,
     steps: Cell<u32>,
 }
 
@@ -32,11 +43,17 @@ const PARSER_STEP_LIMIT: usize = if cfg!(debug_assertions) { 150_000 } else { 15
 
 impl<'t> Parser<'t> {
     pub(super) fn new(inp: &'t Input) -> Parser<'t> {
-        Parser { inp, pos: 0, events: Vec::with_capacity(2 * inp.len()), steps: Cell::new(0) }
+        Parser {
+            inp,
+            pos: 0,
+            events: Vec::with_capacity(2 * inp.len()),
+            errors: Vec::new(),
+            steps: Cell::new(0),
+        }
     }
 
-    pub(crate) fn finish(self) -> Vec<Event> {
-        self.events
+    pub(crate) fn finish(self) -> (Vec<Event>, Vec<String>) {
+        (self.events, self.errors)
     }
 
     /// Returns the kind of the current token.
@@ -137,6 +154,12 @@ impl<'t> Parser<'t> {
         true
     }
 
+    /// This consumes the next token as an identifier, even if it is a strict keyword.
+    pub(crate) fn bump_remap_any_ident(&mut self) {
+        assert!(self.current().is_any_identifier());
+        self.bump_remap(T![ident]);
+    }
+
     fn at_composite2(&self, n: usize, k1: SyntaxKind, k2: SyntaxKind) -> bool {
         self.inp.kind(self.pos + n) == k1
             && self.inp.kind(self.pos + n + 1) == k2
@@ -164,6 +187,11 @@ impl<'t> Parser<'t> {
     /// Checks if the nth token is contextual keyword `kw`.
     pub(crate) fn nth_at_contextual_kw(&self, n: usize, kw: SyntaxKind) -> bool {
         self.inp.contextual_kind(self.pos + n) == kw
+    }
+
+    /// Checks if the nth token is a contextual keyword in `kinds`.
+    pub(crate) fn nth_at_contextual_ts(&self, n: usize, kinds: TokenSet) -> bool {
+        kinds.contains(self.inp.contextual_kind(self.pos + n))
     }
 
     /// Starts a new node in the syntax tree. All nodes and tokens
@@ -206,7 +234,7 @@ impl<'t> Parser<'t> {
             match &mut self.events[idx] {
                 Event::Start { forward_parent, kind } => {
                     *kind = SyntaxKind::FIELD_EXPR;
-                    *forward_parent = Some(new_marker.pos - marker.pos);
+                    *forward_parent = Some(fwd_parent(new_marker.pos - marker.pos));
                 }
                 _ => unreachable!(),
             }
@@ -232,13 +260,45 @@ impl<'t> Parser<'t> {
         self.do_bump(kind, 1);
     }
 
+    pub(crate) fn start_builtin_kw(&mut self, kw: SyntaxKind) -> Option<Marker> {
+        if self.at(kw) {
+            let m = self.start();
+            self.bump(kw);
+            Some(m)
+        } else if self.at_contextual_kw(T![builtin])
+            && self.nth_at(1, T![#])
+            && self.nth_at_contextual_kw(2, kw)
+        {
+            // FIXME: Remove this once we no longer support Rust versions with `builtin #` syntax.
+            let m = self.start();
+            self.bump_remap(T![builtin]);
+            self.bump(T![#]);
+            self.bump_remap(kw);
+            Some(m)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn eat_builtin_kw(&mut self, kw: SyntaxKind) -> bool {
+        self.start_builtin_kw(kw).map(|m| m.abandon(self)).is_some()
+    }
+
+    pub(crate) fn at_builtin_ts(&mut self, keywords: TokenSet) -> bool {
+        self.at_ts(keywords)
+            || (self.at_contextual_kw(T![builtin])
+                && self.nth_at(1, T![#])
+                && self.nth_at_contextual_ts(2, keywords))
+    }
+
     /// Emit error with the `message`
     /// FIXME: this should be much more fancy and support
     /// structured errors with spans and notes, like rustc
     /// does.
     pub(crate) fn error<T: Into<String>>(&mut self, message: T) {
-        let msg = message.into();
-        self.push_event(Event::Error { msg });
+        let err = self.errors.len() as u32;
+        self.errors.push(message.into());
+        self.push_event(Event::Error { err });
     }
 
     /// Consume the next token if it is `kind` or emit an error
@@ -366,7 +426,7 @@ impl CompletedMarker {
         let idx = self.start_pos as usize;
         match &mut p.events[idx] {
             Event::Start { forward_parent, .. } => {
-                *forward_parent = Some(new_pos.pos - self.start_pos);
+                *forward_parent = Some(fwd_parent(new_pos.pos - self.start_pos));
             }
             _ => unreachable!(),
         }
@@ -379,7 +439,7 @@ impl CompletedMarker {
         let idx = m.pos as usize;
         match &mut p.events[idx] {
             Event::Start { forward_parent, .. } => {
-                *forward_parent = Some(self.start_pos - m.pos);
+                *forward_parent = Some(fwd_parent(self.start_pos - m.pos));
             }
             _ => unreachable!(),
         }

@@ -5,25 +5,23 @@ use gccjit::{BinaryOp, RValue, ToRValue, Type};
 use gccjit::{ComparisonOp, UnaryOp};
 use rustc_abi::{Align, Size};
 use rustc_codegen_ssa::base::compare_simd_types;
-use rustc_codegen_ssa::common::{IntPredicate, TypeKind};
+use rustc_codegen_ssa::common::IntPredicate;
 #[cfg(feature = "master")]
-use rustc_codegen_ssa::errors::ExpectedPointerMutability;
-use rustc_codegen_ssa::errors::InvalidMonomorphization;
+use rustc_codegen_ssa::diagnostics::ExpectedPointerMutability;
+use rustc_codegen_ssa::diagnostics::InvalidMonomorphization;
 use rustc_codegen_ssa::mir::operand::OperandRef;
 use rustc_codegen_ssa::mir::place::PlaceRef;
 use rustc_codegen_ssa::traits::{BaseTypeCodegenMethods, BuilderMethods};
 #[cfg(feature = "master")]
 use rustc_hir as hir;
 use rustc_middle::mir::BinOp;
-use rustc_middle::ty::layout::HasTyCtxt;
-use rustc_middle::ty::{self, Ty};
-use rustc_span::{Span, Symbol, sym};
+use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv as _, LayoutOf};
+use rustc_middle::ty::{self, Intrinsic, Ty};
+use rustc_span::{ErrorGuaranteed, Span, Symbol, span_bug, sym};
 
 use crate::builder::Builder;
 #[cfg(not(feature = "master"))]
 use crate::common::SignType;
-#[cfg(feature = "master")]
-use crate::context::CodegenCx;
 
 pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
     bx: &mut Builder<'a, 'gcc, 'tcx>,
@@ -32,12 +30,12 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
     ret_ty: Ty<'tcx>,
     llret_ty: Type<'gcc>,
     span: Span,
-) -> Result<RValue<'gcc>, ()> {
+) -> Result<RValue<'gcc>, ErrorGuaranteed> {
     // macros for error handling:
     macro_rules! return_error {
         ($err:expr) => {{
-            bx.tcx.dcx().emit_err($err);
-            return Err(());
+            let err = bx.tcx.dcx().emit_err($err);
+            return Err(err);
         }};
     }
     macro_rules! require {
@@ -53,7 +51,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         };
     }
 
-    // TODO(antoyo): refactor with the above require_simd macro that was changed in cg_llvm.
+    // FIXME(antoyo): refactor with the above require_simd macro that was changed in cg_llvm.
     #[cfg(feature = "master")]
     macro_rules! require_simd2 {
         ($ty: expr, $variant:ident) => {{
@@ -73,11 +71,11 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         let expected_bytes = len / 8 + ((!len.is_multiple_of(8)) as u64);
 
         let mask_ty = args[0].layout.ty;
-        let mut mask = match *mask_ty.kind() {
+        let mut mask = match mask_ty.kind() {
             ty::Int(i) if i.bit_width() == Some(expected_int_bits) => args[0].immediate(),
             ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => args[0].immediate(),
             ty::Array(elem, len)
-                if matches!(*elem.kind(), ty::Uint(ty::UintTy::U8))
+                if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
                     && len
                         .try_to_target_usize(bx.tcx)
                         .expect("expected monomorphic const in codegen")
@@ -191,7 +189,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             }
         );
         require!(
-            bx.type_kind(bx.element_type(llret_ty)) == TypeKind::Integer,
+            bx.vector_element_type(llret_ty).is_some_and(|elem| bx.int_width(elem).is_some()),
             InvalidMonomorphization::ReturnIntegerType { span, name, ret_ty, out_ty }
         );
 
@@ -246,7 +244,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
     if matches!(name, sym::simd_bswap | sym::simd_bitreverse | sym::simd_ctpop) {
         require!(
-            bx.type_kind(bx.element_type(llret_ty)) == TypeKind::Integer,
+            bx.vector_element_type(llret_ty).is_some_and(|elem| bx.int_width(elem).is_some()),
             InvalidMonomorphization::UnsupportedOperation { span, name, in_ty, in_elem }
         );
     }
@@ -279,7 +277,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
     let simd_ctpop = |bx: &mut Builder<'a, 'gcc, 'tcx>, vector: RValue<'gcc>| -> RValue<'gcc> {
         let mut vector_elements = vec![];
-        let elem_ty = bx.element_type(llret_ty);
+        let elem_ty = bx.vector_element_type(llret_ty).expect("SIMD return type was not a vector");
         for i in 0..in_len {
             let index = bx.context.new_rvalue_from_long(bx.ulong_type, i as i64);
             let element = bx.extract_element(vector, index).to_rvalue();
@@ -437,7 +435,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         // Make sure this is actually a SIMD vector.
         let idx_ty = args[2].layout.ty;
         let n: u64 = if idx_ty.is_simd()
-            && matches!(*idx_ty.simd_size_and_type(bx.cx.tcx).1.kind(), ty::Uint(ty::UintTy::U32))
+            && matches!(idx_ty.simd_size_and_type(bx.cx.tcx).1.kind(), ty::Uint(ty::UintTy::U32))
         {
             idx_ty.simd_size_and_type(bx.cx.tcx).0
         } else {
@@ -473,14 +471,14 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             }
         );
 
-        // TODO(antoyo): For simd_insert, check if the index is a constant of the correct size.
+        // FIXME(antoyo): For simd_insert, check if the index is a constant of the correct size.
         let vector = args[0].immediate();
         let index = args[1].immediate();
         let value = args[2].immediate();
         let variable = bx.current_func().new_local(None, vector.get_type(), "new_vector");
         bx.llbb().add_assignment(None, variable, vector);
         let lvalue = bx.context.new_vector_access(None, variable.to_rvalue(), index);
-        // TODO(antoyo): if simd_insert is constant, use BIT_REF.
+        // FIXME(antoyo): if simd_insert is constant, use BIT_REF.
         bx.llbb().add_assignment(None, lvalue, value);
         return Ok(variable.to_rvalue());
     }
@@ -491,7 +489,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             ret_ty == in_elem,
             InvalidMonomorphization::ReturnType { span, name, in_elem, in_ty, ret_ty }
         );
-        // TODO(antoyo): For simd_extract, check if the index is a constant of the correct size.
+        // FIXME(antoyo): For simd_extract, check if the index is a constant of the correct size.
         let vector = args[0].immediate();
         let index = args[1].immediate();
         return Ok(bx.context.new_vector_access(None, vector, index).to_rvalue());
@@ -509,7 +507,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             m_len == v_len,
             InvalidMonomorphization::MismatchedLengths { span, name, m_len, v_len }
         );
-        match *m_elem_ty.kind() {
+        match m_elem_ty.kind() {
             ty::Int(_) | ty::Uint(_) => {}
             _ => return_error!(InvalidMonomorphization::MaskWrongElementType {
                 span,
@@ -536,10 +534,10 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             }
         );
 
-        match *in_elem.kind() {
+        match in_elem.kind() {
             ty::RawPtr(p_ty, _) => {
                 let metadata = p_ty.ptr_metadata_ty(bx.tcx, |ty| {
-                    bx.tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), ty)
+                    bx.tcx.normalize_erasing_regions(bx.typing_env(), ty)
                 });
                 require!(
                     metadata.is_unit(),
@@ -550,10 +548,10 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                 return_error!(InvalidMonomorphization::ExpectedPointer { span, name, ty: in_elem })
             }
         }
-        match *out_elem.kind() {
+        match out_elem.kind() {
             ty::RawPtr(p_ty, _) => {
                 let metadata = p_ty.ptr_metadata_ty(bx.tcx, |ty| {
-                    bx.tcx.normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), ty)
+                    bx.tcx.normalize_erasing_regions(bx.typing_env(), ty)
                 });
                 require!(
                     metadata.is_unit(),
@@ -593,13 +591,13 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             }
         );
 
-        match *in_elem.kind() {
+        match in_elem.kind() {
             ty::RawPtr(_, _) => {}
             _ => {
                 return_error!(InvalidMonomorphization::ExpectedPointer { span, name, ty: in_elem })
             }
         }
-        match *out_elem.kind() {
+        match out_elem.kind() {
             ty::Uint(ty::UintTy::Usize) => {}
             _ => return_error!(InvalidMonomorphization::ExpectedUsize { span, name, ty: out_elem }),
         }
@@ -632,11 +630,11 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             }
         );
 
-        match *in_elem.kind() {
+        match in_elem.kind() {
             ty::Uint(ty::UintTy::Usize) => {}
             _ => return_error!(InvalidMonomorphization::ExpectedUsize { span, name, ty: in_elem }),
         }
-        match *out_elem.kind() {
+        match out_elem.kind() {
             ty::RawPtr(_, _) => {}
             _ => {
                 return_error!(InvalidMonomorphization::ExpectedPointer { span, name, ty: out_elem })
@@ -650,6 +648,38 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                 let idx = bx.gcc_int(bx.usize_type, i as _);
                 let value = bx.extract_element(arg, idx);
                 bx.inttoptr(value, elem_type)
+            })
+            .collect();
+        return Ok(bx.context.new_rvalue_from_vector(bx.location, llret_ty, &values));
+    }
+
+    if name == sym::simd_arith_offset {
+        // This also checks that the first operand is a ptr type.
+        let pointee = in_elem.builtin_deref(true).unwrap_or_else(|| {
+            span_bug!(span, "must be called with a vector of pointer types as first argument")
+        });
+        let layout = bx.layout_of(pointee);
+        // The second argument must be a ptr-sized integer.
+        // (We don't care about the signedness, this is wrapping anyway.)
+        let (_, offsets_elem) = args[1].layout.ty.simd_size_and_type(bx.tcx());
+        if !matches!(offsets_elem.kind(), ty::Int(ty::IntTy::Isize) | ty::Uint(ty::UintTy::Usize)) {
+            span_bug!(
+                span,
+                "must be called with a vector of pointer-sized integers as second argument"
+            );
+        }
+
+        let pointers = args[0].immediate();
+        let offsets = args[1].immediate();
+        let elem_type = llret_ty.dyncast_vector().expect("vector return type").get_element_type();
+        let values: Vec<_> = (0..in_len)
+            .map(|i| {
+                let index = bx.context.new_rvalue_from_long(bx.usize_type, i as _);
+                let pointer = bx.extract_element(pointers, index);
+                let offset = bx.extract_element(offsets, index);
+                let pointer = bx.gep(layout.size, pointer, offset);
+                // GCC has no pointer vectors, so the lanes are `usize`.
+                bx.ptrtoint(pointer, elem_type)
             })
             .collect();
         return Ok(bx.context.new_rvalue_from_vector(bx.location, llret_ty, &values));
@@ -675,20 +705,28 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             return Ok(args[0].immediate());
         }
 
+        #[derive(Copy, Clone)]
+        enum Sign {
+            Unsigned,
+            Signed,
+        }
+        use Sign::*;
+
         enum Style {
             Float,
-            Int,
+            Int(Sign),
             Unsupported,
         }
 
-        let in_style = match *in_elem.kind() {
-            ty::Int(_) | ty::Uint(_) => Style::Int,
+        let in_style = match in_elem.kind() {
+            ty::Int(_) => Style::Int(Signed),
+            ty::Uint(_) => Style::Int(Unsigned),
             ty::Float(_) => Style::Float,
             _ => Style::Unsupported,
         };
-
-        let out_style = match *out_elem.kind() {
-            ty::Int(_) | ty::Uint(_) => Style::Int,
+        let out_style = match out_elem.kind() {
+            ty::Int(_) => Style::Int(Signed),
+            ty::Uint(_) => Style::Int(Unsigned),
             ty::Float(_) => Style::Float,
             _ => Style::Unsupported,
         };
@@ -707,6 +745,19 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                     }
                 );
             }
+            (Style::Float, Style::Int(sign)) if name == sym::simd_as => {
+                let vector = args[0].immediate();
+                let elem_type =
+                    llret_ty.dyncast_vector().expect("vector return type").get_element_type();
+                let values: Vec<_> = (0..in_len)
+                    .map(|i| {
+                        let index = bx.context.new_rvalue_from_long(bx.usize_type, i as _);
+                        let value = bx.extract_element(vector, index);
+                        bx.cast_float_to_int(matches!(sign, Sign::Signed), value, elem_type)
+                    })
+                    .collect();
+                return Ok(bx.context.new_rvalue_from_vector(bx.location, llret_ty, &values));
+            }
             _ => return Ok(bx.context.convert_vector(None, args[0].immediate(), llret_ty)),
         }
     }
@@ -714,7 +765,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
     macro_rules! arith_binary {
         ($($name: ident: $($($p: ident),* => $call: ident),*;)*) => {
             $(if name == sym::$name {
-                match *in_elem.kind() {
+                match in_elem.kind() {
                     $($(ty::$p(_))|* => {
                         return Ok(bx.$call(args[0].immediate(), args[1].immediate()))
                     })*
@@ -737,7 +788,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         // endian and MSB-first for big endian.
 
         let vector = args[0].immediate();
-        // TODO(antoyo): dyncast_vector should not require a call to unqualified.
+        // FIXME(antoyo): dyncast_vector should not require a call to unqualified.
         let vector_type = vector.get_type().unqualified().dyncast_vector().expect("vector type");
         let elem_type = vector_type.get_element_type();
 
@@ -763,13 +814,13 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                     << bx.context.new_rvalue_from_int(result_type, i as i32));
         }
 
-        match *ret_ty.kind() {
+        match ret_ty.kind() {
             ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => {
                 // Zero-extend iN to the bitmask type:
                 return Ok(result);
             }
             ty::Array(elem, len)
-                if matches!(*elem.kind(), ty::Uint(ty::UintTy::U8))
+                if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
                     && len
                         .try_to_target_usize(bx.tcx)
                         .expect("expected monomorphic const in codegen")
@@ -803,15 +854,19 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         bx: &mut Builder<'_, 'gcc, 'tcx>,
         span: Span,
         args: &[OperandRef<'tcx, RValue<'gcc>>],
-    ) -> Result<RValue<'gcc>, ()> {
+    ) -> Result<RValue<'gcc>, ErrorGuaranteed> {
         macro_rules! return_error {
             ($err:expr) => {{
-                bx.tcx.dcx().emit_err($err);
-                return Err(());
+                let err = bx.tcx.dcx().emit_err($err);
+                return Err(err);
             }};
         }
-        let ty::Float(ref f) = *in_elem.kind() else {
-            return_error!(InvalidMonomorphization::FloatingPointType { span, name, in_ty });
+        let ty::Float(ref f) = in_elem.kind() else {
+            return_error!(InvalidMonomorphization::BasicFloatType {
+                span,
+                name: Intrinsic::Rustc(name),
+                ty: in_ty
+            });
         };
         let elem_ty = bx.cx.type_float_from_ty(*f);
         let (elem_ty_str, elem_ty, cast_type) = match f.bit_width() {
@@ -822,7 +877,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                 return_error!(InvalidMonomorphization::FloatingPointVector {
                     span,
                     name,
-                    f_ty: *f,
+                    f_ty: f.name_str().to_string(),
                     in_ty
                 });
             }
@@ -832,7 +887,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
         let intr_name = match name {
             sym::simd_ceil => "ceil",
-            sym::simd_fabs => "fabs", // TODO(antoyo): pand with 170141183420855150465331762880109871103
+            sym::simd_fabs => "fabs", // FIXME(antoyo): pand with 170141183420855150465331762880109871103
             sym::simd_fcos => "cos",
             sym::simd_fexp2 => "exp2",
             sym::simd_fexp => "exp",
@@ -852,7 +907,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         let builtin_name = format!("{}{}", intr_name, elem_ty_str);
         let function = bx.context.get_builtin_function(builtin_name);
 
-        // TODO(antoyo): add platform-specific behavior here for architectures that have these
+        // FIXME(antoyo): add platform-specific behavior here for architectures that have these
         // intrinsics as instructions (for instance, gpus)
         let mut vector_elements = vec![];
         for i in 0..in_len {
@@ -900,67 +955,39 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
     }
 
     #[cfg(feature = "master")]
-    fn vector_ty<'gcc, 'tcx>(
-        cx: &CodegenCx<'gcc, 'tcx>,
-        elem_ty: Ty<'tcx>,
-        vec_len: u64,
-    ) -> Type<'gcc> {
-        // FIXME: use cx.layout_of(ty).llvm_type() ?
-        let elem_ty = match *elem_ty.kind() {
-            ty::Int(v) => cx.type_int_from_ty(v),
-            ty::Uint(v) => cx.type_uint_from_ty(v),
-            ty::Float(v) => cx.type_float_from_ty(v),
-            _ => unreachable!(),
-        };
-        cx.type_vector(elem_ty, vec_len)
-    }
-
-    #[cfg(feature = "master")]
     fn gather<'a, 'gcc, 'tcx>(
         default: RValue<'gcc>,
         pointers: RValue<'gcc>,
         mask: RValue<'gcc>,
         bx: &mut Builder<'a, 'gcc, 'tcx>,
         in_len: u64,
-        invert: bool,
     ) -> RValue<'gcc> {
         let vector_type = default.get_type();
         let elem_type =
             vector_type.unqualified().dyncast_vector().expect("vector type").get_element_type();
+        let ptr_type = elem_type.make_pointer();
+
+        let mask_vector_type = mask.get_type().unqualified().dyncast_vector().expect("vector type");
+        let mask_elem_type = mask_vector_type.get_element_type();
+        let mask_zero = bx.context.new_rvalue_zero(mask_elem_type);
 
         let mut values = Vec::with_capacity(in_len as usize);
         for i in 0..in_len {
             let index = bx.context.new_rvalue_from_long(bx.i32_type, i as i64);
             let int = bx.context.new_vector_access(None, pointers, index).to_rvalue();
-
-            let ptr_type = elem_type.make_pointer();
             let ptr = bx.context.new_bitcast(None, int, ptr_type);
-            let value = ptr.dereference(None).to_rvalue();
+
+            let mask_value = bx.context.new_vector_access(None, mask, index).to_rvalue();
+            let is_enabled =
+                bx.context.new_comparison(None, ComparisonOp::NotEquals, mask_value, mask_zero);
+
+            let then_val = ptr.dereference(None).to_rvalue();
+            let else_val = bx.context.new_vector_access(None, default, index).to_rvalue();
+            let value = bx.select(is_enabled, then_val, else_val);
             values.push(value);
         }
 
-        let vector = bx.context.new_rvalue_from_vector(None, vector_type, &values);
-
-        let mut mask_types = Vec::with_capacity(in_len as usize);
-        let mut mask_values = Vec::with_capacity(in_len as usize);
-        for i in 0..in_len {
-            let index = bx.context.new_rvalue_from_long(bx.i32_type, i as i64);
-            mask_types.push(bx.context.new_field(None, bx.i32_type, "m"));
-            let mask_value = bx.context.new_vector_access(None, mask, index).to_rvalue();
-            let mask_value_cast = bx.context.new_cast(None, mask_value, bx.i32_type);
-            let masked =
-                bx.context.new_rvalue_from_int(bx.i32_type, in_len as i32) & mask_value_cast;
-            let value = index + masked;
-            mask_values.push(value);
-        }
-        let mask_type = bx.context.new_struct_type(None, "mask_type", &mask_types);
-        let mask = bx.context.new_struct_constructor(None, mask_type.as_type(), None, &mask_values);
-
-        if invert {
-            bx.shuffle_vector(vector, default, mask)
-        } else {
-            bx.shuffle_vector(default, vector, mask)
-        }
+        bx.context.new_rvalue_from_vector(None, vector_type, &values)
     }
 
     #[cfg(feature = "master")]
@@ -1017,7 +1044,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
         // This counts how many pointers
         fn ptr_count(t: Ty<'_>) -> usize {
-            match *t.kind() {
+            match t.kind() {
                 ty::RawPtr(p_ty, _) => 1 + ptr_count(p_ty),
                 _ => 0,
             }
@@ -1025,7 +1052,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
         // Non-ptr type
         fn non_ptr(t: Ty<'_>) -> Ty<'_> {
-            match *t.kind() {
+            match t.kind() {
                 ty::RawPtr(p_ty, _) => non_ptr(p_ty),
                 _ => t,
             }
@@ -1035,7 +1062,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         // to the element type of the first argument
         let (_, element_ty0) = args[0].layout.ty.simd_size_and_type(bx.tcx());
         let (_, element_ty1) = args[1].layout.ty.simd_size_and_type(bx.tcx());
-        let (pointer_count, underlying_ty) = match *element_ty1.kind() {
+        let (pointer_count, underlying_ty) = match element_ty1.kind() {
             ty::RawPtr(p_ty, _) if p_ty == in_elem => {
                 (ptr_count(element_ty1), non_ptr(element_ty1))
             }
@@ -1060,9 +1087,9 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         assert_eq!(underlying_ty, non_ptr(element_ty0));
 
         // The element type of the third argument must be an integer type of any width:
-        // TODO: also support unsigned integers.
+        // FIXME: also support unsigned integers.
         let (_, element_ty2) = args[2].layout.ty.simd_size_and_type(bx.tcx());
-        match *element_ty2.kind() {
+        match element_ty2.kind() {
             ty::Int(_) => (),
             _ => {
                 require!(
@@ -1078,7 +1105,6 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             args[2].immediate(),
             bx,
             in_len,
-            false,
         ));
     }
 
@@ -1129,7 +1155,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
         // This counts how many pointers
         fn ptr_count(t: Ty<'_>) -> usize {
-            match *t.kind() {
+            match t.kind() {
                 ty::RawPtr(p_ty, _) => 1 + ptr_count(p_ty),
                 _ => 0,
             }
@@ -1137,7 +1163,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
         // Non-ptr type
         fn non_ptr(t: Ty<'_>) -> Ty<'_> {
-            match *t.kind() {
+            match t.kind() {
                 ty::RawPtr(p_ty, _) => non_ptr(p_ty),
                 _ => t,
             }
@@ -1148,7 +1174,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         let (_, element_ty0) = args[0].layout.ty.simd_size_and_type(bx.tcx());
         let (_, element_ty1) = args[1].layout.ty.simd_size_and_type(bx.tcx());
         let (_, element_ty2) = args[2].layout.ty.simd_size_and_type(bx.tcx());
-        let (pointer_count, underlying_ty) = match *element_ty1.kind() {
+        let (pointer_count, underlying_ty) = match element_ty1.kind() {
             ty::RawPtr(p_ty, mutability)
                 if p_ty == in_elem && mutability == hir::Mutability::Mut =>
             {
@@ -1175,8 +1201,8 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         assert_eq!(underlying_ty, non_ptr(element_ty0));
 
         // The element type of the third argument must be a signed integer type of any width:
-        // TODO: also support unsigned integers.
-        match *element_ty2.kind() {
+        // FIXME: also support unsigned integers.
+        match element_ty2.kind() {
             ty::Int(_) => (),
             _ => {
                 require!(
@@ -1186,26 +1212,38 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             }
         }
 
-        let result =
-            gather(args[0].immediate(), args[1].immediate(), args[2].immediate(), bx, in_len, true);
-
+        let values = args[0].immediate();
         let pointers = args[1].immediate();
+        let mask = args[2].immediate();
 
-        let vector_type = if pointer_count > 1 {
-            bx.context.new_vector_type(bx.usize_type, in_len)
-        } else {
-            vector_ty(bx, underlying_ty, in_len)
-        };
-        let elem_type = vector_type.dyncast_vector().expect("vector type").get_element_type();
+        let vector_type = values.get_type();
+        let elem_type =
+            vector_type.unqualified().dyncast_vector().expect("vector type").get_element_type();
+        let ptr_type = elem_type.make_pointer();
+
+        let mask_vector_type = mask.get_type().unqualified().dyncast_vector().expect("vector type");
+        let mask_elem_type = mask_vector_type.get_element_type();
+        let mask_zero = bx.context.new_rvalue_zero(mask_elem_type);
 
         for i in 0..in_len {
             let index = bx.context.new_rvalue_from_int(bx.int_type, i as i32);
-            let value = bx.context.new_vector_access(None, result, index);
+            let value = bx.context.new_vector_access(None, values, index).to_rvalue();
 
+            let mask_value = bx.context.new_vector_access(None, mask, index).to_rvalue();
+            let is_enabled =
+                bx.context.new_comparison(None, ComparisonOp::NotEquals, mask_value, mask_zero);
+
+            let after_block = bx.current_func().new_block("after");
+            let then_block = bx.current_func().new_block("then");
+            bx.llbb().end_with_conditional(None, is_enabled, then_block, after_block);
+
+            bx.switch_to_block(then_block);
             let int = bx.context.new_vector_access(None, pointers, index).to_rvalue();
-            let ptr_type = elem_type.make_pointer();
             let ptr = bx.context.new_bitcast(None, int, ptr_type);
             bx.llbb().add_assignment(None, ptr.dereference(None), value);
+            bx.llbb().end_with_jump(None, after_block);
+
+            bx.switch_to_block(after_block);
         }
 
         return Ok(bx.context.new_rvalue_zero(bx.i32_type));
@@ -1222,14 +1260,14 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         simd_and: Uint, Int => and;
         simd_or: Uint, Int => or; // FIXME(antoyo): calling `or` might not work on vectors.
         simd_xor: Uint, Int => xor;
-        simd_fmin: Float => vector_fmin;
-        simd_fmax: Float => vector_fmax;
+        simd_minimum_number_nsz: Float => vector_minimum_number_nsz;
+        simd_maximum_number_nsz: Float => vector_maximum_number_nsz;
     }
 
     macro_rules! arith_unary {
         ($($name: ident: $($($p: ident),* => $call: ident),*;)*) => {
             $(if name == sym::$name {
-                match *in_elem.kind() {
+                match in_elem.kind() {
                     $($(ty::$p(_))|* => {
                         return Ok(bx.$call(args[0].immediate()))
                     })*
@@ -1250,7 +1288,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         let rhs = args[1].immediate();
         let is_add = name == sym::simd_saturating_add;
         let ptr_bits = bx.tcx().data_layout.pointer_size().bits() as _;
-        let (signed, elem_width, elem_ty) = match *in_elem.kind() {
+        let (signed, elem_width, elem_ty) = match in_elem.kind() {
             ty::Int(i) => (true, i.bit_width().unwrap_or(ptr_bits) / 8, bx.cx.type_int_from_ty(i)),
             ty::Uint(i) => {
                 (false, i.bit_width().unwrap_or(ptr_bits) / 8, bx.cx.type_uint_from_ty(i))
@@ -1273,10 +1311,10 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
             }
             (true, true) => {
                 // Algorithm from: https://codereview.stackexchange.com/questions/115869/saturated-signed-addition
-                // TODO(antoyo): improve using conditional operators if possible.
-                // TODO(antoyo): dyncast_vector should not require a call to unqualified.
+                // FIXME(antoyo): improve using conditional operators if possible.
+                // FIXME(antoyo): dyncast_vector should not require a call to unqualified.
                 let arg_type = lhs.get_type().unqualified();
-                // TODO(antoyo): convert lhs and rhs to unsigned.
+                // FIXME(antoyo): convert lhs and rhs to unsigned.
                 let sum = lhs + rhs;
                 let vector_type = arg_type.dyncast_vector().expect("vector type");
                 let unit = vector_type.get_num_units();
@@ -1308,34 +1346,30 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                 res & cmp
             }
             (true, false) => {
-                // TODO(antoyo): dyncast_vector should not require a call to unqualified.
+                // FIXME(antoyo): dyncast_vector should not require a call to unqualified.
                 let arg_type = lhs.get_type().unqualified();
-                // TODO(antoyo): this uses the same algorithm from saturating add, but add the
-                // negative of the right operand. Find a proper subtraction algorithm.
-                let rhs = bx.context.new_unary_op(None, UnaryOp::Minus, arg_type, rhs);
-
-                // TODO(antoyo): convert lhs and rhs to unsigned.
-                let sum = lhs + rhs;
+                // FIXME(antoyo): convert lhs and rhs to unsigned.
+                let difference = lhs - rhs;
                 let vector_type = arg_type.dyncast_vector().expect("vector type");
                 let unit = vector_type.get_num_units();
                 let a = bx.context.new_rvalue_from_int(elem_ty, ((elem_width as i32) << 3) - 1);
                 let width = bx.context.new_rvalue_from_vector(None, lhs.get_type(), &vec![a; unit]);
 
+                // The subtraction overflows when the operands have different signs and the result
+                // has a different sign than the left operand.
                 let xor1 = lhs ^ rhs;
-                let xor2 = lhs ^ sum;
-                let and =
-                    bx.context.new_unary_op(None, UnaryOp::BitwiseNegate, arg_type, xor1) & xor2;
-                let mask = and >> width;
+                let xor2 = lhs ^ difference;
+                let mask = (xor1 & xor2) >> width;
 
                 let one = bx.context.new_rvalue_one(elem_ty);
                 let ones =
                     bx.context.new_rvalue_from_vector(None, lhs.get_type(), &vec![one; unit]);
                 let shift1 = ones << width;
-                let shift2 = sum >> width;
+                let shift2 = difference >> width;
                 let mask_min = shift1 ^ shift2;
 
-                let and1 =
-                    bx.context.new_unary_op(None, UnaryOp::BitwiseNegate, arg_type, mask) & sum;
+                let and1 = bx.context.new_unary_op(None, UnaryOp::BitwiseNegate, arg_type, mask)
+                    & difference;
                 let and2 = mask & mask_min;
 
                 and1 + and2
@@ -1353,7 +1387,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                     ret_ty == in_elem,
                     InvalidMonomorphization::ReturnType { span, name, in_elem, in_ty, ret_ty }
                 );
-                return match *in_elem.kind() {
+                return match in_elem.kind() {
                     ty::Int(_) | ty::Uint(_) => {
                         let r = bx.vector_reduce_op(args[0].immediate(), $vec_op);
                         if $ordered {
@@ -1391,7 +1425,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         vector_reduce_fadd_reassoc,
         false,
         add,
-        0.0 // TODO: Use this argument.
+        0.0 // FIXME: Use this argument.
     );
     arith_red!(
         simd_reduce_mul_unordered: BinaryOp::Mult,
@@ -1416,15 +1450,14 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
     );
 
     macro_rules! minmax_red {
-        ($name:ident: $int_red:ident, $float_red:ident) => {
+        ($name:ident: $int_red:ident) => {
             if name == sym::$name {
                 require!(
                     ret_ty == in_elem,
                     InvalidMonomorphization::ReturnType { span, name, in_elem, in_ty, ret_ty }
                 );
-                return match *in_elem.kind() {
+                return match in_elem.kind() {
                     ty::Int(_) | ty::Uint(_) => Ok(bx.$int_red(args[0].immediate())),
-                    ty::Float(_) => Ok(bx.$float_red(args[0].immediate())),
                     _ => return_error!(InvalidMonomorphization::UnsupportedSymbol {
                         span,
                         name,
@@ -1438,8 +1471,8 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         };
     }
 
-    minmax_red!(simd_reduce_min: vector_reduce_min, vector_reduce_fmin);
-    minmax_red!(simd_reduce_max: vector_reduce_max, vector_reduce_fmax);
+    minmax_red!(simd_reduce_min: vector_reduce_min);
+    minmax_red!(simd_reduce_max: vector_reduce_max);
 
     macro_rules! bitwise_red {
         ($name:ident : $op:expr, $boolean:expr) => {
@@ -1451,7 +1484,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
                     );
                     args[0].immediate()
                 } else {
-                    match *in_elem.kind() {
+                    match in_elem.kind() {
                         ty::Int(_) | ty::Uint(_) => {}
                         _ => return_error!(InvalidMonomorphization::UnsupportedSymbol {
                             span,
@@ -1465,7 +1498,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
                     args[0].immediate()
                 };
-                return match *in_elem.kind() {
+                return match in_elem.kind() {
                     ty::Int(_) | ty::Uint(_) => {
                         let r = bx.vector_reduce_op(input, $op);
                         Ok(if !$boolean {
@@ -1507,7 +1540,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         // those lanes whose `mask` bit is enabled.
         // The memory addresses corresponding to the “off” lanes are not accessed.
 
-        // TODO: handle the alignment.
+        // FIXME: handle the alignment.
 
         // The element type of the "mask" argument must be a signed integer type of any width
         let mask_ty = in_ty;
@@ -1543,7 +1576,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
 
         require!(
             matches!(
-                *pointer_ty.kind(),
+                pointer_ty.kind(),
                 ty::RawPtr(p_ty, _) if p_ty == values_elem && p_ty.kind() == values_elem.kind()
             ),
             InvalidMonomorphization::ExpectedElementType {
@@ -1595,7 +1628,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         // those lanes whose `mask` bit is enabled.
         // The memory addresses corresponding to the “off” lanes are not accessed.
 
-        // TODO: handle the alignment.
+        // FIXME: handle the alignment.
 
         // The element type of the "mask" argument must be a signed integer type of any width
         let mask_ty = in_ty;
@@ -1624,7 +1657,7 @@ pub fn generic_simd_intrinsic<'a, 'gcc, 'tcx>(
         // The second argument must be a mutable pointer type matching the element type
         require!(
             matches!(
-                *pointer_ty.kind(),
+                pointer_ty.kind(),
                 ty::RawPtr(p_ty, p_mutbl)
                     if p_ty == values_elem && p_ty.kind() == values_elem.kind() && p_mutbl.is_mut()
             ),

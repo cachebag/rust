@@ -33,6 +33,7 @@ import { log } from "./util";
 import type { SyntaxElement } from "./syntax_tree_provider";
 
 export * from "./run";
+export { newProject } from "./new_project";
 
 export function analyzerStatus(ctx: CtxInit): Cmd {
     const tdcp = new (class implements vscode.TextDocumentContentProvider {
@@ -494,6 +495,102 @@ export function ssr(ctx: CtxInit): Cmd {
     };
 }
 
+const EVALUATE_PREDICATE_LAST_INPUT_KEY = "evaluatePredicate.lastInput";
+
+export function evaluatePredicate(ctx: CtxInit): Cmd {
+    return async () => {
+        const editor = ctx.activeRustEditor;
+        if (!editor) {
+            await vscode.window.showWarningMessage(
+                "rust-analyzer: evaluate predicate requires an active Rust editor",
+            );
+            return;
+        }
+
+        const client = ctx.client;
+        const textDocument = client.code2ProtocolConverter.asTextDocumentIdentifier(
+            editor.document,
+        );
+        const position = client.code2ProtocolConverter.asPosition(editor.selection.active);
+
+        const input = vscode.window.createInputBox();
+        input.value = ctx.extCtx.workspaceState.get<string>(
+            EVALUATE_PREDICATE_LAST_INPUT_KEY,
+            "Vec<u32>: Clone",
+        );
+        input.prompt = "Enter a Rust where-clause predicate";
+        input.placeholder = "Vec<u32>: Clone";
+
+        let requestId = 0;
+        let hidden = false;
+        const updatePredicateResult = async (text: string) => {
+            const currentRequestId = ++requestId;
+            await ctx.extCtx.workspaceState.update(EVALUATE_PREDICATE_LAST_INPUT_KEY, text);
+            if (text.trim() === "") {
+                input.validationMessage = undefined;
+                return;
+            }
+
+            try {
+                const result = await client.sendRequest(ra.evaluatePredicate, {
+                    text,
+                    textDocument,
+                    position,
+                });
+                if (!hidden && currentRequestId === requestId) {
+                    input.validationMessage = predicateEvaluationValidationMessage(result);
+                }
+            } catch (error) {
+                if (!hidden && currentRequestId === requestId) {
+                    input.validationMessage = {
+                        message: String(error),
+                        severity: vscode.InputBoxValidationSeverity.Error,
+                    };
+                }
+            }
+        };
+
+        await new Promise<void>((resolve) => {
+            input.onDidChangeValue((text) => void updatePredicateResult(text));
+            input.onDidAccept(() => input.hide());
+            input.onDidHide(() => {
+                hidden = true;
+                input.dispose();
+                resolve();
+            });
+            input.show();
+            void updatePredicateResult(input.value);
+        });
+    };
+}
+
+function predicateEvaluationValidationMessage(
+    result: ra.EvaluatePredicateResult,
+): vscode.InputBoxValidationMessage {
+    switch (result.status) {
+        case "holds":
+            return {
+                message: result.message,
+                severity: vscode.InputBoxValidationSeverity.Info,
+            };
+        case "notProven":
+            return {
+                message: result.message,
+                severity: vscode.InputBoxValidationSeverity.Warning,
+            };
+        case "invalid":
+            return {
+                message: result.message,
+                severity: vscode.InputBoxValidationSeverity.Error,
+            };
+        case "unsupported":
+            return {
+                message: result.message,
+                severity: vscode.InputBoxValidationSeverity.Warning,
+            };
+    }
+}
+
 export function serverVersion(ctx: CtxInit): Cmd {
     return async () => {
         if (!ctx.serverPath) {
@@ -757,7 +854,7 @@ export function viewItemTree(ctx: CtxInit): Cmd {
 
 function crateGraph(ctx: CtxInit, full: boolean): Cmd {
     return async () => {
-        const nodeModulesPath = vscode.Uri.file(path.join(ctx.extensionPath, "node_modules"));
+        const outPath = vscode.Uri.file(path.join(ctx.extensionPath, "out"));
 
         const panel = vscode.window.createWebviewPanel(
             "rust-analyzer.crate-graph",
@@ -766,7 +863,7 @@ function crateGraph(ctx: CtxInit, full: boolean): Cmd {
             {
                 enableScripts: true,
                 retainContextWhenHidden: true,
-                localResourceRoots: [nodeModulesPath],
+                localResourceRoots: [outPath],
             },
         );
         const params = {
@@ -774,7 +871,9 @@ function crateGraph(ctx: CtxInit, full: boolean): Cmd {
         };
         const client = ctx.client;
         const dot = await client.sendRequest(ra.viewCrateGraph, params);
-        const uri = panel.webview.asWebviewUri(nodeModulesPath);
+        const scriptUri = panel.webview.asWebviewUri(
+            vscode.Uri.file(path.join(ctx.extensionPath, "out", "crate_graph.js")),
+        );
 
         const html = `
             <!DOCTYPE html>
@@ -794,28 +893,9 @@ function crateGraph(ctx: CtxInit, full: boolean): Cmd {
                 </style>
             </head>
             <body>
-                <script type="text/javascript" src="${uri}/d3/dist/d3.min.js"></script>
-                <script type="text/javascript" src="${uri}/@hpcc-js/wasm/dist/graphviz.umd.js"></script>
-                <script type="text/javascript" src="${uri}/d3-graphviz/build/d3-graphviz.min.js"></script>
                 <div id="graph"></div>
-                <script>
-                    let dot = \`${dot}\`;
-                    let graph = d3.select("#graph")
-                                  .graphviz({ useWorker: false, useSharedWorker: false })
-                                  .fit(true)
-                                  .zoomScaleExtent([0.1, Infinity])
-                                  .renderDot(dot);
-
-                    d3.select(window).on("click", (event) => {
-                        if (event.ctrlKey) {
-                            graph.resetZoom(d3.transition().duration(100));
-                        }
-                    });
-                    d3.select(window).on("copy", (event) => {
-                        event.clipboardData.setData("text/plain", dot);
-                        event.preventDefault();
-                    });
-                </script>
+                <script id="graph-data" type="application/json">${JSON.stringify(dot).replace(/</g, "\\u003c")}</script>
+                <script type="text/javascript" src="${scriptUri}"></script>
             </body>
             `;
 
@@ -1194,9 +1274,8 @@ export function runSingle(ctx: CtxInit): Cmd {
 }
 
 export function copyRunCommandLine(ctx: CtxInit) {
-    let prevRunnable: RunnableQuickPick | undefined;
     return async () => {
-        const item = await selectRunnable(ctx, prevRunnable);
+        const item = await selectRunnable(ctx, undefined);
         if (!item || !isCargoRunnableArgs(item.runnable.args)) return;
         const args = createCargoArgs(item.runnable.args);
         const commandLine = ["cargo", ...args].join(" ");

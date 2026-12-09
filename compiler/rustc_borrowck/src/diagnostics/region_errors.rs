@@ -1,42 +1,43 @@
 //! Error reporting machinery for lifetime errors.
 
-use rustc_data_structures::fx::FxIndexSet;
-use rustc_errors::{Applicability, Diag, ErrorGuaranteed, MultiSpan};
+use rustc_data_structures::fx::{FxHashMap, FxIndexSet};
+use rustc_errors::{Applicability, Diag, ErrorGuaranteed, MultiSpan, msg};
 use rustc_hir as hir;
 use rustc_hir::GenericBound::Trait;
 use rustc_hir::QPath::Resolved;
 use rustc_hir::WherePredicateKind::BoundPredicate;
+use rustc_hir::def::DefKind;
 use rustc_hir::def::Res::Def;
 use rustc_hir::def_id::DefId;
-use rustc_hir::intravisit::VisitorExt;
+use rustc_hir::intravisit::Visitor;
 use rustc_hir::{PolyTraitRef, TyKind, WhereBoundPredicate};
 use rustc_infer::infer::{NllRegionVariableOrigin, SubregionOrigin};
-use rustc_middle::bug;
 use rustc_middle::hir::place::PlaceBase;
 use rustc_middle::mir::{AnnotationSource, ConstraintCategory, ReturnConstraint};
 use rustc_middle::ty::{
     self, GenericArgs, Region, RegionVid, Ty, TyCtxt, TypeFoldable, TypeVisitor, fold_regions,
 };
-use rustc_span::{Ident, Span, kw};
+use rustc_span::{Ident, Span, Symbol, bug, kw};
 use rustc_trait_selection::error_reporting::InferCtxtErrorExt;
 use rustc_trait_selection::error_reporting::infer::nice_region_error::{
     self, HirTraitObjectVisitor, NiceRegionError, TraitObjectVisitor, find_anon_type,
     find_param_with_region, suggest_adding_lifetime_params,
 };
+use rustc_trait_selection::error_reporting::traits::suggestions::ReturnsVisitor;
 use rustc_trait_selection::infer::InferCtxtExt;
 use rustc_trait_selection::traits::{Obligation, ObligationCtxt};
 use tracing::{debug, instrument, trace};
 
-use super::{OutlivesSuggestionBuilder, RegionName, RegionNameSource};
+use super::{LIMITATION_NOTE, OutlivesSuggestionBuilder, RegionName, RegionNameSource};
+use crate::consumers::OutlivesConstraint;
 use crate::nll::ConstraintDescription;
-use crate::region_infer::values::RegionElement;
-use crate::region_infer::{BlameConstraint, TypeTest};
+use crate::region_infer::{RegionInferenceContext, TypeTest};
 use crate::session_diagnostics::{
     FnMutError, FnMutReturnTypeErr, GenericDoesNotLiveLongEnough, LifetimeOutliveErr,
     LifetimeReturnCategoryErr, RequireStaticErr, VarHereDenote,
 };
 use crate::universal_regions::DefiningTy;
-use crate::{MirBorrowckCtxt, borrowck_errors, fluent_generated as fluent};
+use crate::{MirBorrowckCtxt, borrowck_errors};
 
 impl<'tcx> ConstraintDescription for ConstraintCategory<'tcx> {
     fn description(&self) -> &'static str {
@@ -57,7 +58,8 @@ impl<'tcx> ConstraintDescription for ConstraintCategory<'tcx> {
             ConstraintCategory::OpaqueType => "opaque type ",
             ConstraintCategory::ClosureUpvar(_) => "closure capture ",
             ConstraintCategory::Usage => "this usage ",
-            ConstraintCategory::Predicate(_)
+            ConstraintCategory::SolverRegionConstraint(_)
+            | ConstraintCategory::Predicate(_, _)
             | ConstraintCategory::Boring
             | ConstraintCategory::BoringNoLocation
             | ConstraintCategory::Internal
@@ -104,15 +106,9 @@ pub(crate) enum RegionErrorKind<'tcx> {
     /// A generic bound failure for a type test (`T: 'a`).
     TypeTestError { type_test: TypeTest<'tcx> },
 
-    /// Higher-ranked subtyping error.
-    BoundUniversalRegionError {
-        /// The placeholder free region.
-        longer_fr: RegionVid,
-        /// The region element that erroneously must be outlived by `longer_fr`.
-        error_element: RegionElement<'tcx>,
-        /// The placeholder region.
-        placeholder: ty::PlaceholderRegion<'tcx>,
-    },
+    /// 'p outlives 'r, which does not hold. 'p is always a placeholder
+    /// and 'r is some other region.
+    PlaceholderOutlivesIllegalRegion { longer_fr: RegionVid, illegally_outlived_r: RegionVid },
 
     /// Any other lifetime error.
     RegionError {
@@ -140,7 +136,7 @@ pub(crate) struct ErrorConstraintInfo<'tcx> {
     pub(super) span: Span,
 }
 
-impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
+impl<'tcx> RegionInferenceContext<'tcx> {
     /// Converts a region inference variable into a `ty::Region` that
     /// we can use for error reporting. If `r` is universally bound,
     /// then we use the name that we have on record for it. If `r` is
@@ -148,20 +144,20 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
     /// to find a good name from that. Returns `None` if we can't find
     /// one (e.g., this is just some random part of the CFG).
     pub(super) fn to_error_region(&self, r: RegionVid) -> Option<ty::Region<'tcx>> {
-        self.to_error_region_vid(r).and_then(|r| self.regioncx.region_definition(r).external_name)
+        self.to_error_region_vid(r).and_then(|r| self.region_definition(r).external_name)
     }
 
     /// Returns the `RegionVid` corresponding to the region returned by
     /// `to_error_region`.
     pub(super) fn to_error_region_vid(&self, r: RegionVid) -> Option<RegionVid> {
-        if self.regioncx.universal_regions().is_universal_region(r) {
+        if self.universal_regions().is_universal_region(r) {
             Some(r)
         } else {
             // We just want something nameable, even if it's not
             // actually an upper bound.
-            let upper_bound = self.regioncx.approx_universal_upper_bound(r);
+            let upper_bound = self.approx_universal_upper_bound(r);
 
-            if self.regioncx.upper_bound_in_region_scc(r, upper_bound) {
+            if self.upper_bound_in_region_scc(r, upper_bound) {
                 self.to_error_region_vid(upper_bound)
             } else {
                 None
@@ -185,14 +181,16 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         if let Some(r) = self.to_error_region(fr)
             && let ty::ReLateParam(late_param) = r.kind()
             && let ty::LateParamRegionKind::ClosureEnv = late_param.kind
-            && let DefiningTy::Closure(_, args) = self.regioncx.universal_regions().defining_ty
+            && let DefiningTy::Closure(_, args) = self.universal_regions().defining_ty
         {
             return args.as_closure().kind() == ty::ClosureKind::FnMut;
         }
 
         false
     }
+}
 
+impl<'diag, 'tcx> MirBorrowckCtxt<'_, 'diag, 'tcx> {
     // For generic associated types (GATs) which implied 'static requirement
     // from higher-ranked trait bounds (HRTB). Try to locate span of the trait
     // and the span which bounded to the trait for adding 'static lifetime suggestion
@@ -265,7 +263,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             let Trait(PolyTraitRef { trait_ref, span: trait_span, .. }) = bound else {
                 return;
             };
-            diag.span_note(*trait_span, fluent::borrowck_limitations_implies_static);
+            diag.span_note(*trait_span, LIMITATION_NOTE);
             let Some(generics_fn) = tcx.hir_get_generics(self.body.source.def_id().expect_local())
             else {
                 return;
@@ -295,10 +293,11 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
                 });
             });
         });
-        if suggestions.len() > 0 {
+
+        if !suggestions.is_empty() {
             suggestions.dedup();
-            diag.multipart_suggestion_verbose(
-                fluent::borrowck_restrict_to_static,
+            diag.multipart_suggestion(
+                msg!("consider restricting the type parameter to the `'static` lifetime"),
                 suggestions,
                 Applicability::MaybeIncorrect,
             );
@@ -315,12 +314,12 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
                 RegionErrorKind::TypeTestError { type_test } => {
                     // Try to convert the lower-bound region into something named we can print for
                     // the user.
-                    let lower_bound_region = self.to_error_region(type_test.lower_bound);
+                    let lower_bound_region = self.regioncx.to_error_region(type_test.lower_bound);
 
                     let type_test_span = type_test.span;
 
                     if let Some(lower_bound_region) = lower_bound_region {
-                        let generic_ty = self.name_regions(
+                        let generic_ty = self.regioncx.name_regions(
                             self.infcx.tcx,
                             type_test.generic_kind.to_ty(self.infcx.tcx),
                         );
@@ -330,7 +329,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
                             self.body.source.def_id().expect_local(),
                             type_test_span,
                             Some(origin),
-                            self.name_regions(self.infcx.tcx, type_test.generic_kind),
+                            self.regioncx.name_regions(self.infcx.tcx, type_test.generic_kind),
                             lower_bound_region,
                         ));
                     } else {
@@ -360,28 +359,11 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
                     }
                 }
 
-                RegionErrorKind::BoundUniversalRegionError {
+                RegionErrorKind::PlaceholderOutlivesIllegalRegion {
                     longer_fr,
-                    placeholder,
-                    error_element,
+                    illegally_outlived_r,
                 } => {
-                    let error_vid = self.regioncx.region_from_element(longer_fr, &error_element);
-
-                    // Find the code to blame for the fact that `longer_fr` outlives `error_fr`.
-                    let cause = self
-                        .regioncx
-                        .best_blame_constraint(
-                            longer_fr,
-                            NllRegionVariableOrigin::Placeholder(placeholder),
-                            error_vid,
-                        )
-                        .0
-                        .cause;
-
-                    let universe = placeholder.universe;
-                    let universe_info = self.regioncx.universe_info(universe);
-
-                    universe_info.report_erroneous_element(self, placeholder, error_element, cause);
+                    self.report_erroneous_rvid_reaches_placeholder(longer_fr, illegally_outlived_r)
                 }
 
                 RegionErrorKind::RegionError { fr_origin, longer_fr, shorter_fr, is_reported } => {
@@ -412,6 +394,207 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         outlives_suggestion.add_suggestion(self);
     }
 
+    /// Point at `'static` obligations from the item being called.
+    ///
+    /// ```text
+    /// error[E0521]: borrowed data escapes outside of function
+    ///   --> $DIR/static-impl-obligation.rs:163:9
+    ///    |
+    /// LL |     fn bar<'a>(x: &'a &'a u32) {
+    ///    |            --  - `x` is only valid in the function body
+    ///    |            |
+    ///    |            lifetime `'a` defined here
+    /// LL |         let y: &dyn Foo = x;
+    /// LL |         y.hello();
+    ///    |         ^^^^^^^^^
+    ///    |         |
+    ///    |         `x` escapes the function body here
+    ///    |         argument requires that `'a` must outlive `'static`
+    ///    |
+    /// note: `'static` lifetime requirement from `<(dyn o::Foo + 'static)>::hello` introduced here
+    ///   --> $DIR/static-impl-obligation.rs:158:20
+    ///    |
+    /// LL |     impl dyn Foo + 'static where Self: 'static {
+    ///    |                    ^^^^^^^             ^^^^^^^ lifetime requirement introduced here
+    ///    |                    |
+    ///    |                    lifetime requirement introduced here
+    /// LL |         fn hello(&'static self) where Self: 'static {}
+    ///    |                  ^^^^^^^^^^^^^              ^^^^^^^ lifetime requirement introduced here
+    ///    |                  |
+    ///    |                  lifetime requirement introduced here
+    /// ```
+    fn explain_impl_static_obligation(
+        &self,
+        diag: &mut Diag<'_>,
+        ty: Ty<'tcx>,
+        outlived_fr: RegionVid,
+    ) {
+        let tcx = self.infcx.tcx;
+        if self.regioncx.to_error_region(outlived_fr) != Some(tcx.lifetimes.re_static) {
+            return;
+        }
+        let ty::FnDef(def_id, args) = ty.kind() else {
+            return;
+        };
+        let typing_env = self.infcx.typing_env(self.infcx.param_env);
+        let Ok(Some(instance)) = ty::Instance::try_resolve(
+            tcx,
+            typing_env,
+            def_id,
+            self.infcx.deeply_resolve_ignoring_regions(args.no_bound_vars().unwrap()),
+        ) else {
+            return;
+        };
+        let def_id = instance.def_id();
+        if tcx.is_closure_like(def_id) {
+            // Closures don't have a `fn_sig` query result and cannot introduce the `'static`
+            // obligations this function looks for
+            return;
+        }
+        let mut bounds =
+            tcx.clauses_of(def_id)
+                .instantiate(tcx, instance.args)
+                .into_iter()
+                .map(|(c, sp)| (c.skip_norm_wip().as_predicate(), sp))
+                .filter(|(pred, _)| match pred.kind().skip_binder() {
+                    ty::PredicateKind::Clause(ty::ClauseKind::TypeOutlives(
+                        ty::OutlivesClause(_, lt),
+                    ))
+                    | ty::PredicateKind::Clause(ty::ClauseKind::RegionOutlives(
+                        ty::OutlivesClause(_, lt),
+                    )) if lt.is_static() => true,
+                    _ => false,
+                })
+                .map(|(_, sp)| sp)
+                .collect::<Vec<Span>>();
+
+        let mut labels = FxHashMap::default();
+
+        let parent = tcx.parent(def_id);
+        if let Some(rcvr) =
+            tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip().inputs().skip_binder().first()
+        {
+            // Look at the receiver for `&'static self`, which introduces a `'static` obligation.
+            // ```
+            // impl Foo {
+            //     fn foo(&'static self) {}
+            //            ^^^^^^^^^^^^^
+            // ```
+            if let ty::Ref(region, _, _) = rcvr.kind()
+                && region == tcx.lifetimes.re_static
+                && let Some(assoc) = tcx.opt_associated_item(def_id)
+                && assoc.is_method()
+            {
+                let def_span = tcx.def_span(def_id);
+                // We have a `&'static self` receiver.
+                if let Some(def_id) = def_id.as_local()
+                    && let owner = tcx.expect_hir_owner_node(def_id)
+                    && let Some(decl) = owner.fn_decl()
+                    && let Some(ty) = decl.inputs.first()
+                {
+                    // Point at the `&'static self` receiver.
+                    bounds.push(ty.span);
+                } else if !bounds.iter().any(|sp| sp.overlaps(def_span)) {
+                    // The method is not defined on the local crate, point at the signature instead of
+                    // just the receiver as an approximation. We don't add it if there are already
+                    // other spans with overlap with the def `Span`, as the other will be more specific.
+                    bounds.push(def_span)
+                }
+            }
+
+            if let DefKind::Impl { .. } = tcx.def_kind(parent)
+                && let ty = tcx.type_of(parent).instantiate_identity().skip_norm_wip()
+                && let ty::Dynamic(_, region) = ty.kind()
+                && region == tcx.lifetimes.re_static
+            {
+                // We have a call into a method of either `impl dyn Trait {}` or
+                // `impl dyn Trait + 'static {}`.
+                if let Some(def_id) = parent.as_local()
+                    && let hir::OwnerNode::Item(item) = tcx.expect_hir_owner_node(def_id)
+                    && let hir::ItemKind::Impl(impl_) = item.kind
+                    && let hir::TyKind::TraitObject(_, tagged_ref) = impl_.self_ty.kind
+                {
+                    if tagged_ref.is_static() {
+                        // impl dyn Trait + 'static {
+                        //                  ^^^^^^^ lifetime requirement introduced here
+                        bounds.push(tagged_ref.pointer().ident.span);
+                    } else if tagged_ref.is_implicit() {
+                        // impl dyn Trait {
+                        //      ^^^^^^^^^ `dyn Trait` introduces an...
+                        bounds.push(impl_.self_ty.span);
+                        labels.insert(
+                            impl_.self_ty.span,
+                            "`dyn Trait` introduces an implicit `'static` lifetime requirement",
+                        );
+                    }
+                } else {
+                    // Non-local `impl`, we don't have a way to differentiate between `+ 'static`
+                    // and bare `dyn Trait`. We point at the whole def `Span` for now.
+                    let def_span = tcx.def_span(parent);
+                    if !bounds.iter().any(|sp| sp.overlaps(def_span)) {
+                        bounds.push(def_span);
+                    }
+                }
+            }
+        }
+
+        if !bounds.is_empty() {
+            let mut multispan: MultiSpan = bounds.clone().into();
+            for span in bounds {
+                let label = labels.get(&span).unwrap_or(&"lifetime requirement introduced here");
+                multispan.push_span_label(span, *label);
+            }
+            multispan.push_span_context(tcx.def_span(def_id).shrink_to_lo());
+            if let DefKind::Impl { .. } | DefKind::Trait = tcx.def_kind(parent) {
+                multispan.push_span_context(tcx.def_span(parent).shrink_to_lo());
+            }
+            diag.span_note(
+                multispan,
+                format!(
+                    "`'static` lifetime requirement from `{}` introduced here",
+                    tcx.def_path_str(def_id)
+                ),
+            );
+        }
+    }
+
+    /// Report that `longer_fr: error_vid`, which doesn't hold,
+    /// where `longer_fr` is a placeholder.
+    fn report_erroneous_rvid_reaches_placeholder(
+        &mut self,
+        longer_fr: RegionVid,
+        error_vid: RegionVid,
+    ) {
+        use NllRegionVariableOrigin::*;
+
+        let origin_longer = self.regioncx.definitions[longer_fr].origin;
+
+        let Placeholder(placeholder) = origin_longer else {
+            bug!("Expected {longer_fr:?} to come from placeholder!");
+        };
+
+        // FIXME: Is throwing away the existential region really the best here?
+        let error_region = match self.regioncx.definitions[error_vid].origin {
+            FreeRegion | Existential { .. } => None,
+            Placeholder(other_placeholder) => Some(other_placeholder),
+        };
+
+        // Find the code to blame for the fact that `longer_fr` outlives `error_fr`.
+        let best_blame = self.regioncx.best_blame_constraint(longer_fr, origin_longer, error_vid);
+        let cause = best_blame.to_obligation_cause();
+
+        // FIXME these methods should have better names, and also probably not be this generic.
+        // FIXME note that we *throw away* the error element here! We probably want to
+        // thread it through the computation further down and use it, but there currently isn't
+        // anything there to receive it.
+        self.regioncx.universe_info(placeholder.universe).report_erroneous_element(
+            self,
+            placeholder,
+            error_region,
+            cause,
+        );
+    }
+
     /// Report an error because the universal region `fr` was required to outlive
     /// `outlived_fr` but it is not known to do so. For example:
     ///
@@ -429,17 +612,18 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
     ) {
         debug!("report_region_error(fr={:?}, outlived_fr={:?})", fr, outlived_fr);
 
-        let (blame_constraint, path) =
-            self.regioncx.best_blame_constraint(fr, fr_origin, outlived_fr);
-        let BlameConstraint { category, cause, variance_info, .. } = blame_constraint;
+        let best_blame = self.regioncx.best_blame_constraint(fr, fr_origin, outlived_fr);
+        let OutlivesConstraint { category, span, variance_info, .. } = *best_blame.constraint();
+        let path = best_blame.path();
 
-        debug!("report_region_error: category={:?} {:?} {:?}", category, cause, variance_info);
+        debug!("report_region_error: category={:?} {:?} {:?}", category, span, variance_info);
 
         // Check if we can use one of the "nice region errors".
-        if let (Some(f), Some(o)) = (self.to_error_region(fr), self.to_error_region(outlived_fr)) {
+        if let (Some(f), Some(o)) =
+            (self.regioncx.to_error_region(fr), self.regioncx.to_error_region(outlived_fr))
+        {
             let infer_err = self.infcx.err_ctxt();
-            let nice =
-                NiceRegionError::new_from_span(&infer_err, self.mir_def_id(), cause.span, o, f);
+            let nice = NiceRegionError::new_from_span(&infer_err, self.mir_def_id(), span, o, f);
             if let Some(diag) = nice.try_report_from_nll() {
                 self.buffer_error(diag);
                 return;
@@ -456,10 +640,15 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             fr_is_local, outlived_fr_is_local, category
         );
 
-        let errci = ErrorConstraintInfo { fr, outlived_fr, category, span: cause.span };
+        let errci = ErrorConstraintInfo { fr, outlived_fr, category, span };
 
         let mut diag = match (category, fr_is_local, outlived_fr_is_local) {
-            (ConstraintCategory::Return(kind), true, false) if self.is_closure_fn_mut(fr) => {
+            (ConstraintCategory::SolverRegionConstraint(span), _, _) => self
+                .dcx()
+                .struct_span_err(span, "higher-ranked lifetime bound could not be satisfied"),
+            (ConstraintCategory::Return(kind), true, false)
+                if self.regioncx.is_closure_fn_mut(fr) =>
+            {
                 self.report_fnmut_error(&errci, kind)
             }
             (ConstraintCategory::Assignment, true, false)
@@ -481,19 +670,23 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             }
         };
 
+        if let ConstraintCategory::CallArgument(Some(ty)) = category {
+            self.explain_impl_static_obligation(&mut diag, ty, outlived_fr);
+        }
+
         match variance_info {
             ty::VarianceDiagInfo::None => {}
             ty::VarianceDiagInfo::Invariant { ty, param_index } => {
                 let (desc, note) = match ty.kind() {
                     ty::RawPtr(ty, mutbl) => {
-                        assert_eq!(*mutbl, hir::Mutability::Mut);
+                        assert_eq!(mutbl, hir::Mutability::Mut);
                         (
                             format!("a mutable pointer to `{}`", ty),
                             "mutable pointers are invariant over their type parameter".to_string(),
                         )
                     }
                     ty::Ref(_, inner_ty, mutbl) => {
-                        assert_eq!(*mutbl, hir::Mutability::Mut);
+                        assert_eq!(mutbl, hir::Mutability::Mut);
                         (
                             format!("a mutable reference to `{inner_ty}`"),
                             "mutable references are invariant over their type parameter"
@@ -504,7 +697,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
                         let generic_arg = args[param_index as usize];
                         let identity_args =
                             GenericArgs::identity_for_item(self.infcx.tcx, adt.did());
-                        let base_ty = Ty::new_adt(self.infcx.tcx, *adt, identity_args);
+                        let base_ty = Ty::new_adt(self.infcx.tcx, adt, identity_args);
                         let base_generic_arg = identity_args[param_index as usize];
                         let adt_desc = adt.descr();
 
@@ -517,9 +710,9 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
                         (desc, note)
                     }
                     ty::FnDef(def_id, _) => {
-                        let name = self.infcx.tcx.item_name(*def_id);
-                        let identity_args = GenericArgs::identity_for_item(self.infcx.tcx, *def_id);
-                        let desc = format!("a function pointer to `{name}`");
+                        let name = self.infcx.tcx.item_name(def_id);
+                        let identity_args = GenericArgs::identity_for_item(self.infcx.tcx, def_id);
+                        let desc = format!("the function item type defined by `{name}`");
                         let note = format!(
                             "the function `{name}` is invariant over the parameter `{}`",
                             identity_args[param_index as usize]
@@ -534,23 +727,21 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             }
         }
 
-        self.add_placeholder_from_predicate_note(&mut diag, &path);
-        self.add_sized_or_copy_bound_info(&mut diag, category, &path);
+        self.add_placeholder_from_predicate_note(&mut diag, path);
+        self.add_sized_or_copy_bound_info(&mut diag, category, path);
 
-        for constraint in &path {
+        for constraint in path {
             if let ConstraintCategory::Cast { is_raw_ptr_dyn_type_cast: true, .. } =
                 constraint.category
             {
                 diag.span_note(
                     constraint.span,
-                    format!("raw pointer casts of trait objects cannot extend lifetimes"),
+                    "raw pointer casts of trait objects cannot extend lifetimes",
                 );
-                diag.note(format!(
-                    "this was previously accepted by the compiler but was changed recently"
-                ));
-                diag.help(format!(
-                    "see <https://github.com/rust-lang/rust/issues/141402> for more information"
-                ));
+                diag.note("this was previously accepted by the compiler but was changed recently");
+                diag.help(
+                    "see <https://github.com/rust-lang/rust/issues/141402> for more information",
+                );
             }
         }
 
@@ -577,12 +768,12 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         &self,
         errci: &ErrorConstraintInfo<'tcx>,
         kind: ReturnConstraint,
-    ) -> Diag<'infcx> {
+    ) -> Diag<'diag> {
         let ErrorConstraintInfo { outlived_fr, span, .. } = errci;
 
         let mut output_ty = self.regioncx.universal_regions().unnormalized_output_ty;
-        if let ty::Alias(ty::Opaque, ty::AliasTy { def_id, .. }) = *output_ty.kind() {
-            output_ty = self.infcx.tcx.type_of(def_id).instantiate_identity()
+        if let ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. }) = output_ty.kind() {
+            output_ty = self.infcx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip()
         };
 
         debug!("report_fnmut_error: output_ty={:?}", output_ty);
@@ -590,7 +781,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         let err = FnMutError {
             span: *span,
             ty_err: match output_ty.kind() {
-                ty::Coroutine(def, ..) if self.infcx.tcx.coroutine_is_async(*def) => {
+                ty::Coroutine(def, ..) if self.infcx.tcx.coroutine_is_async(def) => {
                     FnMutReturnTypeErr::ReturnAsyncBlock { span: *span }
                 }
                 _ if output_ty.contains_closure() => {
@@ -640,27 +831,27 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
     ///   --> $DIR/lifetime-bound-will-change-warning.rs:44:5
     ///    |
     /// LL | fn test2<'a>(x: &'a Box<Fn()+'a>) {
-    ///    |              - `x` is a reference that is only valid in the function body
+    ///    |              - `x` is only valid in the function body
     /// LL |     // but ref_obj will not, so warn.
     /// LL |     ref_obj(x)
     ///    |     ^^^^^^^^^^ `x` escapes the function body here
     /// ```
     #[instrument(level = "debug", skip(self))]
-    fn report_escaping_data_error(&self, errci: &ErrorConstraintInfo<'tcx>) -> Diag<'infcx> {
+    fn report_escaping_data_error(&self, errci: &ErrorConstraintInfo<'tcx>) -> Diag<'diag> {
         let ErrorConstraintInfo { span, category, .. } = errci;
 
         let fr_name_and_span = self.regioncx.get_var_name_and_span_for_region(
             self.infcx.tcx,
             self.body,
-            &self.local_names(),
-            &self.upvars,
+            self.local_names(),
+            self.upvars,
             errci.fr,
         );
         let outlived_fr_name_and_span = self.regioncx.get_var_name_and_span_for_region(
             self.infcx.tcx,
             self.body,
-            &self.local_names(),
-            &self.upvars,
+            self.local_names(),
+            self.upvars,
             errci.outlived_fr,
         );
 
@@ -673,12 +864,14 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             || (*category == ConstraintCategory::Assignment
                 && self.regioncx.universal_regions().defining_ty.is_fn_def())
             || self.regioncx.universal_regions().defining_ty.is_const()
+            || (fr_name_and_span.is_none()
+                && self.regioncx.universal_regions().defining_ty.is_fn_def())
         {
             return self.report_general_error(errci);
         }
 
         let mut diag =
-            borrowck_errors::borrowed_data_escapes_closure(self.infcx.tcx, *span, escapes_from);
+            borrowck_errors::borrowed_data_escapes_closure(self.dcx(), *span, escapes_from);
 
         if let Some((Some(outlived_fr_name), outlived_fr_span)) = outlived_fr_name_and_span {
             diag.span_label(
@@ -690,9 +883,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         if let Some((Some(fr_name), fr_span)) = fr_name_and_span {
             diag.span_label(
                 fr_span,
-                format!(
-                    "`{fr_name}` is a reference that is only valid in the {escapes_from} body",
-                ),
+                format!("`{fr_name}` is only valid in the {escapes_from} body"),
             );
 
             diag.span_label(*span, format!("`{fr_name}` escapes the {escapes_from} body here"));
@@ -712,26 +903,26 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         // Only show an extra note if we can find an 'error region' for both of the region
         // variables. This avoids showing a noisy note that just mentions 'synthetic' regions
         // that don't help the user understand the error.
-        match (self.to_error_region(errci.fr), self.to_error_region(errci.outlived_fr)) {
-            (Some(f), Some(o)) => {
-                self.maybe_suggest_constrain_dyn_trait_impl(&mut diag, f, o, category);
+        if let (Some(f), Some(o)) = (
+            self.regioncx.to_error_region(errci.fr),
+            self.regioncx.to_error_region(errci.outlived_fr),
+        ) {
+            self.maybe_suggest_constrain_dyn_trait_impl(&mut diag, f, o, category);
 
-                let fr_region_name = self.give_region_a_name(errci.fr).unwrap();
-                fr_region_name.highlight_region_name(&mut diag);
-                let outlived_fr_region_name = self.give_region_a_name(errci.outlived_fr).unwrap();
-                outlived_fr_region_name.highlight_region_name(&mut diag);
+            let fr_region_name = self.give_region_a_name(errci.fr).unwrap();
+            fr_region_name.highlight_region_name(&mut diag);
+            let outlived_fr_region_name = self.give_region_a_name(errci.outlived_fr).unwrap();
+            outlived_fr_region_name.highlight_region_name(&mut diag);
 
-                diag.span_label(
-                    *span,
-                    format!(
-                        "{}requires that `{}` must outlive `{}`",
-                        category.description(),
-                        fr_region_name,
-                        outlived_fr_region_name,
-                    ),
-                );
-            }
-            _ => {}
+            diag.span_label(
+                *span,
+                format!(
+                    "{}requires that `{}` must outlive `{}`",
+                    category.description(),
+                    fr_region_name,
+                    outlived_fr_region_name,
+                ),
+            );
         }
 
         diag
@@ -752,8 +943,8 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
     ///    |     ^^^^^^^^^^^^^^ function was supposed to return data with lifetime `'a` but it
     ///    |                    is returning data with lifetime `'b`
     /// ```
-    fn report_general_error(&self, errci: &ErrorConstraintInfo<'tcx>) -> Diag<'infcx> {
-        let ErrorConstraintInfo { fr, outlived_fr, span, category, .. } = errci;
+    fn report_general_error(&self, errci: &ErrorConstraintInfo<'tcx>) -> Diag<'diag> {
+        let ErrorConstraintInfo { fr, outlived_fr, span, category } = errci;
 
         let mir_def_name = self.infcx.tcx.def_descr(self.mir_def_id().to_def_id());
 
@@ -796,8 +987,174 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         self.suggest_adding_lifetime_params(&mut diag, *fr, *outlived_fr);
         self.suggest_move_on_borrowing_closure(&mut diag);
         self.suggest_deref_closure_return(&mut diag);
+        self.point_at_dyn_trait_in_field_def(&mut diag, *span, *outlived_fr);
 
         diag
+    }
+
+    /// When a returned value has a field with a lifetime that isn't `'static`, and the requirement
+    /// comes from a `dyn Trait` with an implicit `'static` in the given field, point at the trait
+    /// object in the definition and suggest constraining it with a lifetime.
+    fn point_at_dyn_trait_in_field_def(
+        &self,
+        diag: &mut Diag<'_>,
+        span: Span,
+        outlived_fr: RegionVid,
+    ) {
+        let Some(outlived_f) = self.regioncx.to_error_region(outlived_fr) else { return };
+        if outlived_f.kind() != ty::ReStatic {
+            return;
+        }
+        let Some(body_id) = self.infcx.tcx.hir_node_by_def_id(self.mir_def_id()).body_id() else {
+            return;
+        };
+        let mut visitor = ReturnsVisitor::default();
+        visitor.visit_body(self.infcx.tcx.hir_body(body_id));
+        if visitor.returns.is_empty() {
+            return;
+        }
+
+        enum NameOrPos {
+            Name(Symbol),
+            Pos(usize),
+        }
+
+        for ret in visitor.returns {
+            let (def_id, lit_field) = match ret.kind {
+                hir::ExprKind::Struct(hir::QPath::Resolved(_, path), fields, _tail) => {
+                    let Def(_, def_id) = path.res else { continue };
+                    let Some(def_id) = def_id.as_local() else { continue };
+                    let Some(field) = fields.iter().find(|f| f.expr.span.contains(span)) else {
+                        continue;
+                    };
+                    (def_id, NameOrPos::Name(field.ident.name))
+                }
+                hir::ExprKind::Call(callee, args)
+                    if let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = callee.kind =>
+                {
+                    let Def(_, def_id) = path.res else { continue };
+                    let Some(def_id) = def_id.as_local() else { continue };
+                    let Some((pos, _)) =
+                        args.iter().enumerate().find(|(_, a)| a.span.contains(span))
+                    else {
+                        continue;
+                    };
+                    (def_id, NameOrPos::Pos(pos))
+                }
+                _ => continue,
+            };
+            let (def_spans, fields, generics) = match self.infcx.tcx.hir_node_by_def_id(def_id) {
+                hir::Node::Item(item) => match item.kind {
+                    hir::ItemKind::Struct(name, generics, data) => {
+                        let (hir::VariantData::Struct { fields, .. }
+                        | hir::VariantData::Tuple(fields, ..)) = data
+                        else {
+                            continue;
+                        };
+                        (vec![name.span], fields, generics)
+                    }
+                    _ => continue,
+                },
+                hir::Node::Variant(variant) => {
+                    let hir::VariantData::Struct { fields, .. } = variant.data else { continue };
+                    let parent = self.infcx.tcx.parent(def_id.into());
+                    let mut def_spans = vec![self.infcx.tcx.def_span(parent).shrink_to_lo()];
+                    let generics = if let DefKind::Variant = self.infcx.tcx.def_kind(parent) {
+                        let parent = self.infcx.tcx.parent(parent);
+                        def_spans.push(self.infcx.tcx.def_span(parent).shrink_to_lo());
+                        self.infcx
+                            .tcx
+                            .hir_get_generics(parent.expect_local())
+                            .expect("item with no generics?")
+                    } else {
+                        self.infcx
+                            .tcx
+                            .hir_get_generics(parent.expect_local())
+                            .expect("item with no generics?")
+                    };
+                    (def_spans, fields, generics)
+                }
+                hir::Node::Ctor(data) => {
+                    let hir::VariantData::Tuple(fields, ..) = data else { continue };
+                    let parent = self.infcx.tcx.parent(def_id.into());
+                    let mut def_spans = vec![self.infcx.tcx.def_span(parent).shrink_to_lo()];
+                    let generics = if let DefKind::Variant = self.infcx.tcx.def_kind(parent) {
+                        let parent = self.infcx.tcx.parent(parent);
+                        def_spans.push(self.infcx.tcx.def_span(parent).shrink_to_lo());
+                        self.infcx
+                            .tcx
+                            .hir_get_generics(parent.expect_local())
+                            .expect("item with no generics?")
+                    } else {
+                        self.infcx
+                            .tcx
+                            .hir_get_generics(parent.expect_local())
+                            .expect("item with no generics?")
+                    };
+                    (def_spans, *fields, generics)
+                }
+                _ => continue,
+            };
+
+            let Some((_, f)) = fields.iter().enumerate().find(|(i, f)| match lit_field {
+                NameOrPos::Name(name) => f.ident.name == name,
+                NameOrPos::Pos(pos) => *i == pos,
+            }) else {
+                continue;
+            };
+
+            let mut v = ty::TraitObjectVisitor(vec![]);
+            v.visit_ty_unambig(f.ty);
+
+            if v.0.is_empty() {
+                // No trait object found in this return
+                continue;
+            }
+
+            let mut span: MultiSpan = v.0.iter().map(|x| x.span).collect::<Vec<_>>().into();
+            // Display the item and variant lines.
+            for def_span in def_spans {
+                span.push_span_context(def_span);
+            }
+            // Display the field's line (even if different to its type's).
+            span.push_span_context(f.ident.span);
+            // Display the type's start line (even if different to its type's).
+            span.push_span_context(f.ty.span.shrink_to_lo());
+            let (these, s, introduce) = if v.0.len() == 1 {
+                ("this", "", "introduces")
+            } else {
+                ("these", "s", "introduce")
+            };
+            diag.span_note(
+                span,
+                format!("{these} `dyn Trait`{s} {introduce} an implicit `'static` obligation"),
+            );
+            let suggestion_param_name = generics
+                .params
+                .iter()
+                .filter(|p| matches!(p.kind, hir::GenericParamKind::Lifetime { .. }))
+                .map(|p| p.name.ident().name)
+                .find(|i| *i != kw::UnderscoreLifetime);
+            if let Some(name) = suggestion_param_name {
+                let msg = "consider using an explicit lifetime";
+                let mut sugg = vec![];
+                for ty in v.0 {
+                    sugg.push((ty.span.shrink_to_hi(), format!(" + {name}")));
+                }
+                diag.multipart_suggestion(msg, sugg, Applicability::MachineApplicable);
+            } else {
+                let msg = "consider introducing an explicit lifetime";
+                let mut sugg = vec![match generics.span_for_lifetime_suggestion() {
+                    Some(span) => (span, "'a, ".to_string()),
+                    None => (generics.span, "<'a>".to_string()),
+                }];
+                for ty in v.0 {
+                    sugg.push((ty.span.shrink_to_hi(), " + 'a".to_string()));
+                }
+                diag.multipart_suggestion(msg, sugg, Applicability::MachineApplicable);
+            }
+            return;
+        }
     }
 
     /// Adds a suggestion to errors where an `impl Trait` is returned.
@@ -818,7 +1175,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         outlived_fr: RegionVid,
     ) {
         if let (Some(f), Some(outlived_f)) =
-            (self.to_error_region(fr), self.to_error_region(outlived_fr))
+            (self.regioncx.to_error_region(fr), self.regioncx.to_error_region(outlived_fr))
         {
             if outlived_f.kind() != ty::ReStatic {
                 return;
@@ -872,6 +1229,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             for alias_ty in alias_tys {
                 if alias_ty.span.desugaring_kind().is_some() {
                     // Skip `async` desugaring `impl Future`.
+                    continue;
                 }
                 if let TyKind::TraitObject(_, lt) = alias_ty.kind {
                     if lt.kind == hir::LifetimeKind::ImplicitObjectLifetimeDefault {
@@ -888,7 +1246,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
                 spans_suggs.push((alias_span.shrink_to_hi(), "<'a>".to_string()));
             }
 
-            diag.multipart_suggestion_verbose(
+            diag.multipart_suggestion(
                 format!(
                     "to declare that the trait object {captures}, you can add a lifetime parameter `'a` in the type alias"
                 ),
@@ -916,7 +1274,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         debug!(?fn_did, ?args);
 
         // Only suggest this on function calls, not closures
-        let ty = tcx.type_of(fn_did).instantiate_identity();
+        let ty = tcx.type_of(fn_did).instantiate_identity().skip_norm_wip();
         debug!("ty: {:?}, ty.kind: {:?}", ty, ty.kind());
         if let ty::Closure(_, _) = ty.kind() {
             return;
@@ -924,8 +1282,8 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         let Ok(Some(instance)) = ty::Instance::try_resolve(
             tcx,
             self.infcx.typing_env(self.infcx.param_env),
-            *fn_did,
-            self.infcx.resolve_vars_if_possible(args),
+            fn_did,
+            self.infcx.deeply_resolve_ignoring_regions(args.no_bound_vars().unwrap()),
         ) else {
             return;
         };
@@ -966,12 +1324,18 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             debug!("trait spans found: {:?}", traits);
             for span in &traits {
                 let mut multi_span: MultiSpan = vec![*span].into();
-                multi_span.push_span_label(*span, fluent::borrowck_implicit_static);
-                multi_span.push_span_label(ident.span, fluent::borrowck_implicit_static_introduced);
+                multi_span.push_span_label(
+                    *span,
+                    msg!("this has an implicit `'static` lifetime requirement"),
+                );
+                multi_span.push_span_label(
+                    ident.span,
+                    msg!("calling this method introduces the `impl`'s `'static` requirement"),
+                );
                 err.subdiagnostic(RequireStaticErr::UsedImpl { multi_span });
                 err.span_suggestion_verbose(
                     span.shrink_to_hi(),
-                    fluent::borrowck_implicit_static_relax,
+                    msg!("consider relaxing the implicit `'static` requirement"),
                     " + '_",
                     Applicability::MaybeIncorrect,
                 );
@@ -982,7 +1346,9 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
     }
 
     fn suggest_adding_lifetime_params(&self, diag: &mut Diag<'_>, sub: RegionVid, sup: RegionVid) {
-        let (Some(sub), Some(sup)) = (self.to_error_region(sub), self.to_error_region(sup)) else {
+        let (Some(sub), Some(sup)) =
+            (self.regioncx.to_error_region(sub), self.regioncx.to_error_region(sup))
+        else {
             return;
         };
 
@@ -1030,7 +1396,8 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         else {
             return;
         };
-        let ty::Closure(_, args) = *tcx.type_of(closure_def_id).instantiate_identity().kind()
+        let ty::Closure(_, args) =
+            tcx.type_of(closure_def_id).instantiate_identity().skip_norm_wip().kind()
         else {
             return;
         };
@@ -1052,7 +1419,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         let liberated_sig = tcx.liberate_late_bound_regions(closure_def_id.to_def_id(), args.sig());
         let mut peeled_ty = liberated_sig.output();
         let mut count = 0;
-        while let ty::Ref(_, ref_ty, _) = *peeled_ty.kind() {
+        while let ty::Ref(_, ref_ty, _) = peeled_ty.kind() {
             peeled_ty = ref_ty;
             count += 1;
         }
@@ -1061,14 +1428,14 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         }
 
         // Build a new closure where the return type is an owned value, instead of a ref.
+        // The new closure is safe, but otherwise has the same ABI, splat, and c-variadic.
+        let fn_sig_kind = liberated_sig.fn_sig_kind.set_safety(hir::Safety::Safe);
         let closure_sig_as_fn_ptr_ty = Ty::new_fn_ptr(
             tcx,
             ty::Binder::dummy(tcx.mk_fn_sig(
                 liberated_sig.inputs().iter().copied(),
                 peeled_ty,
-                liberated_sig.c_variadic,
-                hir::Safety::Safe,
-                rustc_abi::ExternAbi::Rust,
+                fn_sig_kind,
             )),
         );
         let closure_ty = Ty::new_closure(
@@ -1123,18 +1490,24 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
             }
         });
 
-        let preds = tcx.predicates_of(method_def_id).instantiate(tcx, args);
+        let clauses = tcx.clauses_of(method_def_id).instantiate(tcx, args);
 
-        let ocx = ObligationCtxt::new(&self.infcx);
-        ocx.register_obligations(preds.iter().map(|(pred, span)| {
-            trace!(?pred);
-            Obligation::misc(tcx, span, self.mir_def_id(), self.infcx.param_env, pred)
+        let ocx = ObligationCtxt::new(self.infcx);
+        ocx.register_obligations(clauses.iter().map(|(clause, span)| {
+            trace!(?clause);
+            Obligation::misc(
+                tcx,
+                span,
+                self.mir_def_id(),
+                self.infcx.param_env,
+                clause.skip_norm_wip(),
+            )
         }));
 
-        if ocx.evaluate_obligations_error_on_ambiguity().is_empty() && count > 0 {
+        if ocx.evaluate_obligations_error_on_ambiguity().no_errors() && count > 0 {
             diag.span_suggestion_verbose(
                 tcx.hir_body(*body).value.peel_blocks().span.shrink_to_lo(),
-                fluent::borrowck_dereference_suggestion,
+                msg!("dereference the return value"),
                 "*".repeat(count),
                 Applicability::MachineApplicable,
             );
@@ -1178,7 +1551,7 @@ impl<'infcx, 'tcx> MirBorrowckCtxt<'_, 'infcx, 'tcx> {
         if let Some(closure_span) = closure_span {
             diag.span_suggestion_verbose(
                 closure_span,
-                fluent::borrowck_move_closure_suggestion,
+                msg!("consider adding 'move' keyword before the nested closure"),
                 "move ",
                 Applicability::MaybeIncorrect,
             );

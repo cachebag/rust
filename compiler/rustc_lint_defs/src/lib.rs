@@ -1,23 +1,28 @@
+// tidy-alphabetical-start
+#![allow(internal_features)]
+#![feature(allow_internal_unstable)]
+#![feature(default_field_values)]
+// tidy-alphabetical-end
+
 use std::borrow::Cow;
 use std::fmt::Display;
 
-use rustc_ast::AttrId;
-use rustc_ast::attr::AttributeExt;
-use rustc_data_structures::fx::FxIndexSet;
-use rustc_data_structures::stable_hasher::{
-    HashStable, StableCompare, StableHasher, ToStableHashKey,
-};
-use rustc_error_messages::{DiagArgValue, IntoDiagArg, MultiSpan};
-use rustc_hir_id::{HashStableContext, HirId, ItemLocalId};
-use rustc_macros::{Decodable, Encodable, HashStable_Generic};
-use rustc_span::def_id::DefPathHash;
-pub use rustc_span::edition::Edition;
-use rustc_span::{Ident, Span, Symbol, sym};
+pub use lint_name::LintName;
+use rustc_ast::attr::version::RustcVersion;
+use rustc_data_structures::fx::FxIndexMap;
+use rustc_data_structures::stable_hash::{StableCompare, StableHash, StableHashCtxt, StableHasher};
+use rustc_error_messages::{DiagArgValue, IntoDiagArg};
+use rustc_hir_id::HirId;
+use rustc_macros::{Decodable, Encodable, StableHash};
+use rustc_span::edition::Edition;
+use rustc_span::{AttrId, Ident, Symbol, sym};
 use serde::{Deserialize, Serialize};
 
 pub use self::Level::*;
+use crate::Reflectiveness::{NonReflective, Reflective};
 
 pub mod builtin;
+mod lint_name;
 
 #[macro_export]
 macro_rules! pluralize {
@@ -105,90 +110,54 @@ pub enum Applicability {
 /// have that amount of lints listed. `u16` values should therefore suffice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Encodable, Decodable)]
 pub enum LintExpectationId {
-    /// Used for lints emitted during the `EarlyLintPass`. This id is not
-    /// hash stable and should not be cached.
-    Unstable { attr_id: AttrId, lint_index: Option<u16> },
-    /// The [`HirId`] that the lint expectation is attached to. This id is
-    /// stable and can be cached. The additional index ensures that nodes with
-    /// several expectations can correctly match diagnostics to the individual
-    /// expectation.
-    Stable { hir_id: HirId, attr_index: u16, lint_index: Option<u16> },
+    Unstable(UnstableLintExpectationId),
+    Stable(StableLintExpectationId),
 }
 
-impl LintExpectationId {
-    pub fn is_stable(&self) -> bool {
-        match self {
-            LintExpectationId::Unstable { .. } => false,
-            LintExpectationId::Stable { .. } => true,
-        }
-    }
+/// Used for lints emitted during the `EarlyLintPass`. This id is not hash
+/// stable and should not be cached.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Encodable, Decodable)]
+pub struct UnstableLintExpectationId {
+    pub attr_id: AttrId,
+    pub lint_index: u16,
+}
 
-    pub fn get_lint_index(&self) -> Option<u16> {
-        let (LintExpectationId::Unstable { lint_index, .. }
-        | LintExpectationId::Stable { lint_index, .. }) = self;
-
-        *lint_index
-    }
-
-    pub fn set_lint_index(&mut self, new_lint_index: Option<u16>) {
-        let (LintExpectationId::Unstable { lint_index, .. }
-        | LintExpectationId::Stable { lint_index, .. }) = self;
-
-        *lint_index = new_lint_index
+impl From<UnstableLintExpectationId> for LintExpectationId {
+    fn from(id: UnstableLintExpectationId) -> LintExpectationId {
+        LintExpectationId::Unstable(id)
     }
 }
 
-impl<HCX: HashStableContext> HashStable<HCX> for LintExpectationId {
+/// The [`HirId`] that the lint expectation is attached to. This id is stable
+/// and can be cached. The additional index ensures that nodes with several
+/// expectations can correctly match diagnostics to the individual expectation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Encodable, Decodable)]
+pub struct StableLintExpectationId {
+    pub hir_id: HirId,
+    pub lint_index: u16,
+}
+
+impl StableHash for StableLintExpectationId {
     #[inline]
-    fn hash_stable(&self, hcx: &mut HCX, hasher: &mut StableHasher) {
-        match self {
-            LintExpectationId::Stable { hir_id, attr_index, lint_index: Some(lint_index) } => {
-                hir_id.hash_stable(hcx, hasher);
-                attr_index.hash_stable(hcx, hasher);
-                lint_index.hash_stable(hcx, hasher);
-            }
-            _ => {
-                unreachable!(
-                    "HashStable should only be called for filled and stable `LintExpectationId`"
-                )
-            }
-        }
+    fn stable_hash<Hcx: StableHashCtxt>(&self, hcx: &mut Hcx, hasher: &mut StableHasher) {
+        let StableLintExpectationId { hir_id, lint_index } = self;
+
+        hir_id.stable_hash(hcx, hasher);
+        lint_index.stable_hash(hcx, hasher);
     }
 }
 
-impl<HCX: HashStableContext> ToStableHashKey<HCX> for LintExpectationId {
-    type KeyType = (DefPathHash, ItemLocalId, u16, u16);
-
-    #[inline]
-    fn to_stable_hash_key(&self, hcx: &HCX) -> Self::KeyType {
-        match self {
-            LintExpectationId::Stable { hir_id, attr_index, lint_index: Some(lint_index) } => {
-                let (def_path_hash, lint_idx) = hir_id.to_stable_hash_key(hcx);
-                (def_path_hash, lint_idx, *attr_index, *lint_index)
-            }
-            _ => {
-                unreachable!("HashStable should only be called for a filled `LintExpectationId`")
-            }
-        }
+impl From<StableLintExpectationId> for LintExpectationId {
+    fn from(id: StableLintExpectationId) -> LintExpectationId {
+        LintExpectationId::Stable(id)
     }
 }
 
 /// Setting for how to handle a lint.
 ///
 /// See: <https://doc.rust-lang.org/rustc/lints/levels.html>
-#[derive(
-    Clone,
-    Copy,
-    PartialEq,
-    PartialOrd,
-    Eq,
-    Ord,
-    Debug,
-    Hash,
-    Encodable,
-    Decodable,
-    HashStable_Generic
-)]
+#[derive(Clone, Copy, PartialEq, PartialOrd, Eq, Ord, Debug, Hash)]
+#[derive(Encodable, Decodable, StableHash)]
 pub enum Level {
     /// The `allow` level will not issue any message.
     Allow,
@@ -247,31 +216,19 @@ impl Level {
         }
     }
 
-    /// Converts an `Attribute` to a level.
-    pub fn from_attr(attr: &impl AttributeExt) -> Option<(Self, Option<LintExpectationId>)> {
-        attr.name().and_then(|name| Self::from_symbol(name, || Some(attr.id())))
+    /// Converts an `Option<Symbol>` to a level.
+    pub fn from_opt_symbol(s: Option<Symbol>) -> Option<Self> {
+        s.and_then(Self::from_symbol)
     }
 
     /// Converts a `Symbol` to a level.
-    pub fn from_symbol(
-        s: Symbol,
-        id: impl FnOnce() -> Option<AttrId>,
-    ) -> Option<(Self, Option<LintExpectationId>)> {
+    pub fn from_symbol(s: Symbol) -> Option<Self> {
         match s {
-            sym::allow => Some((Level::Allow, None)),
-            sym::expect => {
-                if let Some(attr_id) = id() {
-                    Some((
-                        Level::Expect,
-                        Some(LintExpectationId::Unstable { attr_id, lint_index: None }),
-                    ))
-                } else {
-                    None
-                }
-            }
-            sym::warn => Some((Level::Warn, None)),
-            sym::deny => Some((Level::Deny, None)),
-            sym::forbid => Some((Level::Forbid, None)),
+            sym::allow => Some(Level::Allow),
+            sym::expect => Some(Level::Expect),
+            sym::warn => Some(Level::Warn),
+            sym::deny => Some(Level::Deny),
+            sym::forbid => Some(Level::Forbid),
             _ => None,
         }
     }
@@ -334,24 +291,30 @@ pub struct Lint {
 
     /// Starting at the given edition, default to the given lint level. If this is `None`, then use
     /// `default_level`.
-    pub edition_lint_opts: Option<(Edition, Level)>,
+    pub edition_lint_opts: Option<(Edition, Level)> = None,
 
     /// `true` if this lint is reported even inside expansions of external macros.
-    pub report_in_external_macro: bool,
+    pub report_in_external_macro: bool = false,
 
-    pub future_incompatible: Option<FutureIncompatibleInfo>,
+    pub future_incompatible: Option<FutureIncompatibleInfo> = None,
 
     /// `true` if this lint is being loaded by another tool (e.g. Clippy).
-    pub is_externally_loaded: bool,
+    pub is_externally_loaded: bool = false,
 
     /// `Some` if this lint is feature gated, otherwise `None`.
-    pub feature_gate: Option<Symbol>,
+    pub feature_gate: Option<Symbol> = None,
 
-    pub crate_level_only: bool,
+    pub crate_level_only: bool = false,
 
     /// `true` if this lint should not be filtered out under any circustamces
     /// (e.g. the unknown_attributes lint)
-    pub eval_always: bool,
+    pub eval_always: bool = false,
+
+    /// `true` if this lint is unaffected by `-D warnings`
+    pub ignore_deny_warnings: bool = false,
+
+    /// Used to avoid lints which would affect MSRV
+    pub rust_version: Option<RustcVersion> = None,
 }
 
 /// Extra information for a future incompatibility lint.
@@ -364,7 +327,7 @@ pub struct FutureIncompatibleInfo {
     ///
     /// Set to false for lints that already include a more detailed
     /// explanation.
-    pub explain_reason: bool,
+    pub explain_reason: bool = true,
     /// If set to `true`, this will make future incompatibility warnings show up in cargo's
     /// reports.
     ///
@@ -376,7 +339,7 @@ pub struct FutureIncompatibleInfo {
     /// After a lint has been in this state for a while, consider setting this to true, so it
     /// warns for everyone. It is a good signal that it is ready if you can determine that all
     /// or most affected crates on crates.io have been updated.
-    pub report_in_deps: bool,
+    pub report_in_deps: bool = false,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -484,21 +447,6 @@ pub enum FutureIncompatibilityReason {
     /// equivalent to
     /// [`FutureIncompatibilityReason::FutureReleaseError`].
     Custom(&'static str, ReleaseFcw),
-
-    /// Using the declare_lint macro a reason always needs to be specified.
-    /// So, this case can't actually be reached but a variant needs to exist for it.
-    /// Any code panics on seeing this variant. Do not use.
-    Unreachable,
-}
-
-impl FutureIncompatibleInfo {
-    pub const fn default_fields_for_macro() -> Self {
-        FutureIncompatibleInfo {
-            reason: FutureIncompatibilityReason::Unreachable,
-            explain_reason: true,
-            report_in_deps: false,
-        }
-    }
 }
 
 impl FutureIncompatibilityReason {
@@ -512,7 +460,6 @@ impl FutureIncompatibilityReason {
             FutureIncompatibilityReason::FutureReleaseError(_)
             | FutureIncompatibilityReason::FutureReleaseSemanticsChange(_)
             | FutureIncompatibilityReason::Custom(_, _) => None,
-            Self::Unreachable => unreachable!(),
         }
     }
 
@@ -525,7 +472,6 @@ impl FutureIncompatibilityReason {
             | Self::EditionSemanticsChange(edition_fcw)
             | Self::EditionAndFutureReleaseError(edition_fcw)
             | Self::EditionAndFutureReleaseSemanticsChange(edition_fcw) => edition_fcw.to_string(),
-            Self::Unreachable => unreachable!(),
         }
     }
 }
@@ -555,19 +501,36 @@ impl Display for EditionFcw {
 }
 
 impl Lint {
-    pub const fn default_fields_for_macro() -> Self {
-        Lint {
-            name: "",
-            default_level: Level::Forbid,
-            desc: "",
-            edition_lint_opts: None,
-            is_externally_loaded: false,
-            report_in_external_macro: false,
-            future_incompatible: None,
-            feature_gate: None,
-            crate_level_only: false,
-            eval_always: false,
+    // FIXME(const-hack): This is used so that `declare_lint` can declare an MSRV statically.
+    // `RustcVersion::parse_str_strict` should ideally be used instead.
+    pub const fn parse_rust_version(version: &str) -> RustcVersion {
+        const fn parse_part(input: &mut &[u8]) -> u16 {
+            let mut val = 0;
+            let mut idx = 0;
+            while idx < input.len() {
+                let v = input[idx];
+                match v {
+                    b'0'..=b'9' => {
+                        val = val * 10 + (v - b'0') as u16;
+                    }
+                    b'.' => {
+                        idx += 1;
+                        break;
+                    }
+                    _ => panic!("invalid character in version"),
+                }
+                idx += 1;
+            }
+            *input = input.split_at(idx).1;
+            val
         }
+
+        let mut bytes = version.as_bytes();
+        let major = parse_part(&mut bytes);
+        let minor = parse_part(&mut bytes);
+        let patch = parse_part(&mut bytes);
+        assert!(bytes.is_empty());
+        RustcVersion { major, minor, patch }
     }
 
     /// Gets the lint's name, with ASCII letters converted to lowercase.
@@ -621,19 +584,10 @@ impl LintId {
     }
 }
 
-impl<HCX> HashStable<HCX> for LintId {
+impl StableHash for LintId {
     #[inline]
-    fn hash_stable(&self, hcx: &mut HCX, hasher: &mut StableHasher) {
-        self.lint_name_raw().hash_stable(hcx, hasher);
-    }
-}
-
-impl<HCX> ToStableHashKey<HCX> for LintId {
-    type KeyType = &'static str;
-
-    #[inline]
-    fn to_stable_hash_key(&self, _: &HCX) -> &'static str {
-        self.lint_name_raw()
+    fn stable_hash<Hcx: StableHashCtxt>(&self, hcx: &mut Hcx, hasher: &mut StableHasher) {
+        self.lint_name_raw().stable_hash(hcx, hasher);
     }
 }
 
@@ -652,183 +606,59 @@ pub enum DeprecatedSinceKind {
     InVersion(String),
 }
 
-// This could be a closure, but then implementing derive trait
-// becomes hacky (and it gets allocated).
+/// Tool attributes from this tool can be queried using reflection
+#[derive(Encodable, Decodable, Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(StableHash)]
+pub enum Reflectiveness {
+    NonReflective,
+    Reflective,
+}
+
+/// Configured options for a registered tool
+#[derive(Encodable, Decodable, Copy, Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(StableHash)]
+pub struct ToolOptions {
+    pub reflectiveness: Reflectiveness,
+}
+
+impl ToolOptions {
+    pub fn union(self, other: ToolOptions) -> Self {
+        ToolOptions {
+            reflectiveness: if self.reflectiveness == Reflective
+                || other.reflectiveness == Reflective
+            {
+                Reflective
+            } else {
+                NonReflective
+            },
+        }
+    }
+}
+
+pub type RegisteredTools = FxIndexMap<Ident, ToolOptions>;
+
 #[derive(Debug)]
-pub enum BuiltinLintDiag {
-    AbsPathWithModule(Span),
-    ElidedLifetimesInPaths(usize, Span, bool, Span),
-    UnusedImports {
-        remove_whole_use: bool,
-        num_to_remove: usize,
-        remove_spans: Vec<Span>,
-        test_module_span: Option<Span>,
-        span_snippets: Vec<String>,
-    },
-    RedundantImport(Vec<(Span, bool)>, Ident),
-    DeprecatedMacro {
-        suggestion: Option<Symbol>,
-        suggestion_span: Span,
-        note: Option<Symbol>,
-        path: String,
-        since_kind: DeprecatedSinceKind,
-    },
-    PatternsInFnsWithoutBody {
-        span: Span,
-        ident: Ident,
-        is_foreign: bool,
-    },
-    ReservedPrefix(Span, String),
-    /// `'r#` in edition < 2021.
-    RawPrefix(Span),
-    /// `##` or `#"` in edition < 2024.
-    ReservedString {
-        is_string: bool,
-        suggestion: Span,
-    },
-    BreakWithLabelAndLoop(Span),
-    UnicodeTextFlow(Span, String),
-    DeprecatedWhereclauseLocation(Span, Option<(Span, String)>),
-    SingleUseLifetime {
-        /// Span of the parameter which declares this lifetime.
-        param_span: Span,
-        /// Span of the code that should be removed when eliding this lifetime.
-        /// This span should include leading or trailing comma.
-        deletion_span: Option<Span>,
-        /// Span of the single use, or None if the lifetime is never used.
-        /// If true, the lifetime will be fully elided.
-        use_span: Option<(Span, bool)>,
-        ident: Ident,
-    },
-    NamedArgumentUsedPositionally {
-        /// Span where the named argument is used by position and will be replaced with the named
-        /// argument name
-        position_sp_to_replace: Option<Span>,
-        /// Span where the named argument is used by position and is used for lint messages
-        position_sp_for_msg: Option<Span>,
-        /// Span where the named argument's name is (so we know where to put the warning message)
-        named_arg_sp: Span,
-        /// String containing the named arguments name
-        named_arg_name: String,
-        /// Indicates if the named argument is used as a width/precision for formatting
-        is_formatting_arg: bool,
-    },
-    AmbiguousGlobReexports {
-        /// The name for which collision(s) have occurred.
-        name: String,
-        /// The name space for which the collision(s) occurred in.
-        namespace: String,
-        /// Span where the name is first re-exported.
-        first_reexport_span: Span,
-        /// Span where the same name is also re-exported.
-        duplicate_reexport_span: Span,
-    },
-    HiddenGlobReexports {
-        /// The name of the local binding which shadows the glob re-export.
-        name: String,
-        /// The namespace for which the shadowing occurred in.
-        namespace: String,
-        /// The glob reexport that is shadowed by the local binding.
-        glob_reexport_span: Span,
-        /// The local binding that shadows the glob reexport.
-        private_item_span: Span,
-    },
-    UnusedQualifications {
-        /// The span of the unnecessarily-qualified path to remove.
-        removal_span: Span,
-    },
-    AssociatedConstElidedLifetime {
-        elided: bool,
-        span: Span,
-        lifetimes_in_scope: MultiSpan,
-    },
-    UnusedCrateDependency {
-        extern_crate: Symbol,
-        local_crate: Symbol,
-    },
-    UnusedVisibility(Span),
-    AttributeLint(AttributeLintKind),
-}
+pub enum CheckLintNameResult<'a> {
+    Ok(&'a [LintId]),
+    /// Lint doesn't exist. Potentially contains a suggestion for a correct lint name.
+    NoLint(Option<(LintName, bool)>),
+    /// The lint refers to a tool that has not been registered.
+    NoTool(Symbol),
+    /// The lint has been renamed to a new name.
+    Renamed(LintName),
+    /// The lint has been removed due to the given reason.
+    Removed(String),
 
-#[derive(Debug, HashStable_Generic)]
-pub enum AttributeLintKind {
-    UnusedDuplicate {
-        this: Span,
-        other: Span,
-        warning: bool,
-    },
-    IllFormedAttributeInput {
-        suggestions: Vec<String>,
-        docs: Option<&'static str>,
-    },
-    EmptyAttribute {
-        first_span: Span,
-        attr_path: String,
-        valid_without_list: bool,
-    },
-    InvalidTarget {
-        name: String,
-        target: &'static str,
-        applied: Vec<String>,
-        only: &'static str,
-        attr_span: Span,
-    },
-    InvalidStyle {
-        name: String,
-        is_used_as_inner: bool,
-        target: &'static str,
-        target_span: Span,
-    },
-    UnsafeAttrOutsideUnsafe {
-        attribute_name_span: Span,
-        sugg_spans: Option<(Span, Span)>,
-    },
-    UnexpectedCfgName((Symbol, Span), Option<(Symbol, Span)>),
-    UnexpectedCfgValue((Symbol, Span), Option<(Symbol, Span)>),
-    DuplicateDocAlias {
-        first_definition: Span,
-    },
-    DocAutoCfgExpectsHideOrShow,
-    DocAutoCfgHideShowUnexpectedItem {
-        attr_name: Symbol,
-    },
-    DocAutoCfgHideShowExpectsList {
-        attr_name: Symbol,
-    },
-    DocInvalid,
-    DocUnknownInclude {
-        span: Span,
-        inner: &'static str,
-        value: Symbol,
-    },
-    DocUnknownSpotlight {
-        span: Span,
-    },
-    DocUnknownPasses {
-        name: Symbol,
-        span: Span,
-    },
-    DocUnknownPlugins {
-        span: Span,
-    },
-    DocUnknownAny {
-        name: Symbol,
-    },
-    DocAutoCfgWrongLiteral,
-    DocTestTakesList,
-    DocTestUnknown {
-        name: Symbol,
-    },
-    DocTestLiteral,
-    AttrCrateLevelOnly,
-    DoNotRecommendDoesNotExpectArgs,
-    CrateTypeUnknown {
-        span: Span,
-        suggested: Option<Symbol>,
-    },
-}
+    /// The lint is from a tool. The `LintId` will be returned as if it were a
+    /// rustc lint. The `Option<String>` indicates if the lint has been
+    /// renamed.
+    Tool(&'a [LintId], Option<LintName>),
 
-pub type RegisteredTools = FxIndexSet<Ident>;
+    /// The lint is from a tool. Either the lint does not exist in the tool or
+    /// the code was not compiled with the tool and therefore the lint was
+    /// never added to the `LintStore`.
+    MissingTool,
+}
 
 /// Declares a static item of type `&'static Lint`.
 ///
@@ -889,60 +719,42 @@ pub type RegisteredTools = FxIndexSet<Ident>;
 /// commands to avoid rebuilding the compiler.
 #[macro_export]
 macro_rules! declare_lint {
-    ($(#[$attr:meta])* $vis: vis $NAME: ident, $Level: ident, $desc: expr) => (
-        $crate::declare_lint!(
-            $(#[$attr])* $vis $NAME, $Level, $desc,
-        );
-    );
     ($(#[$attr:meta])* $vis: vis $NAME: ident, $Level: ident, $desc: expr,
-     $(@eval_always = $eval_always:literal)?
-     $(@feature_gate = $gate:ident;)?
+     $(@eval_always = $eval_always:literal,)?
+     $(@feature_gate = $gate:ident,)?
      $(@future_incompatible = FutureIncompatibleInfo {
         reason: $reason:expr,
         $($field:ident : $val:expr),* $(,)*
-     }; )?
-     $(@edition $lint_edition:ident => $edition_level:ident;)?
-     $($v:ident),*) => (
+     },)?
+     $(@edition $lint_edition:ident => $edition_level:ident,)?
+     $(@msrv = $msrv:literal,)?
+     $($v:ident,)*) => (
         $(#[$attr])*
         $vis static $NAME: &$crate::Lint = &$crate::Lint {
             name: stringify!($NAME),
             default_level: $crate::$Level,
             desc: $desc,
-            is_externally_loaded: false,
             $($v: true,)*
             $(feature_gate: Some(rustc_span::sym::$gate),)?
             $(future_incompatible: Some($crate::FutureIncompatibleInfo {
                 reason: $reason,
                 $($field: $val,)*
-                ..$crate::FutureIncompatibleInfo::default_fields_for_macro()
+                ..
             }),)?
-            $(edition_lint_opts: Some(($crate::Edition::$lint_edition, $crate::$edition_level)),)?
+            $(edition_lint_opts: Some((::rustc_span::edition::Edition::$lint_edition, $crate::$edition_level)),)?
             $(eval_always: $eval_always,)?
-            ..$crate::Lint::default_fields_for_macro()
+            $(rust_version: Some($crate::Lint::parse_rust_version($msrv)),)?
+            ..
         };
     );
 }
 
 #[macro_export]
+#[allow_internal_unstable(default_field_values)]
 macro_rules! declare_tool_lint {
     (
-        $(#[$attr:meta])* $vis:vis $tool:ident ::$NAME:ident, $Level: ident, $desc: expr
-        $(, @eval_always = $eval_always:literal)?
-        $(, @feature_gate = $gate:ident;)?
-    ) => (
-        $crate::declare_tool_lint!{$(#[$attr])* $vis $tool::$NAME, $Level, $desc, false $(, @eval_always = $eval_always)? $(, @feature_gate = $gate;)?}
-    );
-    (
-        $(#[$attr:meta])* $vis:vis $tool:ident ::$NAME:ident, $Level:ident, $desc:expr,
-        report_in_external_macro: $rep:expr
-        $(, @eval_always = $eval_always: literal)?
-        $(, @feature_gate = $gate:ident;)?
-    ) => (
-         $crate::declare_tool_lint!{$(#[$attr])* $vis $tool::$NAME, $Level, $desc, $rep  $(, @eval_always = $eval_always)? $(, @feature_gate = $gate;)?}
-    );
-    (
-        $(#[$attr:meta])* $vis:vis $tool:ident ::$NAME:ident, $Level:ident, $desc:expr,
-        $external:expr
+        $(#[$attr:meta])* $vis:vis $tool:ident ::$NAME:ident, $Level:ident, $desc:expr
+        $(, @report_in_external_macro = $external:literal)?
         $(, @eval_always = $eval_always: literal)?
         $(, @feature_gate = $gate:ident;)?
     ) => (
@@ -951,14 +763,11 @@ macro_rules! declare_tool_lint {
             name: &concat!(stringify!($tool), "::", stringify!($NAME)),
             default_level: $crate::$Level,
             desc: $desc,
-            edition_lint_opts: None,
-            report_in_external_macro: $external,
-            future_incompatible: None,
+            $(report_in_external_macro: $external,)?
             is_externally_loaded: true,
             $(feature_gate: Some(rustc_span::sym::$gate),)?
-            crate_level_only: false,
             $(eval_always: $eval_always,)?
-            ..$crate::Lint::default_fields_for_macro()
+            ..
         };
     );
 }
@@ -998,7 +807,7 @@ macro_rules! declare_lint_pass {
 #[macro_export]
 macro_rules! fcw {
     (FutureReleaseError # $issue_number: literal) => {
-       $crate:: FutureIncompatibilityReason::FutureReleaseError($crate::ReleaseFcw { issue_number: $issue_number })
+       $crate::FutureIncompatibilityReason::FutureReleaseError($crate::ReleaseFcw { issue_number: $issue_number })
     };
     (FutureReleaseSemanticsChange # $issue_number: literal) => {
         $crate::FutureIncompatibilityReason::FutureReleaseSemanticsChange($crate::ReleaseFcw {
@@ -1034,13 +843,8 @@ macro_rules! fcw {
             page_slug: $page_slug,
         })
     };
-    (@edition 2024) => {
-        rustc_span::edition::Edition::Edition2024
-    };
-    (@edition 2021) => {
-        rustc_span::edition::Edition::Edition2021
-    };
-    (@edition 2018) => {
-        rustc_span::edition::Edition::Edition2018
-    };
+    (@edition future) => { rustc_span::edition::Edition::EditionFuture };
+    (@edition 2024) => { rustc_span::edition::Edition::Edition2024 };
+    (@edition 2021) => { rustc_span::edition::Edition::Edition2021 };
+    (@edition 2018) => { rustc_span::edition::Edition::Edition2018 };
 }

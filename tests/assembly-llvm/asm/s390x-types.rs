@@ -6,55 +6,37 @@
 //@[s390x_vector] compile-flags: --target s390x-unknown-linux-gnu -C target-feature=+vector
 //@[s390x_vector] needs-llvm-components: systemz
 //@ compile-flags: -Zmerge-functions=disabled
-//@ min-llvm-version: 21
 
-#![feature(no_core, repr_simd, f16, f128)]
-#![cfg_attr(s390x_vector, feature(asm_experimental_reg))]
+#![feature(asm_nonnull_inputs, no_core, f16, f128)]
 #![crate_type = "rlib"]
 #![no_core]
 #![allow(asm_sub_register, non_camel_case_types)]
 
 extern crate minicore;
+use minicore::simd::*;
 use minicore::*;
 
 type ptr = *const i32;
-
-#[repr(simd)]
-pub struct i8x16([i8; 16]);
-#[repr(simd)]
-pub struct i16x8([i16; 8]);
-#[repr(simd)]
-pub struct i32x4([i32; 4]);
-#[repr(simd)]
-pub struct i64x2([i64; 2]);
-#[repr(simd)]
-pub struct f16x8([f16; 8]);
-#[repr(simd)]
-pub struct f32x4([f32; 4]);
-#[repr(simd)]
-pub struct f64x2([f64; 2]);
-
-impl Copy for i8x16 {}
-impl Copy for i16x8 {}
-impl Copy for i32x4 {}
-impl Copy for i64x2 {}
-impl Copy for f16x8 {}
-impl Copy for f32x4 {}
-impl Copy for f64x2 {}
+type nonnull = NonNull<i32>;
 
 extern "C" {
     fn extern_func();
     static extern_static: u8;
 }
 
-macro_rules! check { ($func:ident, $ty:ty, $class:ident, $mov:literal) => {
-    #[no_mangle]
-    pub unsafe fn $func(x: $ty) -> $ty {
-        let y;
-        asm!(concat!($mov," {}, {}"), out($class) y, in($class) x);
-        y
-    }
-};}
+macro_rules! check {
+    ($func:ident, $ty:ty, $class:ident, $mov:literal) => {
+        check!($func, $ty:$ty, $class, $mov);
+    };
+    ($func:ident, $in_ty:ty:$out_ty:ty, $class:ident, $mov:literal) => {
+        #[no_mangle]
+        pub unsafe fn $func(x: $in_ty) -> $out_ty {
+            let y;
+            asm!(concat!($mov," {}, {}"), out($class) y, in($class) x);
+            y
+        }
+    };
+}
 
 macro_rules! check_reg { ($func:ident, $ty:ty, $reg:tt, $mov:literal) => {
     #[no_mangle]
@@ -154,6 +136,12 @@ check!(reg_f64, f64, freg, "ldr");
 // CHECK: lgr %r{{[0-9]+}}, %r{{[0-9]+}}
 // CHECK: #NO_APP
 check!(reg_ptr, ptr, reg, "lgr");
+
+// CHECK-LABEL: reg_nonnull:
+// CHECK: #APP
+// CHECK: lgr %r{{[0-9]+}}, %r{{[0-9]+}}
+// CHECK: #NO_APP
+check!(reg_nonnull, nonnull:ptr, reg, "lgr");
 
 // s390x_vector-LABEL: vreg_i8x16:
 // s390x_vector: #APP

@@ -33,10 +33,10 @@ LL |     (&pin mut x,): &'a mut (&'a pin mut Foo<T>,),
    = note: consider using the `pin!` macro
            consider using `Box::pin` if you need to access the pinned value outside of the current scope
 note: required because it appears within the type `Foo<T>`
-  --> $DIR/pin-pattern.rs:11:8
+  --> $DIR/pin-pattern.rs:11:15
    |
 LL | struct Foo<T>(T);
-   |        ^^^
+   |               ^ required by this field
 help: consider restricting type parameter `T` with trait `Unpin`
    |
 LL | fn tuple_ref_pin_mut_pat_and_mut_of_tuple_pin_mut_ty<'a, T: std::marker::Unpin>(
@@ -91,8 +91,7 @@ error[E0507]: cannot move out of `foo_mut.pointer` which is behind a mutable ref
 LL |     let &pin mut Foo(x) = foo_mut;
    |                      -    ^^^^^^^
    |                      |
-   |                      data moved here
-   |                      move occurs because `x` has type `T`, which does not implement the `Copy` trait
+   |                      data moved here because `x` has type `T`, which does not implement the `Copy` trait
    |
 help: consider removing the pinned mutable borrow
    |
@@ -106,8 +105,7 @@ error[E0507]: cannot move out of `foo_const.pointer` which is behind a shared re
 LL |     let &pin const Foo(x) = foo_const;
    |                        -    ^^^^^^^^^
    |                        |
-   |                        data moved here
-   |                        move occurs because `x` has type `T`, which does not implement the `Copy` trait
+   |                        data moved here because `x` has type `T`, which does not implement the `Copy` trait
    |
 help: consider removing the pinned borrow
    |
@@ -138,8 +136,7 @@ error[E0507]: cannot move out of a mutable reference
 LL |     ((&pin mut x,),): &'a pin mut (&'a mut (&'a pin mut Foo<T>,),),
    |     ^^^^^^^^^^^-^^^^
    |                |
-   |                data moved here
-   |                move occurs because `x` has type `Foo<T>`, which does not implement the `Copy` trait
+   |                data moved here because `x` has type `Foo<T>`, which does not implement the `Copy` trait
    |
 help: consider borrowing the pattern binding
    |

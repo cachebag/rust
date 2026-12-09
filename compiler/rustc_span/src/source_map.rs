@@ -15,7 +15,7 @@ use std::{fs, path};
 
 use rustc_data_structures::sync::{IntoDynSyncSend, MappedReadGuard, ReadGuard, RwLock};
 use rustc_data_structures::unhash::UnhashMap;
-use rustc_macros::{Decodable, Encodable};
+use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use tracing::{debug, instrument, trace};
 
 use crate::*;
@@ -72,20 +72,6 @@ mod monotonic {
     }
 
     impl<T> !DerefMut for MonotonicVec<T> {}
-}
-
-#[derive(Clone, Encodable, Decodable, Debug, Copy, PartialEq, Hash, HashStable_Generic)]
-pub struct Spanned<T> {
-    pub node: T,
-    pub span: Span,
-}
-
-pub fn respan<T>(sp: Span, t: T) -> Spanned<T> {
-    Spanned { node: t, span: sp }
-}
-
-pub fn dummy_spanned<T>(t: T) -> Spanned<T> {
-    respan(DUMMY_SP, t)
 }
 
 // _____________________________________________________________________________
@@ -189,6 +175,18 @@ struct SourceMapFiles {
     stable_id_to_source_file: UnhashMap<StableSourceFileId, Arc<SourceFile>>,
 }
 
+impl std::fmt::Debug for SourceMapFiles {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let SourceMapFiles { source_files, stable_id_to_source_file: _ } = self;
+
+        f.debug_list()
+            .entries(
+                source_files.iter().map(|f| f.name.prefer_remapped_unconditionally().to_string()),
+            )
+            .finish()
+    }
+}
+
 /// Used to construct a `SourceMap` with `SourceMap::with_inputs`.
 pub struct SourceMapInputs {
     pub file_loader: Box<dyn FileLoader + Send + Sync>,
@@ -216,6 +214,28 @@ pub struct SourceMap {
     ///
     /// If this is equal to `hash_kind` then the checksum won't be computed twice.
     checksum_hash_kind: Option<SourceFileHashAlgorithm>,
+}
+
+impl std::fmt::Debug for SourceMap {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let SourceMap {
+            files,
+            file_loader,
+            path_mapping,
+            working_dir,
+            hash_kind,
+            checksum_hash_kind,
+        } = self;
+
+        f.debug_struct("SourceMap")
+            .field("files", files)
+            .field("file_loader", &format_args!("<file_loader@{file_loader:p}>"))
+            .field("path_mapping", path_mapping)
+            .field("working_dir", working_dir)
+            .field("hash_kind", hash_kind)
+            .field("checksum_hash_kind", checksum_hash_kind)
+            .finish()
+    }
 }
 
 impl SourceMap {
@@ -577,9 +597,13 @@ impl SourceMap {
     /// Extracts the source surrounding the given `Span` using the `extract_source` function. The
     /// extract function takes three arguments: a string slice containing the source, an index in
     /// the slice for the beginning of the span and an index in the slice for the end of the span.
-    pub fn span_to_source<F, T>(&self, sp: Span, extract_source: F) -> Result<T, SpanSnippetError>
+    pub fn span_to_source<F, T>(
+        &self,
+        sp: Span,
+        mut extract_source: F,
+    ) -> Result<T, SpanSnippetError>
     where
-        F: Fn(&str, usize, usize) -> Result<T, SpanSnippetError>,
+        F: FnMut(&str, usize, usize) -> Result<T, SpanSnippetError>,
     {
         let local_begin = self.lookup_byte_offset(sp.lo());
         let local_end = self.lookup_byte_offset(sp.hi());
@@ -734,7 +758,7 @@ impl SourceMap {
     pub fn span_extend_while(
         &self,
         span: Span,
-        f: impl Fn(char) -> bool,
+        mut f: impl FnMut(char) -> bool,
     ) -> Result<Span, SpanSnippetError> {
         self.span_to_source(span, |s, _start, end| {
             let n = s[end..].char_indices().find(|&(_, c)| !f(c)).map_or(s.len() - end, |(i, _)| i);
@@ -758,7 +782,7 @@ impl SourceMap {
             let n = s[..start]
                 .char_indices()
                 .rfind(|&(_, c)| !f(c))
-                .map_or(start, |(i, _)| start - i - 1);
+                .map_or(start, |(i, c)| start - i - c.len_utf8());
             Ok(span.with_lo(span.lo() - BytePos(n as u32)))
         })
     }
@@ -797,62 +821,26 @@ impl SourceMap {
     }
 
     /// Given a 'Span', tries to tell if it's wrapped by "<>" or "()"
-    /// the algorithm searches if the next character is '>' or ')' after skipping white space
-    /// then searches the previous character to match '<' or '(' after skipping white space
+    /// the algorithm searches if the next character is '>' or ')' after skipping whitespace and comments
+    /// then searches the previous character to match '<' or '(' after skipping whitespace and comments
     /// return true if wrapped by '<>' or '()'
     pub fn span_wrapped_by_angle_or_parentheses(&self, span: Span) -> bool {
         self.span_to_source(span, |src, start_index, end_index| {
             if src.get(start_index..end_index).is_none() {
                 return Ok(false);
             }
-            // test the right side to match '>' after skipping white space
-            let end_src = &src[end_index..];
-            let mut i = 0;
-            let mut found_right_parentheses = false;
-            let mut found_right_angle = false;
-            while let Some(cc) = end_src.chars().nth(i) {
-                if cc == ' ' {
-                    i = i + 1;
-                } else if cc == '>' {
-                    // found > in the right;
-                    found_right_angle = true;
-                    break;
-                } else if cc == ')' {
-                    found_right_parentheses = true;
-                    break;
-                } else {
-                    // failed to find '>' return false immediately
-                    return Ok(false);
-                }
-            }
-            // test the left side to match '<' after skipping white space
-            i = start_index;
-            let start_src = &src[0..start_index];
-            while let Some(cc) = start_src.chars().nth(i) {
-                if cc == ' ' {
-                    if i == 0 {
-                        return Ok(false);
-                    }
-                    i = i - 1;
-                } else if cc == '<' {
-                    // found < in the left
-                    if !found_right_angle {
-                        // skip something like "(< )>"
-                        return Ok(false);
-                    }
-                    break;
-                } else if cc == '(' {
-                    if !found_right_parentheses {
-                        // skip something like "<(>)"
-                        return Ok(false);
-                    }
-                    break;
-                } else {
-                    // failed to find '<' return false immediately
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            let right = tokenize(&src[end_index..], FrontmatterAllowed::No)
+                .find_map(|token| (!is_trivia(token.kind)).then_some(token.kind));
+            let left = tokenize(&src[..start_index], FrontmatterAllowed::No)
+                .map(|token| token.kind)
+                .filter(|kind| !is_trivia(*kind))
+                .last();
+
+            Ok(matches!(
+                (left, right),
+                (Some(TokenKind::Lt), Some(TokenKind::Gt))
+                    | (Some(TokenKind::OpenParen), Some(TokenKind::CloseParen))
+            ))
         })
         .is_ok_and(|is_accessible| is_accessible)
     }
@@ -920,8 +908,7 @@ impl SourceMap {
     /// Returns a new span representing just the first character of the given span.
     pub fn start_point(&self, sp: Span) -> Span {
         let width = {
-            let sp = sp.data();
-            let local_begin = self.lookup_byte_offset(sp.lo);
+            let local_begin = self.lookup_byte_offset(sp.lo());
             let start_index = local_begin.pos.to_usize();
             let src = local_begin.sf.external_src.read();
 
@@ -979,21 +966,13 @@ impl SourceMap {
         Span::new(BytePos(start_of_next_point), end_of_next_point, sp.ctxt, None)
     }
 
-    /// Check whether span is followed by some specified expected string in limit scope
-    pub fn span_look_ahead(&self, span: Span, expect: &str, limit: Option<usize>) -> Option<Span> {
-        let mut sp = span;
-        for _ in 0..limit.unwrap_or(100_usize) {
-            sp = self.next_point(sp);
-            if let Ok(ref snippet) = self.span_to_snippet(sp) {
-                if snippet == expect {
-                    return Some(sp);
-                }
-                if snippet.chars().any(|c| !c.is_whitespace()) {
-                    break;
-                }
-            }
-        }
-        None
+    /// Check whether span is followed by some specified target string, ignoring whitespace.
+    /// *Only suitable for diagnostics.*
+    pub fn span_followed_by(&self, span: Span, target: &str) -> Option<Span> {
+        let span = self.span_extend_while_whitespace(span);
+        self.span_to_next_source(span).ok()?.strip_prefix(target).map(|_| {
+            Span::new(span.hi(), span.hi() + BytePos(target.len() as u32), span.ctxt(), None)
+        })
     }
 
     /// Finds the width of the character, either before or after the end of provided span,
@@ -1140,7 +1119,7 @@ pub fn get_source_map() -> Option<Arc<SourceMap>> {
     with_session_globals(|session_globals| session_globals.source_map.clone())
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct FilePathMapping {
     mapping: Vec<(PathBuf, PathBuf)>,
     filename_remapping_scopes: RemapPathScopeComponents,
@@ -1310,4 +1289,13 @@ impl FilePathMapping {
 
         found
     }
+}
+
+fn is_trivia(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Whitespace
+            | TokenKind::LineComment { doc_style: None, .. }
+            | TokenKind::BlockComment { doc_style: None, .. }
+    )
 }

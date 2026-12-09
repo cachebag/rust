@@ -25,15 +25,16 @@ use std::collections::hash_map::Entry;
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::sync::Lock;
-use rustc_macros::{HashStable, TypeFoldable, TypeVisitable};
+use rustc_macros::{StableHash, TypeFoldable, TypeVisitable};
 pub use rustc_type_ir as ir;
 use smallvec::SmallVec;
 
 use crate::mir::ConstraintCategory;
-use crate::ty::{self, GenericArg, List, Ty, TyCtxt, TypeFlags, TypeVisitableExt};
+use crate::ty::{self, GenericArg, GenericArgs, List, Ty, TyCtxt, TypeFlags, TypeVisitableExt};
 
 pub type CanonicalQueryInput<'tcx, V> = ir::CanonicalQueryInput<TyCtxt<'tcx>, V>;
 pub type Canonical<'tcx, V> = ir::Canonical<TyCtxt<'tcx>, V>;
+pub type Canonicalized<V> = ir::Canonicalized<V>;
 pub type CanonicalVarKind<'tcx> = ir::CanonicalVarKind<TyCtxt<'tcx>>;
 pub type CanonicalVarValues<'tcx> = ir::CanonicalVarValues<TyCtxt<'tcx>>;
 pub type CanonicalVarKinds<'tcx> = &'tcx List<CanonicalVarKind<'tcx>>;
@@ -67,9 +68,9 @@ impl<'tcx> Default for OriginalQueryValues<'tcx> {
 /// After we execute a query with a canonicalized key, we get back a
 /// `Canonical<QueryResponse<..>>`. You can use
 /// `instantiate_query_result` to access the data in this result.
-#[derive(Clone, Debug, HashStable, TypeFoldable, TypeVisitable)]
+#[derive(Clone, Debug, StableHash, TypeFoldable, TypeVisitable)]
 pub struct QueryResponse<'tcx, R> {
-    pub var_values: CanonicalVarValues<'tcx>,
+    pub var_values: GenericArgs<'tcx>,
     pub region_constraints: QueryRegionConstraints<'tcx>,
     pub certainty: Certainty,
     pub opaque_types: Vec<(ty::OpaqueTypeKey<'tcx>, Ty<'tcx>)>,
@@ -77,13 +78,23 @@ pub struct QueryResponse<'tcx, R> {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-#[derive(HashStable, TypeFoldable, TypeVisitable)]
+#[derive(StableHash, TypeFoldable, TypeVisitable)]
 pub struct QueryRegionConstraints<'tcx> {
-    pub outlives: Vec<QueryOutlivesConstraint<'tcx>>,
-    pub assumptions: Vec<ty::ArgOutlivesPredicate<'tcx>>,
+    pub constraints: Vec<QueryRegionConstraint<'tcx>>,
+    pub assumptions: Vec<ty::ArgOutlivesClause<'tcx>>,
+    /// Unspanned AoB constraints, canonicalized with the rest of the response.
+    /// The caller attaches its own span when consuming them.
+    ///
+    /// Invariant: `None` iff trivially true (`Some` always holds a canonical, non-`true`
+    /// constraint).
+    ///
+    /// FIXME(-Zassumptions-on-binders): Boxed to avoid inflating `QueryRegionConstraints`
+    /// with inline `SmallVec`s in cached query responses while AoB is off. Remove the
+    /// `Option<Box<...>>` wrapper once legacy and solver constraints are merged.
+    pub solver_constraints: Option<Box<ir::region_constraint::RegionConstraint<TyCtxt<'tcx>>>>,
 }
 
-impl QueryRegionConstraints<'_> {
+impl<'tcx> QueryRegionConstraints<'tcx> {
     /// Represents an empty (trivially true) set of region constraints.
     ///
     /// FIXME(higher_ranked_auto): This could still just be true if there are only assumptions?
@@ -91,7 +102,47 @@ impl QueryRegionConstraints<'_> {
     /// discharge a requirement from another query, which is a potential problem if we did throw
     /// away these assumptions because there were no constraints.
     pub fn is_empty(&self) -> bool {
-        self.outlives.is_empty() && self.assumptions.is_empty()
+        let QueryRegionConstraints { constraints, assumptions, solver_constraints } = self;
+        debug_assert!(solver_constraints.as_ref().is_none_or(|c| !c.is_true()));
+        constraints.is_empty() && assumptions.is_empty() && solver_constraints.is_none()
+    }
+
+    pub fn extend(&mut self, other: &Self) {
+        let QueryRegionConstraints { constraints, assumptions, solver_constraints } = other;
+        self.constraints.extend(constraints.iter().cloned());
+        self.assumptions.extend(assumptions.iter().cloned());
+        if let Some(constraint) = solver_constraints {
+            self.add_solver_constraints((**constraint).clone());
+        }
+    }
+
+    pub fn add_solver_constraints(
+        &mut self,
+        constraint: ir::region_constraint::RegionConstraint<TyCtxt<'tcx>>,
+    ) {
+        if constraint.is_true() {
+            return;
+        }
+        if let Some(slot) = self.solver_constraints.as_deref_mut() {
+            let previous =
+                std::mem::replace(slot, ir::region_constraint::RegionConstraint::new_true());
+            let combined = ir::region_constraint::RegionConstraint::build_and(previous, constraint);
+            if combined.is_true() {
+                self.solver_constraints = None;
+            } else {
+                *slot = combined;
+            }
+        } else {
+            // Re-canonicalize via `build_and` so instantiated reflexive/duplicate leaves
+            // (e.g. `'a: 'a`) are stripped and never stored as `Some(true)`.
+            let combined = ir::region_constraint::RegionConstraint::build_and(
+                ir::region_constraint::RegionConstraint::new_true(),
+                constraint,
+            );
+            if !combined.is_true() {
+                self.solver_constraints = Some(Box::new(combined));
+            }
+        }
     }
 }
 
@@ -99,7 +150,7 @@ pub type CanonicalQueryResponse<'tcx, T> = &'tcx Canonical<'tcx, QueryResponse<'
 
 /// Indicates whether or not we were able to prove the query to be
 /// true.
-#[derive(Copy, Clone, Debug, HashStable)]
+#[derive(Copy, Clone, Debug, StableHash)]
 pub enum Certainty {
     /// The query is known to be true, presuming that you apply the
     /// given `var_values` and the region-constraints are satisfied.
@@ -134,7 +185,12 @@ impl<'tcx, R> QueryResponse<'tcx, R> {
     }
 }
 
-pub type QueryOutlivesConstraint<'tcx> = (ty::ArgOutlivesPredicate<'tcx>, ConstraintCategory<'tcx>);
+#[derive(Debug, StableHash, Hash, Eq, PartialEq, TypeVisitable, Clone, TypeFoldable, Copy)]
+pub struct QueryRegionConstraint<'tcx> {
+    pub constraint: ty::RegionConstraint<'tcx>,
+    pub category: ConstraintCategory<'tcx>,
+    pub visible_for_leak_check: ty::VisibleForLeakCheck,
+}
 
 #[derive(Default)]
 pub struct CanonicalParamEnvCache<'tcx> {

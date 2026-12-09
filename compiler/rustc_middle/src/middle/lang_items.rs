@@ -7,19 +7,20 @@
 //! * Traits that represent operators; e.g., `Add`, `Sub`, `Index`.
 //! * Functions called by the compiler itself.
 
-use rustc_hir::LangItem;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_hir::def_id::DefId;
 use rustc_span::Span;
 use rustc_target::spec::PanicStrategy;
 
-use crate::ty::{self, TyCtxt};
+use crate::ty::{self, Asyncness, TyCtxt};
 
 impl<'tcx> TyCtxt<'tcx> {
     /// Returns the `DefId` for a given `LangItem`.
     /// If not found, fatally aborts compilation.
     pub fn require_lang_item(self, lang_item: LangItem, span: Span) -> DefId {
         self.lang_items().get(lang_item).unwrap_or_else(|| {
-            self.dcx().emit_fatal(crate::error::RequiresLangItem { span, name: lang_item.name() });
+            self.dcx()
+                .emit_fatal(crate::diagnostics::RequiresLangItem { span, name: lang_item.name() });
         })
     }
 
@@ -43,6 +44,22 @@ impl<'tcx> TyCtxt<'tcx> {
         }
     }
 
+    /// Given a [`DefId`] of one of the [`Fn`], [`FnMut`], [`FnOnce`], [`AsyncFn`], [`AsyncFnMut`], or [`AsyncFnOnce`] traits,
+    /// returns a corresponding [`ty::ClosureKind`] and [`Asyncness`].
+    /// For any other [`DefId`] return `None`.
+    pub fn maybe_async_fn_trait_kind_from_def_id(
+        self,
+        id: DefId,
+    ) -> Option<(Asyncness, ty::ClosureKind)> {
+        if let Some(kind) = self.fn_trait_kind_from_def_id(id) {
+            Some((Asyncness::No, kind))
+        } else if let Some(kind) = self.async_fn_trait_kind_from_def_id(id) {
+            Some((Asyncness::Yes, kind))
+        } else {
+            return None;
+        }
+    }
+
     /// Given a [`DefId`] of one of the `AsyncFn`, `AsyncFnMut` or `AsyncFnOnce` traits,
     /// returns a corresponding [`ty::ClosureKind`].
     /// For any other [`DefId`] return `None`.
@@ -53,6 +70,25 @@ impl<'tcx> TyCtxt<'tcx> {
             LangItem::AsyncFnOnce => Some(ty::ClosureKind::FnOnce),
             _ => None,
         }
+    }
+
+    /// Given a [`DefId`], returns whether it is one of the built-in callable
+    /// traits: `Fn`/`FnMut`/`FnOnce` or `AsyncFn`/`AsyncFnMut`/`AsyncFnOnce`.
+    ///
+    /// These built-in callable traits all model their inputs using the
+    /// `rust-call` ABI, which is tupled at the type level.
+    pub fn is_callable_trait(self, id: DefId) -> bool {
+        matches!(
+            self.as_lang_item(id),
+            Some(
+                LangItem::Fn
+                    | LangItem::FnMut
+                    | LangItem::FnOnce
+                    | LangItem::AsyncFn
+                    | LangItem::AsyncFnMut
+                    | LangItem::AsyncFnOnce
+            )
+        )
     }
 
     /// Given a [`ty::ClosureKind`], get the [`DefId`] of its corresponding `Fn`-family
@@ -90,13 +126,11 @@ impl<'tcx> TyCtxt<'tcx> {
 /// the case of panic=abort. In these situations some lang items are injected by
 /// crates and don't actually need to be defined in libstd.
 pub fn required(tcx: TyCtxt<'_>, lang_item: LangItem) -> bool {
-    // If we're not compiling with unwinding, we won't actually need these
-    // symbols. Other panic runtimes ensure that the relevant symbols are
+    // If we're not compiling with unwinding, we won't actually need this
+    // symbol. Other panic runtimes ensure that the relevant symbols are
     // available to link things together, but they're never exercised.
     match tcx.sess.panic_strategy() {
-        PanicStrategy::Abort => {
-            lang_item != LangItem::EhPersonality && lang_item != LangItem::EhCatchTypeinfo
-        }
+        PanicStrategy::Abort => lang_item != LangItem::EhPersonality,
         PanicStrategy::Unwind => true,
         PanicStrategy::ImmediateAbort => false,
     }

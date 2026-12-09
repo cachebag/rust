@@ -1,4 +1,4 @@
-// rustfmt-normalize_comments: true
+//@ rustfmt-normalize_comments: true
 fn types() {
     let x: [Vec<_>] = [];
     let y: *mut [SomeType; konst_funk()] = expr();
@@ -153,7 +153,7 @@ const fn not_quite_const<S: [const] T>() -> i32 {
     <S as T>::CONST
 }
 
-impl const T for U {}
+const impl T for U {}
 
 fn apit(_: impl [const] T) {}
 

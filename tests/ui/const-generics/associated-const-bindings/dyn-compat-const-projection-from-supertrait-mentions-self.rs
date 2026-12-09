@@ -1,16 +1,16 @@
 // Test that we force users to explicitly specify associated constants (via bindings)
 // which reference the `Self` type parameter.
 
-#![feature(min_generic_const_args)]
+#![feature(gca_min_const_items, gca_macroless_args)]
 #![expect(incomplete_features)]
 
 trait X: Y<K = { Self::Q }> {
-    #[type_const]
+    #[rustc_always_gca]
     const Q: usize;
 }
 
 trait Y {
-    #[type_const]
+    #[rustc_always_gca]
     const K: usize;
 }
 

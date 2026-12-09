@@ -1,4 +1,5 @@
-#![allow(clippy::stable_sort_primitive, clippy::useless_vec)]
+#![warn(clippy::unnecessary_sort_by)]
+#![expect(clippy::useless_vec)]
 
 use std::cell::Ref;
 
@@ -106,11 +107,7 @@ mod issue_6001 {
     }
 }
 
-fn main() {
-    unnecessary_sort_by();
-    issue_5754::test();
-    issue_6001::test();
-}
+fn main() {}
 
 fn issue16405() {
     let mut v: Vec<(i32, &str)> = vec![(1, "foo"), (2, "bar")];

@@ -105,16 +105,16 @@
 //! stored when entering a macro definition starting from the state in which the meta-variable is
 //! bound.
 
-use rustc_ast::token::{Delimiter, IdentIsRaw, Token, TokenKind};
+use rustc_ast::token::{Delimiter, IdentKind, Token, TokenKind};
 use rustc_ast::{DUMMY_NODE_ID, NodeId};
 use rustc_data_structures::fx::FxHashMap;
 use rustc_errors::DecorateDiagCompat;
-use rustc_session::lint::builtin::META_VARIABLE_MISUSE;
+use rustc_lint_defs::builtin::META_VARIABLE_MISUSE;
 use rustc_session::parse::ParseSess;
 use rustc_span::{ErrorGuaranteed, MacroRulesNormalizedIdent, Span, kw};
 use smallvec::SmallVec;
 
-use crate::errors;
+use crate::diagnostics;
 use crate::mbe::{KleeneToken, TokenTree};
 
 /// Stack represented as linked list.
@@ -247,7 +247,7 @@ fn check_binders(
                     psess,
                     span,
                     node_id,
-                    errors::DuplicateMatcherBindingLint { span, prev: prev_info.span },
+                    diagnostics::DuplicateMatcherBindingLint { span, prev: prev_info.span },
                 );
             } else if get_binder_info(macros, binders, name).is_none() {
                 // 2. The meta-variable is free: This is a binder.
@@ -266,11 +266,11 @@ fn check_binders(
             if let Some(prev_info) = get_binder_info(macros, binders, name) {
                 // Duplicate binders at the top-level macro definition are errors. The lint is only
                 // for nested macro definitions.
-                *guar = Some(
-                    psess
-                        .dcx()
-                        .emit_err(errors::DuplicateMatcherBinding { span, prev: prev_info.span }),
-                );
+                *guar =
+                    Some(psess.dcx().emit_err(diagnostics::DuplicateMatcherBinding {
+                        span,
+                        prev: prev_info.span,
+                    }));
             } else {
                 binders.insert(name, BinderInfo { span, ops: ops.into() });
             }
@@ -396,7 +396,10 @@ fn check_nested_occurrences(
         match (state, tt) {
             (
                 NestedMacroState::Empty,
-                &TokenTree::Token(Token { kind: TokenKind::Ident(name, IdentIsRaw::No), .. }),
+                &TokenTree::Token(Token {
+                    kind: TokenKind::Ident(name, IdentKind::Normal | IdentKind::ForcedKeyword),
+                    ..
+                }),
             ) => {
                 if name == kw::MacroRules {
                     state = NestedMacroState::MacroRules;
@@ -578,7 +581,7 @@ fn check_ops_is_prefix(
             return;
         }
     }
-    buffer_lint(psess, span, node_id, errors::UnknownMacroVariable { name });
+    buffer_lint(psess, span, node_id, diagnostics::UnknownMacroVariable { name });
 }
 
 /// Returns whether `binder_ops` is a prefix of `occurrence_ops`.
@@ -613,7 +616,7 @@ fn ops_is_prefix(
                 psess,
                 span,
                 node_id,
-                errors::MetaVarStillRepeatingLint { label: binder.span, ident },
+                diagnostics::MetaVarStillRepeatingLint { label: binder.span, ident },
             );
             return;
         }
@@ -623,7 +626,7 @@ fn ops_is_prefix(
                 psess,
                 span,
                 node_id,
-                errors::MetaVariableWrongOperator {
+                diagnostics::MetaVariableWrongOperator {
                     binder: binder.span,
                     occurrence: occurrence.span,
                 },

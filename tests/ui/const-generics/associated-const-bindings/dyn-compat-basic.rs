@@ -3,29 +3,30 @@
 
 //@ check-pass
 
-#![feature(min_generic_const_args)]
+#![feature(gca_min_const_items)]
 #![expect(incomplete_features)]
 
+use std::gca;
+
 trait Trait: SuperTrait<C = 3> {
-    #[type_const]
+    #[rustc_always_gca]
     const K: usize;
 }
 
 trait SuperTrait {
-    #[type_const]
+    #[rustc_always_gca]
     const Q: usize;
-    #[type_const]
+    #[rustc_always_gca]
     const C: usize;
 }
 
 trait Bound {
-    #[type_const]
+    #[rustc_always_gca]
     const N: usize;
 }
 
 impl Bound for () {
-    #[type_const]
-    const N: usize = 10;
+    const N: usize = gca!(10);
 }
 
 fn main() {
@@ -34,5 +35,7 @@ fn main() {
     let obj: &dyn Bound<N = 10> = &();
     _ = identity(obj);
 
-    fn identity(x: &(impl ?Sized + Bound<N = 10>)) -> &(impl ?Sized + Bound<N = 10>) { x }
+    fn identity(x: &(impl ?Sized + Bound<N = 10>)) -> &(impl ?Sized + Bound<N = 10>) {
+        x
+    }
 }

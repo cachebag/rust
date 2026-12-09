@@ -9,7 +9,7 @@ use rustc_middle::ty::{
 };
 use rustc_span::{ErrorGuaranteed, Span};
 
-use crate::errors::NonGenericOpaqueTypeParam;
+use crate::diagnostics::NonGenericOpaqueTypeParam;
 use crate::regions::OutlivesEnvironmentBuildExt;
 use crate::traits::ObligationCtxt;
 
@@ -51,7 +51,7 @@ impl<'tcx> NonDefiningUseReason<'tcx> {
                     .dcx()
                     .struct_span_err(span, "non-defining opaque type use in defining scope")
                     .with_span_note(spans, format!("{descr} used multiple times"))
-                    .emit()
+                    .emit_err()
             }
         }
     }
@@ -80,6 +80,7 @@ pub fn opaque_type_has_defining_use_args<'tcx>(
             .tcx
             .type_of_opaque_hir_typeck(opaque_type_key.def_id)
             .instantiate_identity()
+            .skip_norm_wip()
             .error_reported()?;
     }
 
@@ -136,7 +137,7 @@ struct LazyOpaqueTyEnv<'tcx> {
     ///     `type Opaque<'a: 'static, 'b: 'c, 'c: 'b> = impl Sized;`
     ///     Identity args: `['a, 'b, 'c]`
     ///     Canonical args: `['static, 'b, 'b]`
-    canonical_args: std::cell::OnceCell<ty::GenericArgsRef<'tcx>>,
+    canonical_args: std::cell::OnceCell<GenericArgs<'tcx>>,
 }
 
 impl<'tcx> LazyOpaqueTyEnv<'tcx> {
@@ -157,7 +158,7 @@ impl<'tcx> LazyOpaqueTyEnv<'tcx> {
         self.get_canonical_args()[param_index].error_reported()
     }
 
-    fn get_canonical_args(&self) -> ty::GenericArgsRef<'tcx> {
+    fn get_canonical_args(&self) -> GenericArgs<'tcx> {
         if let Some(&canonical_args) = self.canonical_args.get() {
             return canonical_args;
         }
@@ -224,11 +225,11 @@ pub fn report_item_does_not_constrain_error<'tcx>(
     err.note("consider removing `#[define_opaque]` or adding an empty `#[define_opaque()]`");
     err.span_note(opaque_type_span, "this opaque type is supposed to be constrained");
     if let Some((key, span)) = non_defining_use {
-        let opaque_ty = Ty::new_opaque(tcx, key.def_id.into(), key.args);
+        let opaque_ty = Ty::new_opaque(tcx, ty::IsRigid::No, key.def_id.into(), key.args);
         err.span_note(
             span,
             format!("this use of `{opaque_ty}` does not have unique universal generic arguments"),
         );
     }
-    err.emit()
+    err.emit_err()
 }

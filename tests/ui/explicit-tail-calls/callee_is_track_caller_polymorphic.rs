@@ -1,6 +1,5 @@
 //@ run-pass
-//@ ignore-pass
-//@ ignore-backends: gcc
+//@ no-pass-override (checks for a warning produced by codegen)
 #![expect(incomplete_features)]
 #![feature(explicit_tail_calls)]
 

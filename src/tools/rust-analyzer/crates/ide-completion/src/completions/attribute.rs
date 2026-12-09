@@ -4,13 +4,7 @@
 
 use std::sync::LazyLock;
 
-use ide_db::{
-    FxHashMap, SymbolKind,
-    generated::lints::{
-        CLIPPY_LINT_GROUPS, CLIPPY_LINTS, DEFAULT_LINTS, FEATURES, Lint, RUSTDOC_LINTS,
-    },
-    syntax_helpers::node_ext::parse_tt_as_comma_sep_paths,
-};
+use ide_db::{FxHashMap, SymbolKind, syntax_helpers::node_ext::parse_tt_as_comma_sep_paths};
 use itertools::Itertools;
 use syntax::{
     AstNode, Edition, SyntaxKind, T,
@@ -26,58 +20,48 @@ use crate::{
 mod cfg;
 mod derive;
 mod diagnostic;
+mod feature;
 mod lint;
 mod macro_use;
 mod repr;
 
+pub(crate) use self::cfg::complete_cfg;
 pub(crate) use self::derive::complete_derive_path;
 
 /// Complete inputs to known builtin attributes as well as derive attributes
 pub(crate) fn complete_known_attribute_input(
     acc: &mut Completions,
-    ctx: &CompletionContext<'_>,
-    &colon_prefix: &bool,
-    fake_attribute_under_caret: &ast::Attr,
+    ctx: &CompletionContext<'_, '_>,
+    colon_prefix: bool,
+    fake_attribute_under_caret: &ast::TokenTreeMeta,
     extern_crate: Option<&ast::ExternCrate>,
 ) -> Option<()> {
     let attribute = fake_attribute_under_caret;
     let path = attribute.path()?;
     let segments = path.segments().map(|s| s.name_ref()).collect::<Option<Vec<_>>>()?;
     let segments = segments.iter().map(|n| n.text()).collect::<Vec<_>>();
-    let segments = segments.iter().map(|t| t.as_str()).collect::<Vec<_>>();
     let tt = attribute.token_tree()?;
 
     match segments.as_slice() {
-        ["repr"] => repr::complete_repr(acc, ctx, tt),
-        ["feature"] => lint::complete_lint(
+        ["repr"] => repr::complete_repr(acc, ctx, &parse_comma_sep_expr(tt)?),
+        ["feature"] => {
+            feature::complete_feature(acc, ctx, &parse_tt_as_comma_sep_paths(tt, ctx.edition)?)
+        }
+        ["allow" | "expect" | "deny" | "forbid" | "warn"] => lint::complete_lint(
             acc,
             ctx,
             colon_prefix,
             &parse_tt_as_comma_sep_paths(tt, ctx.edition)?,
-            FEATURES,
         ),
-        ["allow"] | ["expect"] | ["deny"] | ["forbid"] | ["warn"] => {
-            let existing_lints = parse_tt_as_comma_sep_paths(tt, ctx.edition)?;
-
-            let lints: Vec<Lint> = CLIPPY_LINT_GROUPS
-                .iter()
-                .map(|g| &g.lint)
-                .chain(DEFAULT_LINTS)
-                .chain(CLIPPY_LINTS)
-                .chain(RUSTDOC_LINTS)
-                .cloned()
-                .collect();
-
-            lint::complete_lint(acc, ctx, colon_prefix, &existing_lints, &lints);
-        }
-        ["cfg"] | ["cfg_attr"] => cfg::complete_cfg(acc, ctx),
         ["macro_use"] => macro_use::complete_macro_use(
             acc,
             ctx,
             extern_crate,
             &parse_tt_as_comma_sep_paths(tt, ctx.edition)?,
         ),
-        ["diagnostic", "on_unimplemented"] => diagnostic::complete_on_unimplemented(acc, ctx, tt),
+        ["diagnostic", "on_unimplemented"] => {
+            diagnostic::complete_on_unimplemented(acc, ctx, &parse_comma_sep_expr(tt)?)
+        }
         _ => (),
     }
     Some(())
@@ -85,11 +69,12 @@ pub(crate) fn complete_known_attribute_input(
 
 pub(crate) fn complete_attribute_path(
     acc: &mut Completions,
-    ctx: &CompletionContext<'_>,
+    ctx: &CompletionContext<'_, '_>,
     path_ctx @ PathCompletionCtx { qualified, .. }: &PathCompletionCtx<'_>,
     &AttrCtx { kind, annotated_item_kind, ref derive_helpers }: &AttrCtx,
 ) {
     let is_inner = kind == AttrKind::Inner;
+    let arg_exists = ctx.original_token.next_token().is_some_and(|it| it.kind().is_l_delimiter());
 
     for (derive_helper, derive_name) in derive_helpers {
         let mut item = CompletionItem::new(
@@ -129,7 +114,9 @@ pub(crate) fn complete_attribute_path(
         Qualified::No => {
             ctx.process_all_names(&mut |name, def, doc_aliases| match def {
                 hir::ScopeDef::ModuleDef(hir::ModuleDef::Macro(m)) if m.is_attr(ctx.db) => {
-                    acc.add_macro(ctx, path_ctx, m, name)
+                    if !DUPLICATE_ATTR.contains(&name.as_str()) {
+                        acc.add_macro(ctx, path_ctx, m, name)
+                    }
                 }
                 hir::ScopeDef::ModuleDef(hir::ModuleDef::Module(m)) => {
                     acc.add_module(ctx, path_ctx, m, name, doc_aliases)
@@ -142,6 +129,7 @@ pub(crate) fn complete_attribute_path(
     }
     let qualifier_path =
         if let Qualified::With { path, .. } = qualified { Some(path) } else { None };
+    let qualifier_segments = qualifier_path.iter().flat_map(|q| q.segments()).collect::<Vec<_>>();
 
     let attributes = annotated_item_kind.and_then(|kind| {
         if ast::Expr::can_cast(kind) {
@@ -156,13 +144,18 @@ pub(crate) fn complete_attribute_path(
         // add the missing parts to the label and snippet
         let mut label = attr_completion.label.to_owned();
         let mut snippet = attr_completion.snippet.map(|s| s.to_owned());
-        let segments = qualifier_path.iter().flat_map(|q| q.segments()).collect::<Vec<_>>();
         let qualifiers = attr_completion.qualifiers;
-        let matching_qualifiers = segments
+        let matching_qualifiers = qualifier_segments
             .iter()
             .zip(qualifiers)
             .take_while(|(s, q)| s.name_ref().is_some_and(|t| t.text() == **q))
             .count();
+        if let Some(s) = snippet.as_mut()
+            && (arg_exists && s.ends_with(')'))
+            && let Some(at) = s.find('(')
+        {
+            s.truncate(at);
+        }
         if matching_qualifiers != qualifiers.len() {
             let prefix = qualifiers[matching_qualifiers..].join("::");
             label = format!("{prefix}::{label}");
@@ -180,6 +173,10 @@ pub(crate) fn complete_attribute_path(
 
         if let Some((snippet, cap)) = snippet.zip(ctx.config.snippet_cap) {
             item.insert_snippet(cap, snippet);
+        } else if ctx.config.snippet_cap.is_none()
+            && let Some(text) = attr_completion.bare()
+        {
+            item.insert_text(text);
         }
 
         if is_inner || !attr_completion.prefer_inner {
@@ -190,7 +187,7 @@ pub(crate) fn complete_attribute_path(
     match attributes {
         Some(applicable) => applicable
             .iter()
-            .flat_map(|name| ATTRIBUTES.binary_search_by(|attr| attr.key().cmp(name)).ok())
+            .flat_map(|name| ATTRIBUTES.binary_search_by_key(name, |attr| attr.key()).ok())
             .flat_map(|idx| ATTRIBUTES.get(idx))
             .for_each(add_completion),
         None if is_inner => ATTRIBUTES.iter().for_each(add_completion),
@@ -209,6 +206,15 @@ struct AttrCompletion {
 impl AttrCompletion {
     fn key(&self) -> &'static str {
         self.lookup.unwrap_or(self.label)
+    }
+
+    fn bare(&self) -> Option<String> {
+        let s = r#""…""#;
+        self.label
+            .strip_suffix("(…)")
+            .or_else(|| self.label.strip_suffix("…"))
+            .map(ToOwned::to_owned)
+            .or_else(|| self.label.contains(s).then(|| self.label.replace(s, "")))
     }
 
     const fn qualifiers(self, qualifiers: &'static [&'static str]) -> AttrCompletion {
@@ -374,7 +380,7 @@ const ATTRIBUTES: &[AttrCompletion] = &[
     attr("no_std", None, None).prefer_inner(),
     attr("non_exhaustive", None, None),
     attr("panic_handler", None, None),
-    attr(r#"path = "…""#, Some("path"), Some(r#"path ="${0:path}""#)),
+    attr(r#"path = "…""#, Some("path"), Some(r#"path = "${0:path}""#)),
     attr("proc_macro", None, None),
     attr("proc_macro_attribute", None, None),
     attr("proc_macro_derive(…)", Some("proc_macro_derive"), Some("proc_macro_derive(${0:Trait})")),
@@ -405,6 +411,8 @@ const ATTRIBUTES: &[AttrCompletion] = &[
     )
     .prefer_inner(),
 ];
+
+const DUPLICATE_ATTR: &[&str] = &["derive", "test"];
 
 fn parse_comma_sep_expr(input: ast::TokenTree) -> Option<Vec<ast::Expr>> {
     let r_paren = input.r_paren_token()?;

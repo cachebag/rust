@@ -5,18 +5,18 @@
 // done by the orphan and overlap modules. Then we build up various
 // mappings. That mapping code resides here.
 
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_errors::codes::*;
 use rustc_errors::struct_span_code_err;
-use rustc_hir::LangItem;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::query::Providers;
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, elaborate};
-use rustc_session::parse::feature_err;
+use rustc_session::diagnostics::feature_err;
 use rustc_span::{ErrorGuaranteed, sym};
 use tracing::debug;
 
 use crate::check::always_applicable;
-use crate::errors;
+use crate::diagnostics;
 
 mod builtin;
 mod inherent_impls;
@@ -87,7 +87,7 @@ fn enforce_trait_manually_implementable(
             err.code(E0328);
         }
 
-        return Err(err.emit());
+        return Err(err.emit_err());
     }
 
     if let ty::trait_def::TraitSpecializationKind::AlwaysApplicable = trait_def.specialization_kind
@@ -97,8 +97,18 @@ fn enforce_trait_manually_implementable(
             && !impl_header_span.allows_unstable(sym::specialization)
             && !impl_header_span.allows_unstable(sym::min_specialization)
         {
-            return Err(tcx.dcx().emit_err(errors::SpecializationTrait { span: impl_header_span }));
+            return Err(tcx
+                .dcx()
+                .emit_err(diagnostics::SpecializationTrait { span: impl_header_span }));
         }
+    }
+
+    if !trait_def.impl_restriction.is_allowed_in(impl_def_id.to_def_id(), tcx) {
+        return Err(tcx.dcx().emit_err(diagnostics::ImplOfRestrictedTrait {
+            impl_span: impl_header_span,
+            restriction_span: trait_def.impl_restriction.expect_span(),
+            restriction_path: trait_def.impl_restriction.restriction_path(tcx),
+        }));
     }
     Ok(())
 }
@@ -125,7 +135,7 @@ fn enforce_empty_impls_for_marker_traits(
         E0715,
         "impls for marker traits cannot contain items"
     )
-    .emit())
+    .emit_err())
 }
 
 /// Adds query implementations to the [Providers] vtable, see [`rustc_middle::query`].
@@ -160,18 +170,18 @@ fn coherent_trait(tcx: TyCtxt<'_>, def_id: DefId) -> Result<(), ErrorGuaranteed>
     }
     // Trigger building the specialization graph for the trait. This will detect and report any
     // overlap errors.
-    let mut res = tcx.ensure_ok().specialization_graph_of(def_id);
+    let mut res = tcx.ensure_result().specialization_graph_of(def_id);
 
     for &impl_def_id in impls {
         let impl_header = tcx.impl_trait_header(impl_def_id);
-        let trait_ref = impl_header.trait_ref.instantiate_identity();
+        let trait_ref = impl_header.trait_ref.instantiate_identity().skip_norm_wip();
         let trait_def = tcx.trait_def(trait_ref.def_id);
 
         res = res
             .and(check_impl(tcx, impl_def_id, trait_ref, trait_def, impl_header.polarity))
             .and(check_object_overlap(tcx, impl_def_id, trait_ref))
             .and(unsafety::check_item(tcx, impl_def_id, impl_header, trait_def))
-            .and(tcx.ensure_ok().orphan_check_impl(impl_def_id))
+            .and(tcx.ensure_result().orphan_check_impl(impl_def_id))
             .and(builtin::check_trait(tcx, def_id, impl_def_id, impl_header));
     }
 
@@ -229,7 +239,7 @@ fn check_object_overlap<'tcx>(
                             tcx.def_path_str(trait_def_id)
                         ),
                     )
-                    .emit());
+                    .emit_err());
                 }
             }
         }

@@ -1,21 +1,27 @@
 //! Some lints that are only useful in the compiler or crates that use compiler internals, such as
 //! Clippy.
 
-use rustc_hir::attrs::AttributeKind;
+use rustc_ast as ast;
+use rustc_ast::{Pat, PatKind, Path};
+use rustc_attr_ir::find_attr;
+use rustc_hir as hir;
 use rustc_hir::def::Res;
 use rustc_hir::def_id::DefId;
-use rustc_hir::{Expr, ExprKind, HirId, find_attr};
-use rustc_middle::ty::{self, GenericArgsRef, PredicatePolarity};
-use rustc_session::{declare_lint_pass, declare_tool_lint};
+use rustc_hir::{Expr, ExprKind, HirId};
+use rustc_infer::infer::TyCtxtInferExt as _;
+use rustc_lint_defs::{declare_lint_pass, declare_tool_lint};
+use rustc_middle::ty::{self, ClausePolarity, GenericArgs};
 use rustc_span::hygiene::{ExpnKind, MacroKind};
-use rustc_span::{Span, sym};
-use {rustc_ast as ast, rustc_hir as hir};
+use rustc_span::{DUMMY_SP, Span, sym};
+use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt as _;
+use rustc_trait_selection::traits::{Obligation, ObligationCause};
 
-use crate::lints::{
-    BadOptAccessDiag, DefaultHashTypesDiag, ImplicitSysrootCrateImportDiag, LintPassByHand,
-    NonGlobImportTypeIrInherent, QueryInstability, QueryUntracked, SpanUseEqCtxtDiag,
-    SymbolInternStringLiteralDiag, TyQualified, TykindDiag, TykindKind, TypeIrDirectUse,
-    TypeIrInherentUsage, TypeIrTraitUsage,
+use crate::diagnostics::{
+    AttributeKindInFindAttr, BadOptAccessDiag, DefaultHashTypesDiag,
+    ImplicitSysrootCrateImportDiag, LintMustMatchExhaustivelyNotExhaustive, LintPassByHand,
+    MissingGenericTypeVisitableDeriveDiag, NonGlobImportTypeIrInherent, QueryInstability,
+    QueryUntracked, SymbolInternStringLiteralDiag, TyQualified, TykindDiag, TykindKind,
+    TypeIrDirectUse, TypeIrInherentUsage, TypeIrTraitUsage,
 };
 use crate::{EarlyContext, EarlyLintPass, LateContext, LateLintPass, LintContext};
 
@@ -28,7 +34,7 @@ declare_tool_lint! {
     pub rustc::DEFAULT_HASH_TYPES,
     Allow,
     "forbid HashMap and HashSet and suggest the FxHash* variants",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_lint_pass!(DefaultHashTypes => [DEFAULT_HASH_TYPES]);
@@ -39,6 +45,7 @@ impl LateLintPass<'_> for DefaultHashTypes {
         if matches!(
             cx.tcx.hir_node(hir_id),
             hir::Node::Item(hir::Item { kind: hir::ItemKind::Use(..), .. })
+                | hir::Node::NestedUseTree(_)
         ) {
             // Don't lint imports, only actual usages.
             return;
@@ -66,7 +73,7 @@ declare_tool_lint! {
     pub rustc::POTENTIAL_QUERY_INSTABILITY,
     Allow,
     "require explicit opt-in when using potentially unstable methods or functions",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_tool_lint! {
@@ -77,7 +84,7 @@ declare_tool_lint! {
     pub rustc::UNTRACKED_QUERY_INFORMATION,
     Allow,
     "require explicit opt-in when accessing information not tracked by the query system",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_lint_pass!(QueryStability => [POTENTIAL_QUERY_INSTABILITY, UNTRACKED_QUERY_INFORMATION]);
@@ -90,7 +97,7 @@ impl<'tcx> LateLintPass<'tcx> for QueryStability {
                 ty::Instance::try_resolve(cx.tcx, cx.typing_env(), callee_def_id, generic_args)
         {
             let def_id = instance.def_id();
-            if find_attr!(cx.tcx.get_all_attrs(def_id), AttributeKind::RustcLintQueryInstability) {
+            if find_attr!(cx.tcx, def_id, RustcLintQueryInstability) {
                 cx.emit_span_lint(
                     POTENTIAL_QUERY_INSTABILITY,
                     span,
@@ -105,10 +112,7 @@ impl<'tcx> LateLintPass<'tcx> for QueryStability {
                 );
             }
 
-            if find_attr!(
-                cx.tcx.get_all_attrs(def_id),
-                AttributeKind::RustcLintUntrackedQueryInformation
-            ) {
+            if find_attr!(cx.tcx, def_id, RustcLintUntrackedQueryInformation) {
                 cx.emit_span_lint(
                     UNTRACKED_QUERY_INFORMATION,
                     span,
@@ -122,7 +126,7 @@ impl<'tcx> LateLintPass<'tcx> for QueryStability {
 fn has_unstable_into_iter_predicate<'tcx>(
     cx: &LateContext<'tcx>,
     callee_def_id: DefId,
-    generic_args: GenericArgsRef<'tcx>,
+    generic_args: GenericArgs<'tcx>,
 ) -> bool {
     let Some(into_iterator_def_id) = cx.tcx.get_diagnostic_item(sym::IntoIterator) else {
         return false;
@@ -130,19 +134,22 @@ fn has_unstable_into_iter_predicate<'tcx>(
     let Some(into_iter_fn_def_id) = cx.tcx.lang_items().into_iter_fn() else {
         return false;
     };
-    let predicates = cx.tcx.predicates_of(callee_def_id).instantiate(cx.tcx, generic_args);
-    for (predicate, _) in predicates {
-        let Some(trait_pred) = predicate.as_trait_clause() else {
+    let clauses = cx.tcx.clauses_of(callee_def_id).instantiate(cx.tcx, generic_args);
+    for (clause, _) in clauses {
+        let Some(trait_clause) = clause.as_trait_clause() else {
             continue;
         };
-        if trait_pred.def_id() != into_iterator_def_id
-            || trait_pred.polarity() != PredicatePolarity::Positive
+        if trait_clause.def_id() != into_iterator_def_id
+            || trait_clause.polarity() != ClausePolarity::Positive
         {
             continue;
         }
         // `IntoIterator::into_iter` has no additional method args.
-        let into_iter_fn_args =
-            cx.tcx.instantiate_bound_regions_with_erased(trait_pred).trait_ref.args;
+        let into_iter_fn_args = cx
+            .tcx
+            .instantiate_bound_regions_with_erased(trait_clause.skip_norm_wip())
+            .trait_ref
+            .args;
         let Ok(Some(instance)) = ty::Instance::try_resolve(
             cx.tcx,
             cx.typing_env(),
@@ -153,10 +160,7 @@ fn has_unstable_into_iter_predicate<'tcx>(
         };
         // Does the input type's `IntoIterator` implementation have the
         // `rustc_lint_query_instability` attribute on its `into_iter` method?
-        if find_attr!(
-            cx.tcx.get_all_attrs(instance.def_id()),
-            AttributeKind::RustcLintQueryInstability
-        ) {
+        if find_attr!(cx.tcx, instance.def_id(), RustcLintQueryInstability) {
             return true;
         }
     }
@@ -169,12 +173,18 @@ fn has_unstable_into_iter_predicate<'tcx>(
 fn get_callee_span_generic_args_and_args<'tcx>(
     cx: &LateContext<'tcx>,
     expr: &'tcx Expr<'tcx>,
-) -> Option<(DefId, Span, GenericArgsRef<'tcx>, Option<&'tcx Expr<'tcx>>, &'tcx [Expr<'tcx>])> {
+) -> Option<(DefId, Span, GenericArgs<'tcx>, Option<&'tcx Expr<'tcx>>, &'tcx [Expr<'tcx>])> {
     if let ExprKind::Call(callee, args) = expr.kind
         && let callee_ty = cx.typeck_results().expr_ty(callee)
         && let ty::FnDef(callee_def_id, generic_args) = callee_ty.kind()
     {
-        return Some((*callee_def_id, callee.span, generic_args, None, args));
+        return Some((
+            callee_def_id,
+            callee.span,
+            generic_args.no_bound_vars().unwrap(),
+            None,
+            args,
+        ));
     }
     if let ExprKind::MethodCall(segment, recv, args, _) = expr.kind
         && let Some(method_def_id) = cx.typeck_results().type_dependent_def_id(expr.hir_id)
@@ -191,7 +201,7 @@ declare_tool_lint! {
     pub rustc::USAGE_OF_TY_TYKIND,
     Allow,
     "usage of `ty::TyKind` outside of the `ty::sty` module",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_tool_lint! {
@@ -200,7 +210,7 @@ declare_tool_lint! {
     pub rustc::USAGE_OF_QUALIFIED_TY,
     Allow,
     "using `ty::{Ty,TyCtxt}` instead of importing it",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_lint_pass!(TyTyKind => [
@@ -239,7 +249,12 @@ impl<'tcx> LateLintPass<'tcx> for TyTyKind {
                             ..
                         })
                         | hir::Node::Expr(
-                            hir::Expr { kind: hir::ExprKind::Path(qpath), .. }
+                            hir::Expr {
+                                kind:
+                                    hir::ExprKind::Path(qpath)
+                                    | hir::ExprKind::RawHandle(hir::PlaceExpr { path: qpath, .. }),
+                                ..
+                            }
                             | &hir::Expr { kind: hir::ExprKind::Struct(qpath, ..), .. },
                         ) => {
                             if let hir::QPath::TypeRelative(qpath_ty, ..) = qpath
@@ -288,15 +303,16 @@ fn lint_ty_kind_usage(cx: &LateContext<'_>, res: &Res) -> bool {
 }
 
 fn is_ty_or_ty_ctxt(cx: &LateContext<'_>, path: &hir::Path<'_>) -> Option<String> {
-    match &path.res {
+    match path.res {
         Res::Def(_, def_id) => {
-            if let Some(name @ (sym::Ty | sym::TyCtxt)) = cx.tcx.get_diagnostic_name(*def_id) {
+            if let Some(name @ (sym::Ty | sym::TyCtxt)) = cx.tcx.get_diagnostic_name(def_id) {
                 return Some(format!("{}{}", name, gen_args(path.segments.last().unwrap())));
             }
         }
         // Only lint on `&Ty` and `&TyCtxt` if it is used outside of a trait.
         Res::SelfTyAlias { alias_to: did, is_trait_impl: false, .. } => {
-            if let ty::Adt(adt, args) = cx.tcx.type_of(did).instantiate_identity().kind()
+            if let ty::Adt(adt, args) =
+                cx.tcx.type_of(did).instantiate_identity().skip_norm_wip().kind()
                 && let Some(name @ (sym::Ty | sym::TyCtxt)) = cx.tcx.get_diagnostic_name(adt.did())
             {
                 return Some(format!("{}<{}>", name, args[0]));
@@ -336,7 +352,7 @@ declare_tool_lint! {
     pub rustc::NON_GLOB_IMPORT_OF_TYPE_IR_INHERENT,
     Allow,
     "non-glob import of `rustc_type_ir::inherent`",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_tool_lint! {
@@ -346,7 +362,7 @@ declare_tool_lint! {
     pub rustc::USAGE_OF_TYPE_IR_INHERENT,
     Allow,
     "usage `rustc_type_ir::inherent` outside of trait system",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_tool_lint! {
@@ -359,7 +375,7 @@ declare_tool_lint! {
     pub rustc::USAGE_OF_TYPE_IR_TRAITS,
     Allow,
     "usage `rustc_type_ir`-specific abstraction traits outside of trait system",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 declare_tool_lint! {
     /// The `direct_use_of_rustc_type_ir` lint detects usage of `rustc_type_ir`.
@@ -369,10 +385,15 @@ declare_tool_lint! {
     pub rustc::DIRECT_USE_OF_RUSTC_TYPE_IR,
     Allow,
     "usage `rustc_type_ir` abstraction outside of trait system",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
-declare_lint_pass!(TypeIr => [DIRECT_USE_OF_RUSTC_TYPE_IR, NON_GLOB_IMPORT_OF_TYPE_IR_INHERENT, USAGE_OF_TYPE_IR_INHERENT, USAGE_OF_TYPE_IR_TRAITS]);
+declare_lint_pass!(TypeIr => [
+    DIRECT_USE_OF_RUSTC_TYPE_IR,
+    NON_GLOB_IMPORT_OF_TYPE_IR_INHERENT,
+    USAGE_OF_TYPE_IR_INHERENT,
+    USAGE_OF_TYPE_IR_TRAITS
+]);
 
 impl<'tcx> LateLintPass<'tcx> for TypeIr {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx hir::Expr<'tcx>) {
@@ -396,51 +417,79 @@ impl<'tcx> LateLintPass<'tcx> for TypeIr {
     }
 
     fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
-        let rustc_hir::ItemKind::Use(path, kind) = item.kind else { return };
-
-        let is_mod_inherent = |res: Res| {
-            res.opt_def_id()
-                .is_some_and(|def_id| cx.tcx.is_diagnostic_item(sym::type_ir_inherent, def_id))
+        let rustc_hir::ItemKind::Use(tree) = item.kind else {
+            return;
         };
 
-        // Path segments except for the final.
-        if let Some(seg) = path.segments.iter().find(|seg| is_mod_inherent(seg.res)) {
-            cx.emit_span_lint(USAGE_OF_TYPE_IR_INHERENT, seg.ident.span, TypeIrInherentUsage);
-        }
-        // Final path resolutions, like `use rustc_type_ir::inherent`
-        else if let Some(type_ns) = path.res.type_ns
-            && is_mod_inherent(type_ns)
-        {
+        check_use(cx, tree, vec![]);
+
+        fn check_use<'tcx>(
+            cx: &LateContext<'_>,
+            tree: hir::UseTree<'tcx>,
+            mut prefix: Vec<&'tcx hir::PathSegment<'tcx>>,
+        ) {
+            let is_mod_inherent = |res: Res| {
+                res.opt_def_id()
+                    .is_some_and(|def_id| cx.tcx.is_diagnostic_item(sym::type_ir_inherent, def_id))
+            };
+
+            prefix.extend(tree.prefix.segments);
+
+            match tree.kind {
+                rustc_hir::UseKind::Single(_) | rustc_hir::UseKind::Glob => {}
+                rustc_hir::UseKind::Nested { items } => {
+                    for (nested, _, _) in items {
+                        check_use(cx, *nested, prefix.clone())
+                    }
+                }
+            }
+
+            // Path segments except for the final.
+            if let Some(seg) = prefix.iter().find(|seg| is_mod_inherent(seg.res)) {
+                cx.emit_span_lint(USAGE_OF_TYPE_IR_INHERENT, seg.ident.span, TypeIrInherentUsage);
+            }
+            // Final path resolutions, like `use rustc_type_ir::inherent`
+            else if let Some(type_ns) = tree.prefix.res.type_ns
+                && is_mod_inherent(type_ns)
+            {
+                cx.emit_span_lint(
+                    USAGE_OF_TYPE_IR_INHERENT,
+                    prefix.last().unwrap().ident.span,
+                    TypeIrInherentUsage,
+                );
+            }
+
+            let (lo, hi, snippet) = match prefix {
+                [.., penultimate, segment]
+                    if is_mod_inherent(penultimate.res)
+                        && let rustc_hir::UseKind::Single(ident) = tree.kind =>
+                {
+                    (segment.ident.span, ident.span, "*")
+                }
+                [.., segment]
+                    if let Some(type_ns) = tree.prefix.res.type_ns
+                        && is_mod_inherent(type_ns)
+                        && let rustc_hir::UseKind::Single(ident) = tree.kind =>
+                {
+                    let (lo, snippet) =
+                        match cx.tcx.sess.source_map().span_to_snippet(tree.prefix.span).as_deref()
+                        {
+                            Ok("self") => (tree.prefix.span, "*"),
+                            _ => (segment.ident.span.shrink_to_hi(), "::*"),
+                        };
+                    (lo, if segment.ident == ident { lo } else { ident.span }, snippet)
+                }
+                _ => return,
+            };
             cx.emit_span_lint(
-                USAGE_OF_TYPE_IR_INHERENT,
-                path.segments.last().unwrap().ident.span,
-                TypeIrInherentUsage,
+                NON_GLOB_IMPORT_OF_TYPE_IR_INHERENT,
+                tree.prefix.span,
+                NonGlobImportTypeIrInherent {
+                    suggestion: (lo.ctxt() == hi.ctxt()).then(|| lo.to(hi)),
+                    snippet,
+                },
             );
         }
-
-        let (lo, hi, snippet) = match path.segments {
-            [.., penultimate, segment] if is_mod_inherent(penultimate.res) => {
-                (segment.ident.span, item.kind.ident().unwrap().span, "*")
-            }
-            [.., segment]
-                if let Some(type_ns) = path.res.type_ns
-                    && is_mod_inherent(type_ns)
-                    && let rustc_hir::UseKind::Single(ident) = kind =>
-            {
-                let (lo, snippet) =
-                    match cx.tcx.sess.source_map().span_to_snippet(path.span).as_deref() {
-                        Ok("self") => (path.span, "*"),
-                        _ => (segment.ident.span.shrink_to_hi(), "::*"),
-                    };
-                (lo, if segment.ident == ident { lo } else { ident.span }, snippet)
-            }
-            _ => return,
-        };
-        cx.emit_span_lint(
-            NON_GLOB_IMPORT_OF_TYPE_IR_INHERENT,
-            path.span,
-            NonGlobImportTypeIrInherent { suggestion: lo.eq_ctxt(hi).then(|| lo.to(hi)), snippet },
-        );
     }
 
     fn check_path(
@@ -497,7 +546,7 @@ declare_tool_lint! {
     pub rustc::BAD_OPT_ACCESS,
     Deny,
     "prevent using options by field access when there is a wrapper function",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_lint_pass!(BadOptAccess => [BAD_OPT_ACCESS]);
@@ -508,13 +557,13 @@ impl LateLintPass<'_> for BadOptAccess {
         let Some(adt_def) = cx.typeck_results().expr_ty(base).ty_adt_def() else { return };
         // Skip types without `#[rustc_lint_opt_ty]` - only so that the rest of the lint can be
         // avoided.
-        if !find_attr!(cx.tcx.get_all_attrs(adt_def.did()), AttributeKind::RustcLintOptTy) {
+        if !find_attr!(cx.tcx, adt_def.did(), RustcLintOptTy) {
             return;
         }
 
         for field in adt_def.all_fields() {
             if field.name == target.name
-                && let Some(lint_message) = find_attr!(cx.tcx.get_all_attrs(field.did), AttributeKind::RustcLintOptDenyFieldAccess { lint_message, } => lint_message)
+                && let Some(lint_message) = find_attr!(cx.tcx, field.did, RustcLintOptDenyFieldAccess { lint_message, } => lint_message)
             {
                 cx.emit_span_lint(
                     BAD_OPT_ACCESS,
@@ -527,66 +576,41 @@ impl LateLintPass<'_> for BadOptAccess {
 }
 
 declare_tool_lint! {
-    pub rustc::SPAN_USE_EQ_CTXT,
-    Allow,
-    "forbid uses of `==` with `Span::ctxt`, suggest `Span::eq_ctxt` instead",
-    report_in_external_macro: true
-}
-
-declare_lint_pass!(SpanUseEqCtxt => [SPAN_USE_EQ_CTXT]);
-
-impl<'tcx> LateLintPass<'tcx> for SpanUseEqCtxt {
-    fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &hir::Expr<'_>) {
-        if let hir::ExprKind::Binary(
-            hir::BinOp { node: hir::BinOpKind::Eq | hir::BinOpKind::Ne, .. },
-            lhs,
-            rhs,
-        ) = expr.kind
-        {
-            if is_span_ctxt_call(cx, lhs) && is_span_ctxt_call(cx, rhs) {
-                cx.emit_span_lint(SPAN_USE_EQ_CTXT, expr.span, SpanUseEqCtxtDiag);
-            }
-        }
-    }
-}
-
-fn is_span_ctxt_call(cx: &LateContext<'_>, expr: &hir::Expr<'_>) -> bool {
-    match &expr.kind {
-        hir::ExprKind::MethodCall(..) => cx
-            .typeck_results()
-            .type_dependent_def_id(expr.hir_id)
-            .is_some_and(|call_did| cx.tcx.is_diagnostic_item(sym::SpanCtxt, call_did)),
-
-        _ => false,
-    }
-}
-
-declare_tool_lint! {
-    /// The `symbol_intern_string_literal` detects `Symbol::intern` being called on a string literal
+    /// The `symbol_intern_string_literal` lint detects `Symbol::intern` or `Ident::from_str_and_span` being called on a string literal
     pub rustc::SYMBOL_INTERN_STRING_LITERAL,
-    // rustc_driver crates out of the compiler can't/shouldn't add preinterned symbols;
-    // bootstrap will deny this manually
     Allow,
-    "Forbid uses of string literals in `Symbol::intern`, suggesting preinterning instead",
-    report_in_external_macro: true
+    "Forbid uses of string literals in `Symbol::intern` or `Ident::from_str_and_span`, suggesting preinterning instead",
+    @report_in_external_macro = true
 }
 
 declare_lint_pass!(SymbolInternStringLiteral => [SYMBOL_INTERN_STRING_LITERAL]);
 
 impl<'tcx> LateLintPass<'tcx> for SymbolInternStringLiteral {
     fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &'tcx rustc_hir::Expr<'tcx>) {
-        if let hir::ExprKind::Call(path, [arg]) = expr.kind
+        if let hir::ExprKind::Call(path, args) = expr.kind
             && let hir::ExprKind::Path(ref qpath) = path.kind
             && let Some(def_id) = cx.qpath_res(qpath, path.hir_id).opt_def_id()
-            && cx.tcx.is_diagnostic_item(sym::SymbolIntern, def_id)
-            && let hir::ExprKind::Lit(kind) = arg.kind
-            && let rustc_ast::LitKind::Str(_, _) = kind.node
         {
-            cx.emit_span_lint(
-                SYMBOL_INTERN_STRING_LITERAL,
-                kind.span,
-                SymbolInternStringLiteralDiag,
-            );
+            let (arg, fn_name) = if cx.tcx.is_diagnostic_item(sym::SymbolIntern, def_id)
+                && let [arg] = args
+            {
+                (arg, "Symbol::intern")
+            } else if cx.tcx.is_diagnostic_item(sym::ident_from_str_and_span, def_id)
+                && let [arg, _] = args
+            {
+                (arg, "Ident::from_str_and_span")
+            } else {
+                return;
+            };
+            if let hir::ExprKind::Lit(kind) = arg.kind
+                && let rustc_ast::LitKind::Str(_, _) = kind.node
+            {
+                cx.emit_span_lint(
+                    SYMBOL_INTERN_STRING_LITERAL,
+                    kind.span,
+                    SymbolInternStringLiteralDiag { fn_name },
+                );
+            }
         }
     }
 }
@@ -598,7 +622,7 @@ declare_tool_lint! {
     pub rustc::IMPLICIT_SYSROOT_CRATE_IMPORT,
     Allow,
     "Forbid uses of non-sysroot crates in `extern crate`",
-    report_in_external_macro: true
+    @report_in_external_macro = true
 }
 
 declare_lint_pass!(ImplicitSysrootCrateImport => [IMPLICIT_SYSROOT_CRATE_IMPORT]);
@@ -624,6 +648,260 @@ impl EarlyLintPass for ImplicitSysrootCrateImport {
                     ImplicitSysrootCrateImportDiag { name },
                 );
             }
+        }
+    }
+}
+
+declare_tool_lint! {
+    pub rustc::BAD_USE_OF_FIND_ATTR,
+    Allow,
+    "Forbid `AttributeKind::` as a prefix in `find_attr!` macros.",
+    @report_in_external_macro = true
+}
+declare_lint_pass!(BadUseOfFindAttr => [BAD_USE_OF_FIND_ATTR]);
+
+impl EarlyLintPass for BadUseOfFindAttr {
+    fn check_arm(&mut self, cx: &EarlyContext<'_>, arm: &rustc_ast::Arm) {
+        fn path_contains_attribute_kind(cx: &EarlyContext<'_>, path: &Path) {
+            for segment in &path.segments {
+                if segment.ident.as_str() == "AttributeKind" {
+                    cx.emit_span_lint(
+                        BAD_USE_OF_FIND_ATTR,
+                        segment.span(),
+                        AttributeKindInFindAttr,
+                    );
+                }
+            }
+        }
+
+        fn find_attr_kind_in_pat(cx: &EarlyContext<'_>, pat: &Pat) {
+            match &pat.kind {
+                PatKind::Struct(_, path, fields, _) => {
+                    path_contains_attribute_kind(cx, path);
+                    for field in fields {
+                        find_attr_kind_in_pat(cx, &field.pat);
+                    }
+                }
+                PatKind::TupleStruct(_, path, fields) => {
+                    path_contains_attribute_kind(cx, path);
+                    for field in fields {
+                        find_attr_kind_in_pat(cx, &field);
+                    }
+                }
+                PatKind::Or(options) => {
+                    for pat in options {
+                        find_attr_kind_in_pat(cx, pat);
+                    }
+                }
+                PatKind::Path(_, path) => {
+                    path_contains_attribute_kind(cx, path);
+                }
+                PatKind::Tuple(elems) => {
+                    for pat in elems {
+                        find_attr_kind_in_pat(cx, pat);
+                    }
+                }
+                PatKind::Deref(pat) => {
+                    find_attr_kind_in_pat(cx, pat);
+                }
+                PatKind::Ref(..) => {
+                    find_attr_kind_in_pat(cx, pat);
+                }
+                PatKind::Slice(elems) => {
+                    for pat in elems {
+                        find_attr_kind_in_pat(cx, pat);
+                    }
+                }
+
+                PatKind::Guard(pat, ..) => {
+                    find_attr_kind_in_pat(cx, pat);
+                }
+                PatKind::Paren(pat) => {
+                    find_attr_kind_in_pat(cx, pat);
+                }
+                PatKind::Expr(..)
+                | PatKind::Range(..)
+                | PatKind::MacCall(..)
+                | PatKind::Rest
+                | PatKind::Missing
+                | PatKind::Err(..)
+                | PatKind::Ident(..)
+                | PatKind::Never
+                | PatKind::Wild => {}
+            }
+        }
+
+        if let Some(expn_data) = arm.span.source_callee()
+            && let ExpnKind::Macro(_, name) = expn_data.kind
+            && name.as_str() == "find_attr"
+        {
+            find_attr_kind_in_pat(cx, &arm.pat);
+        }
+    }
+}
+
+declare_tool_lint! {
+    pub rustc::MUST_MATCH_EXHAUSTIVELY,
+    Allow,
+    "Forbids matches with wildcards, or if-let matching on enums marked with `#[lint::must_match_exhaustively]`",
+    @report_in_external_macro = true
+}
+declare_lint_pass!(LintMustMatchExhaustively => [MUST_MATCH_EXHAUSTIVELY]);
+
+fn is_must_match_exhaustively(cx: &LateContext<'_>, id: HirId) -> Option<Span> {
+    let res = cx.typeck_results();
+
+    let ty = res.node_type(id);
+
+    let ty = if let ty::Ref(_, inner_ty, _) = ty.kind() { inner_ty } else { ty };
+
+    if let Some(adt_def) = ty.ty_adt_def()
+        && adt_def.is_enum()
+    {
+        find_attr!(cx.tcx, adt_def.did(), LintMustMatchExhaustively(span) => *span)
+    } else {
+        None
+    }
+}
+
+fn pat_is_not_exhaustive_heuristic(pat: &hir::Pat<'_>) -> Option<(Span, &'static str)> {
+    match pat.kind {
+        hir::PatKind::Missing => None,
+        hir::PatKind::Wild => Some((pat.span, "because of this wildcard pattern")),
+        hir::PatKind::Binding(_, _, _, Some(pat)) => pat_is_not_exhaustive_heuristic(pat),
+        hir::PatKind::Binding(..) => Some((pat.span, "because of this variable binding")),
+        hir::PatKind::Struct(..) => None,
+        hir::PatKind::TupleStruct(..) => None,
+        hir::PatKind::Or(..) => None,
+        hir::PatKind::Never => None,
+        hir::PatKind::Tuple(..) => None,
+        hir::PatKind::Deref(pat) => pat_is_not_exhaustive_heuristic(&*pat),
+        hir::PatKind::Ref(pat, _, _) => pat_is_not_exhaustive_heuristic(&*pat),
+        hir::PatKind::Expr(..) => None,
+        hir::PatKind::Guard(..) => None,
+        hir::PatKind::Range(..) => None,
+        hir::PatKind::Slice(..) => None,
+        hir::PatKind::Err(..) => None,
+    }
+}
+
+impl<'tcx> LateLintPass<'tcx> for LintMustMatchExhaustively {
+    fn check_expr(&mut self, cx: &LateContext<'tcx>, expr: &hir::Expr<'_>) {
+        match expr.kind {
+            // This is not perfect exhaustiveness checking, that's why this is just a rustc internal
+            // attribute. But it catches most reasonable cases
+            hir::ExprKind::Match(expr, arms, _) => {
+                if let Some(attr_span) = is_must_match_exhaustively(cx, expr.hir_id) {
+                    for arm in arms {
+                        if let Some((span, message)) = pat_is_not_exhaustive_heuristic(arm.pat) {
+                            cx.emit_span_lint(
+                                MUST_MATCH_EXHAUSTIVELY,
+                                expr.span,
+                                LintMustMatchExhaustivelyNotExhaustive {
+                                    attr_span,
+                                    pat_span: span,
+                                    message,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            hir::ExprKind::Let(expr, ..) => {
+                if let Some(attr_span) = is_must_match_exhaustively(cx, expr.init.hir_id) {
+                    cx.emit_span_lint(
+                        MUST_MATCH_EXHAUSTIVELY,
+                        expr.span,
+                        LintMustMatchExhaustivelyNotExhaustive {
+                            attr_span,
+                            pat_span: expr.span,
+                            message: "using `if let` only matches on one variant (try using `match`)",
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_stmt(&mut self, cx: &LateContext<'tcx>, stmt: &'tcx rustc_hir::Stmt<'tcx>) {
+        match stmt.kind {
+            rustc_hir::StmtKind::Let(let_stmt) => {
+                if let_stmt.els.is_some()
+                    && let Some(attr_span) = is_must_match_exhaustively(cx, let_stmt.pat.hir_id)
+                {
+                    cx.emit_span_lint(
+                        MUST_MATCH_EXHAUSTIVELY,
+                        let_stmt.span,
+                        LintMustMatchExhaustivelyNotExhaustive {
+                            attr_span,
+                            pat_span: let_stmt.pat.span,
+                            message: "using `let else` only matches on one variant (try using `match`)",
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+declare_tool_lint! {
+    /// The `missing_generic_type_visitable_derive` lint detects types implementing `TypeVisitable`
+    /// but not deriving `GenericTypeVisitable`.
+    ///
+    /// `GenericTypeVisitable` is the analog of `TypeVisitable` used by rust-analyzer, and needs to
+    /// be implemented whenever `TypeVisitable` is. See [`rustc_type_ir::generic_visit`] for more
+    /// information.
+    pub rustc::MISSING_GENERIC_TYPE_VISITABLE_DERIVE,
+    // This lint is meant to be manually enabled in selected crates (currently only `rustc_type_ir`)
+    Allow,
+    "Forbid implementing `TypeVisitable` without deriving `GenericTypeVisitable`",
+    @report_in_external_macro = true
+}
+
+declare_lint_pass!(MissingGenericTypeVisitableDerive => [MISSING_GENERIC_TYPE_VISITABLE_DERIVE]);
+
+impl<'tcx> LateLintPass<'tcx> for MissingGenericTypeVisitableDerive {
+    fn check_item(&mut self, cx: &LateContext<'tcx>, item: &'tcx hir::Item<'tcx>) {
+        // lint ADTs except unions, as neither trait can be implemented on the latter
+        if matches!(item.kind, hir::ItemKind::Struct(..) | hir::ItemKind::Enum(..))
+            && let Some(regular_id) = cx.tcx.get_diagnostic_item(sym::TypeVisitable)
+            && let Some(generic_id) = cx.tcx.get_diagnostic_item(sym::GenericTypeVisitable)
+            && let (infcx, param_env) = cx.tcx.infer_ctxt().build_with_typing_env(cx.typing_env())
+            && let self_ty = {
+                let self_id = item.owner_id.to_def_id();
+                let args = infcx.fresh_args_for_item(DUMMY_SP, self_id);
+                cx.tcx.type_of(self_id).instantiate(cx.tcx, args).skip_norm_wip()
+            }
+            // check whether `Self: TypeVisitable<I>` holds for some `I`..
+            && {
+                let predicate =
+                    ty::TraitRef::new(cx.tcx, regular_id, [self_ty, infcx.next_ty_var(DUMMY_SP)]);
+                let obligation =
+                    Obligation::new(cx.tcx, ObligationCause::dummy(), param_env, predicate);
+
+                // NOTE: I initially went with `predicate_must_hold_modulo_regions` (which is what's
+                // used by Clippy's [`implements_trait`](https://doc.rust-lang.org/nightly/nightly-rustc/clippy_utils/ty/fn.implements_trait.html),
+                // but that returned `false` more often than I'd hoped, and so I went with the
+                // next-most strict function.
+                infcx.predicate_may_hold(&obligation)
+            }
+            // ..while `Self: GenericTypeVisitable<V>` doesn't
+            && {
+                let predicate =
+                    ty::TraitRef::new(cx.tcx, generic_id, [self_ty, infcx.next_ty_var(DUMMY_SP)]);
+                let obligation =
+                    Obligation::new(cx.tcx, ObligationCause::dummy(), param_env, predicate);
+
+                !infcx.predicate_may_hold(&obligation)
+            }
+        {
+            cx.emit_span_lint(
+                MISSING_GENERIC_TYPE_VISITABLE_DERIVE,
+                item.span,
+                MissingGenericTypeVisitableDeriveDiag,
+            );
         }
     }
 }

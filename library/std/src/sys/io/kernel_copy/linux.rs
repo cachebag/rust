@@ -48,12 +48,11 @@ use libc::sendfile as sendfile64;
 use libc::sendfile64;
 use libc::{EBADF, EINVAL, ENOSYS, EOPNOTSUPP, EOVERFLOW, EPERM, EXDEV};
 
-use super::CopyState;
 use crate::cmp::min;
 use crate::fs::{File, Metadata};
 use crate::io::{
-    BufRead, BufReader, BufWriter, Error, PipeReader, PipeWriter, Read, Result, StderrLock,
-    StdinLock, StdoutLock, Take, Write,
+    self, BufRead, BufReader, BufWriter, CopyState, Error, PipeReader, PipeWriter, Read, Result,
+    StderrLock, StdinLock, StdoutLock, Take, Write,
 };
 use crate::mem::ManuallyDrop;
 use crate::net::TcpStream;
@@ -70,12 +69,98 @@ use crate::sys::weak::syscall;
 #[cfg(test)]
 mod tests;
 
-pub fn kernel_copy<R: Read + ?Sized, W: Write + ?Sized>(
-    read: &mut R,
-    write: &mut W,
-) -> Result<CopyState> {
-    let copier = Copier { read, write };
-    SpecCopy::copy(copier)
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for File {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for &File {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for TcpStream {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for &TcpStream {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for UnixStream {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for &UnixStream {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for PipeReader {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for &PipeReader {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for ChildStdout {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for ChildStderr {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+#[doc(hidden)]
+#[unstable(feature = "io_copy_internals", reason = "implementation detail", issue = "none")]
+impl io::SpecCopy for StdinLock<'_> {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
+}
+
+impl io::SpecCopy for CachedFileMetadata {
+    fn copy<R: Read + ?Sized, W: Write + ?Sized>(read: &mut R, write: &mut W) -> Result<CopyState> {
+        SpecCopy::copy(Copier { read, write })
+    }
 }
 
 /// This type represents either the inferred `FileType` of a `RawFd` based on the source
@@ -482,22 +567,25 @@ impl CopyWrite for StderrLock<'_> {
 
 impl<T: CopyRead> CopyRead for Take<T> {
     fn drain_to<W: Write>(&mut self, writer: &mut W, outer_limit: u64) -> Result<u64> {
-        let local_limit = self.limit();
+        let local_limit = self.limit;
         let combined_limit = min(outer_limit, local_limit);
         let bytes_drained = self.get_mut().drain_to(writer, combined_limit)?;
-        // update limit since read() was bypassed
-        self.set_limit(local_limit - bytes_drained);
+        // This is *not* equivalent to `set_limit` which also resets the number
+        // of bytes read so far.
+        self.limit -= bytes_drained;
 
         Ok(bytes_drained)
     }
 
     fn taken(&mut self, bytes: u64) {
-        self.set_limit(self.limit() - bytes);
+        // This is *not* equivalent to `set_limit` which also resets the number
+        // of bytes read so far.
+        self.limit -= bytes;
         self.get_mut().taken(bytes);
     }
 
     fn min_limit(&self) -> u64 {
-        min(Take::limit(self), self.get_ref().min_limit())
+        min(self.limit, self.get_ref().min_limit())
     }
 
     fn properties(&self) -> CopyParams {

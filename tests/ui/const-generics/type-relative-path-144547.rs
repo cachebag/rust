@@ -2,19 +2,16 @@
 
 //@ revisions: min mgca
 //@[mgca] check-pass
-
-#![cfg_attr(mgca, feature(min_generic_const_args))]
-#![cfg_attr(mgca, expect(incomplete_features))]
+#![cfg_attr(mgca, feature(gca_min_const_items, gca_macroless_args))]
 
 trait UnderlyingImpl<const MAX_SIZE: usize> {
     type InfoType: LevelInfo;
     type SupportedArray<T>;
 }
 
-// FIXME: cfg_attr(..., type_const) is broken (search for sym::type_const in compiler/)
 trait LevelInfo {
     #[cfg(mgca)]
-    #[type_const]
+    #[rustc_always_gca]
     const SUPPORTED_SLOTS: usize;
 
     #[cfg(not(mgca))]
@@ -25,8 +22,7 @@ struct Info;
 
 impl LevelInfo for Info {
     #[cfg(mgca)]
-    #[type_const]
-    const SUPPORTED_SLOTS: usize = 1;
+    const SUPPORTED_SLOTS: usize = std::gca!(1);
 
     #[cfg(not(mgca))]
     const SUPPORTED_SLOTS: usize = 1;

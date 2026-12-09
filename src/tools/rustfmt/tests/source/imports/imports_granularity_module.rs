@@ -1,4 +1,4 @@
-// rustfmt-imports_granularity: Module
+//@ rustfmt-imports_granularity: Module
 
 use a::{b::c, d::e};
 use a::{f, g::{h, i}};
@@ -45,3 +45,8 @@ use b::v::{
 };
 use b::t::{/* Before b::t::self */ self};
 use b::c;
+
+use c;
+use d;
+
+use {library1, library2 as lib2, library3};

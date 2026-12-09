@@ -1,6 +1,6 @@
 //! Unwind info generation (`.eh_frame`)
 
-use cranelift_codegen::FinalizedMachExceptionHandler;
+use cranelift_codegen::MachExceptionHandler;
 use cranelift_codegen::ir::Endianness;
 use cranelift_codegen::isa::unwind::UnwindInfo;
 use cranelift_module::DataId;
@@ -25,7 +25,7 @@ pub(crate) struct UnwindContext {
 }
 
 impl UnwindContext {
-    pub(crate) fn new(module: &mut dyn Module, pic_eh_frame: bool) -> Self {
+    pub(crate) fn new(module: &mut dyn Module, eh_personality: &str, pic_eh_frame: bool) -> Self {
         let endian = match module.isa().endianness() {
             Endianness::Little => RunTimeEndian::Little,
             Endianness::Big => RunTimeEndian::Big,
@@ -70,7 +70,7 @@ impl UnwindContext {
                 // FIXME use eh_personality lang item instead
                 let personality = module
                     .declare_function(
-                        "rust_eh_personality",
+                        eh_personality,
                         Linkage::Import,
                         &Signature {
                             params: vec![
@@ -89,7 +89,7 @@ impl UnwindContext {
                 // Use indirection here to support PIC the case where rust_eh_personality is defined in
                 // another DSO.
                 let personality_ref = module
-                    .declare_data("DW.ref.rust_eh_personality", Linkage::Local, false, false)
+                    .declare_data(&format!("DW.ref.{eh_personality}"), Linkage::Local, false, false)
                     .unwrap();
 
                 let mut personality_ref_data = DataDescription::new();
@@ -120,13 +120,12 @@ impl UnwindContext {
         func_id: FuncId,
         context: &Context,
     ) {
-        if let target_lexicon::OperatingSystem::MacOSX { .. } =
-            module.isa().triple().operating_system
+        let triple = module.isa().triple();
+        if matches!(triple.operating_system, target_lexicon::OperatingSystem::MacOSX { .. })
+            && triple.architecture == target_lexicon::Architecture::X86_64
         {
             // The object crate doesn't currently support DW_GNU_EH_PE_absptr, which macOS
-            // requires for unwinding tables. In addition on arm64 it currently doesn't
-            // support 32bit relocations as we currently use for the unwinding table.
-            // See gimli-rs/object#415 and rust-lang/rustc_codegen_cranelift#1371
+            // requires for unwinding tables. See gimli-rs/object#415.
             return;
         }
 
@@ -173,26 +172,19 @@ impl UnwindContext {
                         }
                         for &handler in call_site.exception_handlers {
                             match handler {
-                                FinalizedMachExceptionHandler::Tag(tag, landingpad) => {
-                                    match tag.as_u32() {
-                                        EXCEPTION_HANDLER_CLEANUP => {
-                                            gcc_except_table_data.call_sites.0.push(CallSite {
-                                                start: u64::from(call_site.ret_addr - 1),
-                                                length: 1,
-                                                landing_pad: u64::from(landingpad),
-                                                action_entry: None,
-                                            })
-                                        }
-                                        EXCEPTION_HANDLER_CATCH => {
-                                            gcc_except_table_data.call_sites.0.push(CallSite {
-                                                start: u64::from(call_site.ret_addr - 1),
-                                                length: 1,
-                                                landing_pad: u64::from(landingpad),
-                                                action_entry: Some(catch_action),
-                                            })
-                                        }
+                                MachExceptionHandler::Tag(tag, landingpad) => {
+                                    let landing_pad = u64::from(landingpad.as_offset());
+                                    let action_entry = match tag.as_u32() {
+                                        EXCEPTION_HANDLER_CLEANUP => None,
+                                        EXCEPTION_HANDLER_CATCH => Some(catch_action),
                                         _ => unreachable!(),
-                                    }
+                                    };
+                                    gcc_except_table_data.call_sites.0.push(CallSite {
+                                        start: u64::from(call_site.ret_addr - 1),
+                                        length: 1,
+                                        landing_pad,
+                                        action_entry,
+                                    });
                                 }
                                 _ => unreachable!(),
                             }
@@ -205,7 +197,7 @@ impl UnwindContext {
 
                     let mut data = DataDescription::new();
                     data.define(gcc_except_table.writer.into_vec().into_boxed_slice());
-                    data.set_segment_section("", ".gcc_except_table");
+                    data.set_custom_section(".gcc_except_table");
 
                     for reloc in &gcc_except_table.relocs {
                         match reloc.name {
@@ -250,8 +242,9 @@ impl UnwindContext {
             let mut section_map = FxHashMap::default();
             section_map.insert(id, section_id);
 
+            let use_section_symbol = product.object.format() != object::BinaryFormat::MachO;
             for reloc in &eh_frame.0.relocs {
-                product.add_debug_reloc(&section_map, &section_id, reloc);
+                product.add_debug_reloc(&section_map, &section_id, reloc, use_section_symbol);
             }
         }
     }

@@ -1,13 +1,11 @@
 //! Implements threads.
 
 use std::mem;
-use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
-use rand::seq::IteratorRandom;
+use rand::RngExt;
 use rustc_abi::ExternAbi;
-use rustc_const_eval::CTRL_C_RECEIVED;
 use rustc_data_structures::either::Either;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
@@ -20,26 +18,6 @@ use rustc_target::spec::Os;
 use crate::concurrency::GlobalDataRaceHandler;
 use crate::shims::tls;
 use crate::*;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum SchedulingAction {
-    /// Execute step on the active thread.
-    ExecuteStep,
-    /// Execute a timeout callback.
-    ExecuteTimeoutCallback,
-    /// Wait for a bit, until there is a timeout to be called.
-    Sleep(Duration),
-}
-
-/// What to do with TLS allocations from terminated threads
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TlsAllocAction {
-    /// Deallocate backing memory of thread-local statics as usual
-    Deallocate,
-    /// Skip deallocating backing memory of thread-local statics and consider all memory reachable
-    /// from them as "allowed to leak" (like global `static`s).
-    Leak,
-}
 
 /// The argument type for the "unblock" callback, indicating why the thread got unblocked.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,16 +79,22 @@ pub enum BlockReason {
     Condvar,
     /// Blocked on a reader-writer lock.
     RwLock,
+    /// Blocked on a semaphore.
+    Semaphore,
     /// Blocked on a Futex variable.
     Futex,
     /// Blocked on an InitOnce.
     InitOnce,
-    /// Blocked on epoll.
-    Epoll,
+    /// Blocked until a file description readiness is satisfied (e.g. epoll).
+    Readiness,
     /// Blocked on eventfd.
     Eventfd,
-    /// Blocked on unnamed_socket.
-    UnnamedSocket,
+    /// Blocked on virtual socket.
+    VirtualSocket,
+    /// Blocked on an IO operation.
+    IO,
+    /// Thread is paused indefinitely.
+    Pause,
     /// Blocked for any reason related to GenMC, such as `assume` statements (GenMC mode only).
     /// Will be implicitly unblocked when GenMC schedules this thread again.
     Genmc,
@@ -121,7 +105,7 @@ enum ThreadState<'tcx> {
     /// The thread is enabled and can be executed.
     Enabled,
     /// The thread is blocked on something.
-    Blocked { reason: BlockReason, timeout: Option<Timeout>, callback: DynUnblockCallback<'tcx> },
+    Blocked { reason: BlockReason, deadline: Option<Deadline>, callback: DynUnblockCallback<'tcx> },
     /// The thread has terminated its execution. We do not delete terminated
     /// threads (FIXME: why?).
     Terminated,
@@ -131,8 +115,11 @@ impl<'tcx> std::fmt::Debug for ThreadState<'tcx> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Enabled => write!(f, "Enabled"),
-            Self::Blocked { reason, timeout, .. } =>
-                f.debug_struct("Blocked").field("reason", reason).field("timeout", timeout).finish(),
+            Self::Blocked { reason, deadline, .. } =>
+                f.debug_struct("Blocked")
+                    .field("reason", reason)
+                    .field("deadline", deadline)
+                    .finish(),
             Self::Terminated => write!(f, "Terminated"),
         }
     }
@@ -148,7 +135,7 @@ impl<'tcx> ThreadState<'tcx> {
     }
 
     fn is_blocked_on(&self, reason: BlockReason) -> bool {
-        matches!(*self, ThreadState::Blocked { reason: actual_reason, .. } if actual_reason == reason)
+        matches!(self, ThreadState::Blocked { reason: actual_reason, .. } if *actual_reason == reason)
     }
 }
 
@@ -219,6 +206,14 @@ impl<'tcx> Thread<'tcx> {
     /// Return whether this thread is enabled or not.
     pub fn is_enabled(&self) -> bool {
         self.state.is_enabled()
+    }
+
+    pub fn is_terminated(&self) -> bool {
+        self.state.is_terminated()
+    }
+
+    pub fn is_blocked_on(&self, reason: BlockReason) -> bool {
+        self.state.is_blocked_on(reason)
     }
 
     /// Get the name of the current thread for display purposes; will include thread ID if not set.
@@ -343,9 +338,9 @@ impl VisitProvenance for Thread<'_> {
 
 impl VisitProvenance for Frame<'_, Provenance, FrameExtra<'_>> {
     fn visit_provenance(&self, visit: &mut VisitWith<'_>) {
+        let return_place = self.return_place();
+        let locals = self.locals();
         let Frame {
-            return_place,
-            locals,
             extra,
             // There are some private fields we cannot access; they contain no tags.
             ..
@@ -355,7 +350,8 @@ impl VisitProvenance for Frame<'_, Provenance, FrameExtra<'_>> {
         return_place.visit_provenance(visit);
         // Locals.
         for local in locals.iter() {
-            match local.as_mplace_or_imm() {
+            // We only need the provenance so it's good for this to not be a real read.
+            match local.as_mplace_or_imm_ghost() {
                 None => {}
                 Some(Either::Left((ptr, meta))) => {
                     ptr.visit_provenance(visit);
@@ -371,55 +367,14 @@ impl VisitProvenance for Frame<'_, Provenance, FrameExtra<'_>> {
     }
 }
 
-/// The moment in time when a blocked thread should be woken up.
-#[derive(Debug)]
-enum Timeout {
-    Monotonic(Instant),
-    RealTime(SystemTime),
-}
-
-impl Timeout {
-    /// How long do we have to wait from now until the specified time?
-    fn get_wait_time(&self, clock: &MonotonicClock) -> Duration {
-        match self {
-            Timeout::Monotonic(instant) => instant.duration_since(clock.now()),
-            Timeout::RealTime(time) =>
-                time.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO),
-        }
-    }
-
-    /// Will try to add `duration`, but if that overflows it may add less.
-    fn add_lossy(&self, duration: Duration) -> Self {
-        match self {
-            Timeout::Monotonic(i) => Timeout::Monotonic(i.add_lossy(duration)),
-            Timeout::RealTime(s) => {
-                // If this overflows, try adding just 1h and assume that will not overflow.
-                Timeout::RealTime(
-                    s.checked_add(duration)
-                        .unwrap_or_else(|| s.checked_add(Duration::from_secs(3600)).unwrap()),
-                )
-            }
-        }
-    }
-}
-
-/// The clock to use for the timeout you are asking for.
-#[derive(Debug, Copy, Clone, PartialEq)]
-pub enum TimeoutClock {
-    Monotonic,
-    RealTime,
-}
-
-/// Whether the timeout is relative or absolute.
+/// An error signaling that the requested thread doesn't exist or has terminated.
 #[derive(Debug, Copy, Clone)]
-pub enum TimeoutAnchor {
-    Relative,
-    Absolute,
+pub enum ThreadLookupError {
+    /// No thread with this ID exists.
+    InvalidId,
+    /// The thread exists but has already terminated.
+    Terminated(ThreadId),
 }
-
-/// An error signaling that the requested thread doesn't exist.
-#[derive(Debug, Copy, Clone)]
-pub struct ThreadNotFound;
 
 /// A set of threads.
 #[derive(Debug)]
@@ -434,7 +389,7 @@ pub struct ThreadManager<'tcx> {
     thread_local_allocs: FxHashMap<(DefId, ThreadId), StrictPointer>,
     /// A flag that indicates that we should change the active thread.
     /// Completely ignored in GenMC mode.
-    yield_active_thread: bool,
+    pub(super) yield_active_thread: bool,
     /// A flag that indicates that we should do round robin scheduling of threads else randomized scheduling is used.
     fixed_scheduling: bool,
 }
@@ -485,13 +440,21 @@ impl<'tcx> ThreadManager<'tcx> {
         }
     }
 
-    pub fn thread_id_try_from(&self, id: impl TryInto<u32>) -> Result<ThreadId, ThreadNotFound> {
+    /// Returns the `ThreadId` for the given raw thread id.
+    /// Returns `Err(ThreadNotFound::InvalidId)` if the id is out of range, or
+    /// `Err(ThreadNotFound::Terminated(id))` if the thread exists but has terminated.
+    pub fn thread_id_try_from(&self, id: impl TryInto<u32>) -> Result<ThreadId, ThreadLookupError> {
         if let Ok(id) = id.try_into()
             && usize::try_from(id).is_ok_and(|id| id < self.threads.len())
         {
-            Ok(ThreadId(id))
+            let thread_id = ThreadId(id);
+            if self.threads[thread_id].state.is_terminated() {
+                Err(ThreadLookupError::Terminated(thread_id))
+            } else {
+                Ok(thread_id)
+            }
         } else {
-            Err(ThreadNotFound)
+            Err(ThreadLookupError::InvalidId)
         }
     }
 
@@ -521,6 +484,10 @@ impl<'tcx> ThreadManager<'tcx> {
         &mut self.threads[self.active_thread].stack
     }
 
+    pub(super) fn all_threads(&self) -> impl Iterator<Item = (ThreadId, &Thread<'tcx>)> {
+        self.threads.iter_enumerated()
+    }
+
     pub fn all_blocked_stacks(
         &self,
     ) -> impl Iterator<Item = (ThreadId, &[Frame<'tcx, Provenance, FrameExtra<'tcx>>])> {
@@ -538,7 +505,7 @@ impl<'tcx> ThreadManager<'tcx> {
     }
 
     /// Set an active thread and return the id of the thread that was active before.
-    fn set_active_thread_id(&mut self, id: ThreadId) -> ThreadId {
+    pub(super) fn set_active_thread(&mut self, id: ThreadId) -> ThreadId {
         assert!(id.index() < self.threads.len());
         info!(
             "---------- Now executing on thread `{}` (previous: `{}`) ----------------------------------------",
@@ -638,204 +605,16 @@ impl<'tcx> ThreadManager<'tcx> {
     fn block_thread(
         &mut self,
         reason: BlockReason,
-        timeout: Option<Timeout>,
+        deadline: Option<Deadline>,
         callback: DynUnblockCallback<'tcx>,
     ) {
         let state = &mut self.threads[self.active_thread].state;
         assert!(state.is_enabled());
-        *state = ThreadState::Blocked { reason, timeout, callback }
+        *state = ThreadState::Blocked { reason, deadline, callback }
     }
 
-    /// Change the active thread to some enabled thread.
-    fn yield_active_thread(&mut self) {
-        // We do not yield immediately, as swapping out the current stack while executing a MIR statement
-        // could lead to all sorts of confusion.
-        // We should only switch stacks between steps.
-        self.yield_active_thread = true;
-    }
-
-    /// Get the wait time for the next timeout, or `None` if no timeout is pending.
-    fn next_callback_wait_time(&self, clock: &MonotonicClock) -> Option<Duration> {
-        self.threads
-            .iter()
-            .filter_map(|t| {
-                match &t.state {
-                    ThreadState::Blocked { timeout: Some(timeout), .. } =>
-                        Some(timeout.get_wait_time(clock)),
-                    _ => None,
-                }
-            })
-            .min()
-    }
-}
-
-impl<'tcx> EvalContextPrivExt<'tcx> for MiriInterpCx<'tcx> {}
-trait EvalContextPrivExt<'tcx>: MiriInterpCxExt<'tcx> {
-    /// Execute a timeout callback on the callback's thread.
-    #[inline]
-    fn run_timeout_callback(&mut self) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
-        let mut found_callback = None;
-        // Find a blocked thread that has timed out.
-        for (id, thread) in this.machine.threads.threads.iter_enumerated_mut() {
-            match &thread.state {
-                ThreadState::Blocked { timeout: Some(timeout), .. }
-                    if timeout.get_wait_time(&this.machine.monotonic_clock) == Duration::ZERO =>
-                {
-                    let old_state = mem::replace(&mut thread.state, ThreadState::Enabled);
-                    let ThreadState::Blocked { callback, .. } = old_state else { unreachable!() };
-                    found_callback = Some((id, callback));
-                    // Run the fallback (after the loop because borrow-checking).
-                    break;
-                }
-                _ => {}
-            }
-        }
-        if let Some((thread, callback)) = found_callback {
-            // This back-and-forth with `set_active_thread` is here because of two
-            // design decisions:
-            // 1. Make the caller and not the callback responsible for changing
-            //    thread.
-            // 2. Make the scheduler the only place that can change the active
-            //    thread.
-            let old_thread = this.machine.threads.set_active_thread_id(thread);
-            callback.call(this, UnblockKind::TimedOut)?;
-            this.machine.threads.set_active_thread_id(old_thread);
-        }
-        // found_callback can remain None if the computer's clock
-        // was shifted after calling the scheduler and before the call
-        // to get_ready_callback (see issue
-        // https://github.com/rust-lang/miri/issues/1763). In this case,
-        // just do nothing, which effectively just returns to the
-        // scheduler.
-        interp_ok(())
-    }
-
-    #[inline]
-    fn run_on_stack_empty(&mut self) -> InterpResult<'tcx, Poll<()>> {
-        let this = self.eval_context_mut();
-        let active_thread = this.active_thread_mut();
-        active_thread.origin_span = DUMMY_SP; // reset, the old value no longer applied
-        let mut callback = active_thread
-            .on_stack_empty
-            .take()
-            .expect("`on_stack_empty` not set up, or already running");
-        let res = callback(this)?;
-        this.active_thread_mut().on_stack_empty = Some(callback);
-        interp_ok(res)
-    }
-
-    /// Decide which action to take next and on which thread.
-    ///
-    /// The currently implemented scheduling policy is the one that is commonly
-    /// used in stateless model checkers such as Loom: run the active thread as
-    /// long as we can and switch only when we have to (the active thread was
-    /// blocked, terminated, or has explicitly asked to be preempted).
-    ///
-    /// If GenMC mode is active, the scheduling is instead handled by GenMC.
-    fn schedule(&mut self) -> InterpResult<'tcx, SchedulingAction> {
-        let this = self.eval_context_mut();
-
-        // In GenMC mode, we let GenMC do the scheduling.
-        if this.machine.data_race.as_genmc_ref().is_some() {
-            loop {
-                let genmc_ctx = this.machine.data_race.as_genmc_ref().unwrap();
-                let Some(next_thread_id) = genmc_ctx.schedule_thread(this)? else {
-                    return interp_ok(SchedulingAction::ExecuteStep);
-                };
-                // If a thread is blocked on GenMC, we have to implicitly unblock it when it gets scheduled again.
-                if this.machine.threads.threads[next_thread_id]
-                    .state
-                    .is_blocked_on(BlockReason::Genmc)
-                {
-                    info!(
-                        "GenMC: scheduling blocked thread {next_thread_id:?}, so we unblock it now."
-                    );
-                    this.unblock_thread(next_thread_id, BlockReason::Genmc)?;
-                }
-                // The thread we just unblocked may have been blocked again during the unblocking callback.
-                // In that case, we need to ask for a different thread to run next.
-                let thread_manager = &mut this.machine.threads;
-                if thread_manager.threads[next_thread_id].state.is_enabled() {
-                    // Set the new active thread.
-                    thread_manager.active_thread = next_thread_id;
-                    return interp_ok(SchedulingAction::ExecuteStep);
-                }
-            }
-        }
-
-        // We are not in GenMC mode, so we control the scheduling.
-        let thread_manager = &mut this.machine.threads;
-        let clock = &this.machine.monotonic_clock;
-        let rng = this.machine.rng.get_mut();
-        // This thread and the program can keep going.
-        if thread_manager.threads[thread_manager.active_thread].state.is_enabled()
-            && !thread_manager.yield_active_thread
-        {
-            // The currently active thread is still enabled, just continue with it.
-            return interp_ok(SchedulingAction::ExecuteStep);
-        }
-        // The active thread yielded or got terminated. Let's see if there are any timeouts to take
-        // care of. We do this *before* running any other thread, to ensure that timeouts "in the
-        // past" fire before any other thread can take an action. This ensures that for
-        // `pthread_cond_timedwait`, "an error is returned if [...] the absolute time specified by
-        // abstime has already been passed at the time of the call".
-        // <https://pubs.opengroup.org/onlinepubs/9699919799/functions/pthread_cond_timedwait.html>
-        let potential_sleep_time = thread_manager.next_callback_wait_time(clock);
-        if potential_sleep_time == Some(Duration::ZERO) {
-            return interp_ok(SchedulingAction::ExecuteTimeoutCallback);
-        }
-        // No callbacks immediately scheduled, pick a regular thread to execute.
-        // The active thread blocked or yielded. So we go search for another enabled thread.
-        // We build the list of threads by starting with the threads after the current one, followed by
-        // the threads before the current one and then the current thread itself (i.e., this iterator acts
-        // like `threads.rotate_left(self.active_thread.index() + 1)`. This ensures that if we pick the first
-        // eligible thread, we do regular round-robin scheduling, and all threads get a chance to take a step.
-        let mut threads_iter = thread_manager
-            .threads
-            .iter_enumerated()
-            .skip(thread_manager.active_thread.index() + 1)
-            .chain(
-                thread_manager
-                    .threads
-                    .iter_enumerated()
-                    .take(thread_manager.active_thread.index() + 1),
-            )
-            .filter(|(_id, thread)| thread.state.is_enabled());
-        // Pick a new thread, and switch to it.
-        let new_thread = if thread_manager.fixed_scheduling {
-            threads_iter.next()
-        } else {
-            threads_iter.choose(rng)
-        };
-
-        if let Some((id, _thread)) = new_thread {
-            if thread_manager.active_thread != id {
-                info!(
-                    "---------- Now executing on thread `{}` (previous: `{}`) ----------------------------------------",
-                    thread_manager.get_thread_display_name(id),
-                    thread_manager.get_thread_display_name(thread_manager.active_thread)
-                );
-                thread_manager.active_thread = id;
-            }
-        }
-        // This completes the `yield`, if any was requested.
-        thread_manager.yield_active_thread = false;
-
-        if thread_manager.threads[thread_manager.active_thread].state.is_enabled() {
-            return interp_ok(SchedulingAction::ExecuteStep);
-        }
-        // We have not found a thread to execute.
-        if thread_manager.threads.iter().all(|thread| thread.state.is_terminated()) {
-            unreachable!("all threads terminated without the main thread terminating?!");
-        } else if let Some(sleep_time) = potential_sleep_time {
-            // All threads are currently blocked, but we have unexecuted
-            // timeout_callbacks, which may unblock some of the threads. Hence,
-            // sleep until the first callback.
-            interp_ok(SchedulingAction::Sleep(sleep_time))
-        } else {
-            throw_machine_stop!(TerminationInfo::GlobalDeadlock);
-        }
+    pub fn fixed_scheduling(&self) -> bool {
+        self.fixed_scheduling
     }
 }
 
@@ -843,7 +622,7 @@ trait EvalContextPrivExt<'tcx>: MiriInterpCxExt<'tcx> {
 impl<'tcx> EvalContextExt<'tcx> for crate::MiriInterpCx<'tcx> {}
 pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     #[inline]
-    fn thread_id_try_from(&self, id: impl TryInto<u32>) -> Result<ThreadId, ThreadNotFound> {
+    fn thread_id_try_from(&self, id: impl TryInto<u32>) -> Result<ThreadId, ThreadLookupError> {
         self.eval_context_ref().machine.threads.thread_id_try_from(id)
     }
 
@@ -853,9 +632,9 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         &mut self,
         def_id: DefId,
     ) -> InterpResult<'tcx, StrictPointer> {
-        let this = self.eval_context_mut();
-        let tcx = this.tcx;
-        if let Some(old_alloc) = this.machine.threads.get_thread_local_alloc_id(def_id) {
+        let ecx = self.eval_context_mut();
+        let tcx = ecx.tcx;
+        if let Some(old_alloc) = ecx.machine.threads.get_thread_local_alloc_id(def_id) {
             // We already have a thread-specific allocation id for this
             // thread-local static.
             interp_ok(old_alloc)
@@ -866,11 +645,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             if tcx.is_foreign_item(def_id) {
                 throw_unsup_format!("foreign thread-local statics are not supported");
             }
-            let params = this.machine.get_default_alloc_params();
-            let alloc = this.ctfe_query(|tcx| tcx.eval_static_initializer(def_id))?;
+            let params = ecx.machine.get_default_alloc_params();
+            let alloc = ecx.ctfe_query(|tcx| tcx.eval_static_initializer(def_id))?;
             // We make a full copy of this allocation.
             let mut alloc = alloc.inner().adjust_from_tcx(
-                &this.tcx,
+                &ecx.tcx,
                 |bytes, align| {
                     interp_ok(MiriAllocBytes::from_bytes(
                         std::borrow::Cow::Borrowed(bytes),
@@ -878,14 +657,33 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                         params,
                     ))
                 },
-                |ptr| this.global_root_pointer(ptr),
+                |ptr| ecx.global_root_pointer(ptr),
             )?;
             // This allocation will be deallocated when the thread dies, so it is not in read-only memory.
             alloc.mutability = Mutability::Mut;
             // Create a fresh allocation with this content.
-            let ptr = this.insert_allocation(alloc, MiriMemoryKind::Tls.into())?;
-            this.machine.threads.set_thread_local_alloc(def_id, ptr);
+            let ptr = ecx.insert_allocation(alloc, MiriMemoryKind::Tls.into())?;
+            ecx.machine.threads.set_thread_local_alloc(def_id, ptr);
             interp_ok(ptr)
+        }
+    }
+
+    /// Returns whether a thread stack of this size could be reserved.
+    fn thread_stack_size_ok(&self, stack_size: u64) -> bool {
+        let ecx = self.eval_context_ref();
+        match ecx.pointer_size().bits() {
+            32 => {
+                // Reject stacks occupying nearly the entire address space. Leave two pages below 4
+                // GiB so adding a one-page guard does not overflow a 32-bit size_t.
+                let limit = (1u64 << 32) - 2 * ecx.machine.page_size;
+                stack_size < limit
+            }
+            64 => {
+                // Approximate the user address space on 64-bit targets using 47 address bits.
+                let addr_bits = 47;
+                stack_size < (1u64 << addr_bits)
+            }
+            _ => panic!("unsupported pointer size"),
         }
     }
 
@@ -893,59 +691,53 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     #[inline]
     fn start_regular_thread(
         &mut self,
-        thread: Option<MPlaceTy<'tcx>>,
         start_routine: Pointer,
         start_abi: ExternAbi,
         func_arg: ImmTy<'tcx>,
         ret_layout: TyAndLayout<'tcx>,
     ) -> InterpResult<'tcx, ThreadId> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
         // Create the new thread
-        let current_span = this.machine.current_user_relevant_span();
-        let new_thread_id = this.machine.threads.create_thread({
-            let mut state = tls::TlsDtorsState::default();
+        let current_span = ecx.machine.current_user_relevant_span();
+        let new_thread_id = ecx.machine.threads.create_thread({
+            let mut state = tls::TlsDtorsState::new_for_thread_finish();
             Box::new(move |m| state.on_stack_empty(m))
         });
-        match &mut this.machine.data_race {
+        match &mut ecx.machine.data_race {
             GlobalDataRaceHandler::None => {}
             GlobalDataRaceHandler::Vclocks(data_race) =>
-                data_race.thread_created(&this.machine.threads, new_thread_id, current_span),
+                data_race.thread_created(&ecx.machine.threads, new_thread_id, current_span),
             GlobalDataRaceHandler::Genmc(genmc_ctx) =>
                 genmc_ctx.handle_thread_create(
-                    &this.machine.threads,
+                    &ecx.machine.threads,
                     start_routine,
                     &func_arg,
                     new_thread_id,
                 )?,
         }
-        // Write the current thread-id, switch to the next thread later
-        // to treat this write operation as occurring on the current thread.
-        if let Some(thread_info_place) = thread {
-            this.write_scalar(
-                Scalar::from_uint(new_thread_id.to_u32(), thread_info_place.layout.size),
-                &thread_info_place,
-            )?;
-        }
 
         // Finally switch to new thread so that we can push the first stackframe.
         // After this all accesses will be treated as occurring in the new thread.
-        let old_thread_id = this.machine.threads.set_active_thread_id(new_thread_id);
+        let old_thread_id = ecx.machine.threads.set_active_thread(new_thread_id);
 
         // The child inherits its parent's cpu affinity.
-        if let Some(cpuset) = this.machine.thread_cpu_affinity.get(&old_thread_id).cloned() {
-            this.machine.thread_cpu_affinity.insert(new_thread_id, cpuset);
+        // Skips this if `machine.thread_cpu_affinity` is not initialized.
+        if let Some(thread_cpu_affinity) = &mut ecx.machine.thread_cpu_affinity
+            && let Some(cpuset) = thread_cpu_affinity.get(&old_thread_id).cloned()
+        {
+            thread_cpu_affinity.insert(new_thread_id, cpuset);
         }
 
         // Perform the function pointer load in the new thread frame.
-        let instance = this.get_ptr_fn(start_routine)?.as_instance()?;
+        let instance = ecx.get_ptr_fn(start_routine)?.as_instance()?;
 
         // Note: the returned value is currently ignored (see the FIXME in
         // pthread_join in shims/unix/thread.rs) because the Rust standard library does not use
         // it.
-        let ret_place = this.allocate(ret_layout, MiriMemoryKind::Machine.into())?;
+        let ret_place = ecx.allocate(ret_layout, MiriMemoryKind::Machine.into())?;
 
-        this.call_thread_root_function(
+        ecx.call_thread_root_function(
             instance,
             start_abi,
             &[func_arg],
@@ -954,75 +746,90 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         )?;
 
         // Restore the old active thread frame.
-        this.machine.threads.set_active_thread_id(old_thread_id);
+        ecx.machine.threads.set_active_thread(old_thread_id);
 
         interp_ok(new_thread_id)
     }
 
+    /// Replace the active thread with an empty one, and a new on-empty handler.
+    /// The memory of the old stack is leaked.
+    /// Used to implement `exit`.
+    fn replace_active_thread_stack(&mut self, on_stack_empty: StackEmptyCallback<'tcx>) {
+        let ecx = self.eval_context_mut();
+        let thread = ecx.active_thread_mut();
+        let span = thread.current_user_relevant_span();
+
+        thread.stack.clear();
+        thread.origin_span = span;
+        thread.top_user_relevant_frame = None;
+        thread.on_stack_empty = Some(on_stack_empty);
+    }
+
     /// Handles thread termination of the active thread: wakes up threads joining on this one,
-    /// and deals with the thread's thread-local statics according to `tls_alloc_action`.
+    /// and frees the thread's thread-local statics. `for_exit` indicates whether we are
+    /// about to exit the program; that changes some details.
     ///
     /// This is called by the eval loop when a thread's on_stack_empty returns `Ready`.
-    fn terminate_active_thread(&mut self, tls_alloc_action: TlsAllocAction) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+    fn terminate_active_thread(&mut self, for_exit: bool) -> InterpResult<'tcx> {
+        let ecx = self.eval_context_mut();
 
         // Mark thread as terminated.
-        let thread = this.active_thread_mut();
-        assert!(thread.stack.is_empty(), "only threads with an empty stack can be terminated");
+        let thread = ecx.active_thread_mut();
         thread.state = ThreadState::Terminated;
+        assert!(
+            for_exit || thread.stack.is_empty(),
+            "only threads with an empty stack can be terminated"
+        );
 
         // Deallocate TLS.
-        let gone_thread = this.active_thread();
+        let gone_thread = ecx.active_thread();
         {
             let mut free_tls_statics = Vec::new();
-            this.machine.threads.thread_local_allocs.retain(|&(_def_id, thread), &mut alloc_id| {
+            ecx.machine.threads.thread_local_allocs.retain(|&(_def_id, thread), &mut ptr| {
                 if thread != gone_thread {
                     // A different thread, keep this static around.
                     return true;
                 }
                 // Delete this static from the map and from memory.
                 // We cannot free directly here as we cannot use `?` in this context.
-                free_tls_statics.push(alloc_id);
+                free_tls_statics.push(ptr);
                 false
             });
             // Now free the TLS statics.
             for ptr in free_tls_statics {
-                match tls_alloc_action {
-                    TlsAllocAction::Deallocate =>
-                        this.deallocate_ptr(ptr.into(), None, MiriMemoryKind::Tls.into())?,
-                    TlsAllocAction::Leak =>
-                        if let Some(alloc) = ptr.provenance.get_alloc_id() {
-                            trace!(
-                                "Thread-local static leaked and stored as static root: {:?}",
-                                alloc
-                            );
-                            this.machine.static_roots.push(alloc);
-                        },
+                if for_exit {
+                    // Leak the thread-local statics rather than freeing them.
+                    if let Some(alloc) = ptr.provenance.get_alloc_id() {
+                        trace!("Thread-local static leaked and stored as static root: {:?}", alloc);
+                        ecx.machine.static_roots.push(alloc);
+                    }
+                } else {
+                    ecx.deallocate_ptr(ptr.into(), None, MiriMemoryKind::Tls.into())?;
                 }
             }
         }
 
-        match &mut this.machine.data_race {
+        match &mut ecx.machine.data_race {
             GlobalDataRaceHandler::None => {}
             GlobalDataRaceHandler::Vclocks(data_race) =>
-                data_race.thread_terminated(&this.machine.threads),
+                data_race.thread_terminated(&ecx.machine.threads),
             GlobalDataRaceHandler::Genmc(genmc_ctx) => {
                 // Inform GenMC that the thread finished.
                 // This needs to happen once all accesses to the thread are done, including freeing any TLS statics.
-                genmc_ctx.handle_thread_finish(&this.machine.threads)
+                genmc_ctx.handle_thread_finish(&ecx.machine.threads)
             }
         }
 
         // Unblock joining threads.
         let unblock_reason = BlockReason::Join(gone_thread);
-        let threads = &this.machine.threads.threads;
+        let threads = &ecx.machine.threads.threads;
         let joining_threads = threads
             .iter_enumerated()
             .filter(|(_, thread)| thread.state.is_blocked_on(unblock_reason))
             .map(|(id, _)| id)
             .collect::<Vec<_>>();
         for thread in joining_threads {
-            this.unblock_thread(thread, unblock_reason)?;
+            ecx.unblock_thread(thread, unblock_reason)?;
         }
 
         interp_ok(())
@@ -1034,42 +841,25 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
     fn block_thread(
         &mut self,
         reason: BlockReason,
-        timeout: Option<(TimeoutClock, TimeoutAnchor, Duration)>,
+        deadline: Option<Deadline>,
         callback: DynUnblockCallback<'tcx>,
     ) {
-        let this = self.eval_context_mut();
-        if timeout.is_some() && this.machine.data_race.as_genmc_ref().is_some() {
+        let ecx = self.eval_context_mut();
+        if deadline.is_some() && ecx.machine.data_race.as_genmc_ref().is_some() {
             panic!("Unimplemented: Timeouts not yet supported in GenMC mode.");
         }
-        let timeout = timeout.map(|(clock, anchor, duration)| {
-            let anchor = match clock {
-                TimeoutClock::RealTime => {
-                    assert!(
-                        this.machine.communicate(),
-                        "cannot have `RealTime` timeout with isolation enabled!"
-                    );
-                    Timeout::RealTime(match anchor {
-                        TimeoutAnchor::Absolute => SystemTime::UNIX_EPOCH,
-                        TimeoutAnchor::Relative => SystemTime::now(),
-                    })
-                }
-                TimeoutClock::Monotonic =>
-                    Timeout::Monotonic(match anchor {
-                        TimeoutAnchor::Absolute => this.machine.monotonic_clock.epoch(),
-                        TimeoutAnchor::Relative => this.machine.monotonic_clock.now(),
-                    }),
-            };
-            anchor.add_lossy(duration)
-        });
-        this.machine.threads.block_thread(reason, timeout, callback);
+        if matches!(deadline, Some(Deadline::RealTime(_))) && !ecx.machine.communicate() {
+            panic!("cannot have `RealTime` timeout with isolation");
+        }
+        ecx.machine.threads.block_thread(reason, deadline, callback);
     }
 
     /// Put the blocked thread into the enabled state.
     /// Sanity-checks that the thread previously was blocked for the right reason.
     fn unblock_thread(&mut self, thread: ThreadId, reason: BlockReason) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         let old_state =
-            mem::replace(&mut this.machine.threads.threads[thread].state, ThreadState::Enabled);
+            mem::replace(&mut ecx.machine.threads.threads[thread].state, ThreadState::Enabled);
         let callback = match old_state {
             ThreadState::Blocked { reason: actual_reason, callback, .. } => {
                 assert_eq!(
@@ -1081,10 +871,66 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             _ => panic!("unblock_thread: thread was not blocked"),
         };
         // The callback must be executed in the previously blocked thread.
-        let old_thread = this.machine.threads.set_active_thread_id(thread);
-        callback.call(this, UnblockKind::Ready)?;
-        this.machine.threads.set_active_thread_id(old_thread);
+        let old_thread = ecx.machine.threads.set_active_thread(thread);
+        callback.call(ecx, UnblockKind::Ready)?;
+        ecx.machine.threads.set_active_thread(old_thread);
         interp_ok(())
+    }
+
+    /// Find all threads with expired timeouts, unblock them and execute their timeout callbacks.
+    ///
+    /// This method returns the minimum duration until the next thread deadline.
+    /// If all ready threads have no deadline set, [`None`] is returned.
+    fn unblock_expired_deadlines(&mut self) -> InterpResult<'tcx, Option<Duration>> {
+        let ecx = self.eval_context_mut();
+        let communicate = ecx.machine.communicate();
+
+        let mut min_wait_time = Option::<Duration>::None;
+        let mut callbacks = Vec::new();
+
+        for (id, thread) in ecx.machine.threads.threads.iter_enumerated_mut() {
+            match &thread.state {
+                ThreadState::Blocked { deadline: Some(deadline), .. } => {
+                    let wait_time = match deadline {
+                        Deadline::Monotonic(instant) =>
+                            instant.duration_since(ecx.machine.monotonic_clock.now()),
+                        Deadline::RealTime(time) => {
+                            assert!(communicate, "cannot have `RealTime` timeout with isolation");
+                            time.duration_since(SystemTime::now()).unwrap_or(Duration::ZERO)
+                        }
+                    };
+
+                    if wait_time.is_zero() {
+                        // The timeout expired for this thread.
+                        let old_state = mem::replace(&mut thread.state, ThreadState::Enabled);
+                        let ThreadState::Blocked { callback, .. } = old_state else {
+                            unreachable!()
+                        };
+                        // Add callback to list to be run after this loop because of borrow-checking.
+                        callbacks.push((id, callback));
+                    } else {
+                        // Update `min_wait_time` to contain the smallest duration until
+                        // the next timeout expires.
+                        min_wait_time = Some(wait_time.min(min_wait_time.unwrap_or(Duration::MAX)));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for (thread, callback) in callbacks {
+            // This back-and-forth with `set_active_thread` is here because of two
+            // design decisions:
+            // 1. Make the caller and not the callback responsible for changing
+            //    thread.
+            // 2. Make the scheduler the only place that can change the active
+            //    thread.
+            let old_thread = ecx.machine.threads.set_active_thread(thread);
+            callback.call(ecx, UnblockKind::TimedOut)?;
+            ecx.machine.threads.set_active_thread(old_thread);
+        }
+
+        interp_ok(min_wait_time)
     }
 
     #[inline]
@@ -1093,8 +939,8 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         thread_id: ThreadId,
         allow_terminated_joined: bool,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
-        this.machine.threads.detach_thread(thread_id, allow_terminated_joined)
+        let ecx = self.eval_context_mut();
+        ecx.machine.threads.detach_thread(thread_id, allow_terminated_joined)
     }
 
     /// Mark that the active thread tries to join the thread with `joined_thread_id`.
@@ -1106,28 +952,28 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         success_retval: Scalar,
         return_dest: &MPlaceTy<'tcx>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
-        let thread_mgr = &mut this.machine.threads;
+        let ecx = self.eval_context_mut();
+        let thread_mgr = &mut ecx.machine.threads;
         if thread_mgr.threads[joined_thread_id].join_status == ThreadJoinStatus::Detached {
             // On Windows this corresponds to joining on a closed handle.
             throw_ub_format!("trying to join a detached thread");
         }
 
         fn after_join<'tcx>(
-            this: &mut InterpCx<'tcx, MiriMachine<'tcx>>,
+            ecx: &mut MiriInterpCx<'tcx>,
             joined_thread_id: ThreadId,
             success_retval: Scalar,
             return_dest: &MPlaceTy<'tcx>,
         ) -> InterpResult<'tcx> {
-            let threads = &this.machine.threads;
-            match &mut this.machine.data_race {
+            let threads = &ecx.machine.threads;
+            match &mut ecx.machine.data_race {
                 GlobalDataRaceHandler::None => {}
                 GlobalDataRaceHandler::Vclocks(data_race) =>
                     data_race.thread_joined(threads, joined_thread_id),
                 GlobalDataRaceHandler::Genmc(genmc_ctx) =>
                     genmc_ctx.handle_thread_join(threads.active_thread, joined_thread_id)?,
             }
-            this.write_scalar(success_retval, return_dest)?;
+            ecx.write_scalar(success_retval, return_dest)?;
             interp_ok(())
         }
 
@@ -1139,7 +985,7 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 "{:?} blocked on {:?} when trying to join",
                 thread_mgr.active_thread, joined_thread_id
             );
-            if let Some(genmc_ctx) = this.machine.data_race.as_genmc_ref() {
+            if let Some(genmc_ctx) = ecx.machine.data_race.as_genmc_ref() {
                 genmc_ctx.handle_thread_join(thread_mgr.active_thread, joined_thread_id)?;
             }
 
@@ -1155,15 +1001,15 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                         dest: MPlaceTy<'tcx>,
                         success_retval: Scalar,
                     }
-                    |this, unblock: UnblockKind| {
+                    |ecx, unblock: UnblockKind| {
                         assert_eq!(unblock, UnblockKind::Ready);
-                        after_join(this, joined_thread_id, success_retval, &dest)
+                        after_join(ecx, joined_thread_id, success_retval, &dest)
                     }
                 ),
             );
         } else {
             // The thread has already terminated - establish happens-before and write the return value.
-            after_join(this, joined_thread_id, success_retval, return_dest)?;
+            after_join(ecx, joined_thread_id, success_retval, return_dest)?;
         }
         interp_ok(())
     }
@@ -1178,13 +1024,13 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         success_retval: Scalar,
         return_dest: &MPlaceTy<'tcx>,
     ) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
-        let threads = &this.machine.threads.threads;
+        let ecx = self.eval_context_mut();
+        let threads = &ecx.machine.threads.threads;
         if threads[joined_thread_id].join_status == ThreadJoinStatus::Joined {
             throw_ub_format!("trying to join an already joined thread");
         }
 
-        if joined_thread_id == this.machine.threads.active_thread {
+        if joined_thread_id == ecx.machine.threads.active_thread {
             throw_ub_format!("trying to join itself");
         }
 
@@ -1196,57 +1042,57 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
             "this thread already has threads waiting for its termination"
         );
 
-        this.join_thread(joined_thread_id, success_retval, return_dest)
+        ecx.join_thread(joined_thread_id, success_retval, return_dest)
     }
 
     #[inline]
     fn active_thread(&self) -> ThreadId {
-        let this = self.eval_context_ref();
-        this.machine.threads.active_thread()
+        let ecx = self.eval_context_ref();
+        ecx.machine.threads.active_thread()
     }
 
     #[inline]
     fn active_thread_mut(&mut self) -> &mut Thread<'tcx> {
-        let this = self.eval_context_mut();
-        this.machine.threads.active_thread_mut()
+        let ecx = self.eval_context_mut();
+        ecx.machine.threads.active_thread_mut()
     }
 
     #[inline]
     fn active_thread_ref(&self) -> &Thread<'tcx> {
-        let this = self.eval_context_ref();
-        this.machine.threads.active_thread_ref()
+        let ecx = self.eval_context_ref();
+        ecx.machine.threads.active_thread_ref()
     }
 
     #[inline]
     fn get_total_thread_count(&self) -> usize {
-        let this = self.eval_context_ref();
-        this.machine.threads.get_total_thread_count()
+        let ecx = self.eval_context_ref();
+        ecx.machine.threads.get_total_thread_count()
     }
 
     #[inline]
     fn have_all_terminated(&self) -> bool {
-        let this = self.eval_context_ref();
-        this.machine.threads.have_all_terminated()
+        let ecx = self.eval_context_ref();
+        ecx.machine.threads.have_all_terminated()
     }
 
     #[inline]
     fn enable_thread(&mut self, thread_id: ThreadId) {
-        let this = self.eval_context_mut();
-        this.machine.threads.enable_thread(thread_id);
+        let ecx = self.eval_context_mut();
+        ecx.machine.threads.enable_thread(thread_id);
     }
 
     #[inline]
     fn active_thread_stack<'a>(&'a self) -> &'a [Frame<'tcx, Provenance, FrameExtra<'tcx>>] {
-        let this = self.eval_context_ref();
-        this.machine.threads.active_thread_stack()
+        let ecx = self.eval_context_ref();
+        ecx.machine.threads.active_thread_stack()
     }
 
     #[inline]
     fn active_thread_stack_mut<'a>(
         &'a mut self,
     ) -> &'a mut Vec<Frame<'tcx, Provenance, FrameExtra<'tcx>>> {
-        let this = self.eval_context_mut();
-        this.machine.threads.active_thread_stack_mut()
+        let ecx = self.eval_context_mut();
+        ecx.machine.threads.active_thread_stack_mut()
     }
 
     /// Set the name of the current thread. The buffer must not include the null terminator.
@@ -1265,48 +1111,19 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
     #[inline]
     fn yield_active_thread(&mut self) {
-        self.eval_context_mut().machine.threads.yield_active_thread();
+        // We do not yield immediately, as swapping out the current stack while executing a MIR statement
+        // could lead to all sorts of confusion.
+        // We should only switch stacks between steps.
+        self.eval_context_mut().machine.threads.yield_active_thread = true;
     }
 
     #[inline]
     fn maybe_preempt_active_thread(&mut self) {
-        use rand::Rng as _;
-
-        let this = self.eval_context_mut();
-        if !this.machine.threads.fixed_scheduling
-            && this.machine.rng.get_mut().random_bool(this.machine.preemption_rate)
+        let ecx = self.eval_context_mut();
+        if !ecx.machine.threads.fixed_scheduling
+            && ecx.machine.rng.get_mut().random_bool(ecx.machine.preemption_rate)
         {
-            this.yield_active_thread();
-        }
-    }
-
-    /// Run the core interpreter loop. Returns only when an interrupt occurs (an error or program
-    /// termination).
-    fn run_threads(&mut self) -> InterpResult<'tcx, !> {
-        let this = self.eval_context_mut();
-        loop {
-            if CTRL_C_RECEIVED.load(Relaxed) {
-                this.machine.handle_abnormal_termination();
-                throw_machine_stop!(TerminationInfo::Interrupted);
-            }
-            match this.schedule()? {
-                SchedulingAction::ExecuteStep => {
-                    if !this.step()? {
-                        // See if this thread can do something else.
-                        match this.run_on_stack_empty()? {
-                            Poll::Pending => {} // keep going
-                            Poll::Ready(()) =>
-                                this.terminate_active_thread(TlsAllocAction::Deallocate)?,
-                        }
-                    }
-                }
-                SchedulingAction::ExecuteTimeoutCallback => {
-                    this.run_timeout_callback()?;
-                }
-                SchedulingAction::Sleep(duration) => {
-                    this.machine.monotonic_clock.sleep(duration);
-                }
-            }
+            ecx.yield_active_thread();
         }
     }
 }

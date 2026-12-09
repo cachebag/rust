@@ -7,20 +7,21 @@
 
 use std::sync::Arc;
 
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_data_structures::fx::FxIndexMap;
-use rustc_hir::{LangItem, RangeEnd};
-use rustc_middle::bug;
+use rustc_hir::RangeEnd;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::*;
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, GenericArg, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
-use rustc_span::source_map::Spanned;
-use rustc_span::{DUMMY_SP, Span, Symbol, sym};
+use rustc_span::{DUMMY_SP, Span, Spanned, Symbol, bug, kw, sym};
 use tracing::{debug, instrument};
 
 use crate::builder::Builder;
 use crate::builder::matches::{
-    MatchPairTree, PatConstKind, SliceLenOp, Test, TestBranch, TestKind, TestableCase,
+    MatchPairKind, MatchPairTree, PatConstKind, SliceLenOp, Test, TestBranch, TestKind,
+    TestableCase,
 };
 
 impl<'a, 'tcx> Builder<'a, 'tcx> {
@@ -31,7 +32,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         &mut self,
         match_pair: &MatchPairTree<'tcx>,
     ) -> Test<'tcx> {
-        let kind = match match_pair.testable_case {
+        // Or-patterns are not tested directly; instead they are expanded into subcandidates,
+        // which are then distinguished by testing whatever non-or patterns they contain.
+        let MatchPairKind::Testable { ref testable_case, .. } = match_pair.kind else {
+            bug!("or-patterns should have already been handled")
+        };
+        let kind = match *testable_case {
             TestableCase::Variant { adt_def, variant_index: _ } => TestKind::Switch { adt_def },
 
             TestableCase::Constant { value: _, kind: PatConstKind::Bool } => TestKind::If,
@@ -41,24 +47,20 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             TestableCase::Constant { value, kind: PatConstKind::String } => {
                 TestKind::StringEq { value }
             }
+            TestableCase::Constant { value, kind: PatConstKind::Aggregate } => {
+                TestKind::AggregateEq { value }
+            }
             TestableCase::Constant { value, kind: PatConstKind::Float | PatConstKind::Other } => {
                 TestKind::ScalarEq { value }
             }
 
-            TestableCase::Range(ref range) => {
-                assert_eq!(range.ty, match_pair.pattern_ty);
-                TestKind::Range(Arc::clone(range))
-            }
+            TestableCase::Range(ref range) => TestKind::Range(Arc::clone(range)),
 
             TestableCase::Slice { len, op } => TestKind::SliceLen { len, op },
 
             TestableCase::Deref { temp, mutability } => TestKind::Deref { temp, mutability },
 
             TestableCase::Never => TestKind::Never,
-
-            // Or-patterns are not tested directly; instead they are expanded into subcandidates,
-            // which are then distinguished by testing whatever non-or patterns they contain.
-            TestableCase::Or { .. } => bug!("or-patterns should have already been handled"),
         };
 
         Test { span: match_pair.pattern_span, kind }
@@ -182,6 +184,49 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 );
             }
 
+            TestKind::AggregateEq { value } => {
+                let tcx = self.tcx;
+                let success_block = target_block(TestBranch::Success);
+                let fail_block = target_block(TestBranch::Failure);
+
+                // As with strings, the constant has type `[T; N]` or `[T]`, but
+                // we need a reference to it, and both have the same valtree
+                // representation.
+                let ref_ty = Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, value.ty);
+                let expected_value = ty::Value { ty: ref_ty, valtree: value.valtree };
+                let expected_value_operand =
+                    self.literal_operand(test.span, Const::from_ty_value(tcx, expected_value));
+
+                // Unlike strings, aggregates are compared with the `raw_eq` and
+                // `compare_bytes` intrinsics rather than `PartialEq::eq`. These
+                // cannot unwind, and an unwind edge would make borrow-checking
+                // stricter than for the element-by-element `SwitchInt`s they
+                // replace. Comparing bytes agrees with structural equality because
+                // the element types are restricted to primitives without padding
+                // (see `is_bytewise_comparable`).
+                match value.ty.kind() {
+                    ty::Array(..) => self.array_raw_eq(
+                        block,
+                        success_block,
+                        fail_block,
+                        source_info,
+                        place,
+                        expected_value_operand,
+                    ),
+                    ty::Slice(element_ty) => self.slice_compare_bytes(
+                        block,
+                        success_block,
+                        fail_block,
+                        source_info,
+                        place,
+                        expected_value_operand,
+                        element_ty,
+                        value.valtree.to_branch().len(),
+                    ),
+                    _ => bug!("unexpected value type for AggregateEq test: {value:?}"),
+                }
+            }
+
             TestKind::ScalarEq { value } => {
                 let tcx = self.tcx;
                 let success_block = target_block(TestBranch::Success);
@@ -194,7 +239,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
                 let mut actual_value_place = place;
 
                 match value.ty.kind() {
-                    &ty::Pat(base, _) => {
+                    ty::Pat(base, _) => {
                         assert!(base.is_trivially_pure_clone_copy());
 
                         let transmuted_place = self.temp(base, test.span);
@@ -282,7 +327,12 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
 
                 // actual = len(place)
                 let length_op = self.len_of_slice_or_array(block, place, test.span, source_info);
-                self.cfg.push_assign(block, source_info, actual, Rvalue::Use(length_op));
+                self.cfg.push_assign(
+                    block,
+                    source_info,
+                    actual,
+                    Rvalue::Use(length_op, WithRetag::Yes),
+                );
 
                 // expected = <N>
                 let expected = self.push_usize(block, source_info, len);
@@ -329,7 +379,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
 
     /// Perform `let temp = <ty as Deref>::deref(&place)`.
     /// or `let temp = <ty as DerefMut>::deref_mut(&mut place)`.
-    pub(super) fn call_deref(
+    fn call_deref(
         &mut self,
         block: BasicBlock,
         target_block: BasicBlock,
@@ -340,14 +390,14 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         span: Span,
     ) {
         let (trait_item, method) = match mutability {
-            Mutability::Not => (LangItem::Deref, sym::deref),
+            Mutability::Not => (LangItem::Deref, kw::Deref),
             Mutability::Mut => (LangItem::DerefMut, sym::deref_mut),
         };
         let borrow_kind = super::util::ref_pat_borrow_kind(mutability);
         let source_info = self.source_info(span);
         let re_erased = self.tcx.lifetimes.re_erased;
         let trait_item = self.tcx.require_lang_item(trait_item, span);
-        let method = trait_method(self.tcx, trait_item, method, [ty]);
+        let method = trait_method(self.tcx, trait_item, method, &[ty.into()]);
         let ref_src = self.temp(Ty::new_ref(self.tcx, re_erased, ty, mutability), span);
         // `let ref_src = &src_place;`
         // or `let ref_src = &mut src_place;`
@@ -420,7 +470,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
     ) {
         let str_ty = self.tcx.types.str_;
         let eq_def_id = self.tcx.require_lang_item(LangItem::PartialEq, source_info.span);
-        let method = trait_method(self.tcx, eq_def_id, sym::eq, [str_ty, str_ty]);
+        let method = trait_method(self.tcx, eq_def_id, sym::eq, &[str_ty.into(), str_ty.into()]);
 
         let bool_ty = self.tcx.types.bool;
         let eq_result = self.temp(bool_ty, source_info.span);
@@ -461,13 +511,167 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             TerminatorKind::if_(Operand::Move(eq_result), success_block, fail_block),
         );
     }
+
+    /// Compares the array at `place` with the expected array constant using the
+    /// `raw_eq` intrinsic.
+    fn array_raw_eq(
+        &mut self,
+        block: BasicBlock,
+        success_block: BasicBlock,
+        fail_block: BasicBlock,
+        source_info: SourceInfo,
+        place: Place<'tcx>,
+        expected_value_operand: Operand<'tcx>,
+    ) {
+        let tcx = self.tcx;
+        let array_ty = place.ty(&self.local_decls, tcx).ty;
+        let ref_ty = Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, array_ty);
+        let actual_value_ref_place = self.temp(ref_ty, source_info.span);
+        self.cfg.push_assign(
+            block,
+            source_info,
+            actual_value_ref_place,
+            Rvalue::Ref(tcx.lifetimes.re_erased, BorrowKind::Shared, place),
+        );
+
+        let eq_result = self.temp(tcx.types.bool, source_info.span);
+        let eq_block = self.call_nounwind_intrinsic(
+            block,
+            source_info,
+            LangItem::RawEq,
+            &[array_ty.into()],
+            [Operand::Copy(actual_value_ref_place), expected_value_operand],
+            eq_result,
+        );
+        self.cfg.terminate(
+            eq_block,
+            source_info,
+            TerminatorKind::if_(Operand::Move(eq_result), success_block, fail_block),
+        );
+    }
+
+    /// Compares the slice at `place` with the expected slice constant of `len`
+    /// elements using the `compare_bytes` intrinsic.
+    ///
+    /// `compare_bytes` only looks at as many bytes as it is told to, so this
+    /// relies on the enclosing slice length test having already checked that
+    /// the slice at `place` has `len` elements too.
+    fn slice_compare_bytes(
+        &mut self,
+        block: BasicBlock,
+        success_block: BasicBlock,
+        fail_block: BasicBlock,
+        source_info: SourceInfo,
+        place: Place<'tcx>,
+        expected_value_operand: Operand<'tcx>,
+        element_ty: Ty<'tcx>,
+        len: usize,
+    ) {
+        let tcx = self.tcx;
+        let expected_value_ref_place =
+            self.temp(expected_value_operand.ty(&self.local_decls, tcx), source_info.span);
+        self.cfg.push_assign(
+            block,
+            source_info,
+            expected_value_ref_place,
+            Rvalue::Use(expected_value_operand, WithRetag::Yes),
+        );
+        let actual_bytes = self.slice_bytes_ptr(block, source_info, place);
+        let expected_bytes =
+            self.slice_bytes_ptr(block, source_info, tcx.mk_place_deref(expected_value_ref_place));
+        let byte_len = self.push_usize(
+            block,
+            source_info,
+            u64::try_from(len).unwrap() * element_ty.primitive_size(tcx).bytes(),
+        );
+
+        let cmp_result = self.temp(tcx.types.i32, source_info.span);
+        let cmp_block = self.call_nounwind_intrinsic(
+            block,
+            source_info,
+            LangItem::CompareBytes,
+            &[],
+            [Operand::Move(actual_bytes), Operand::Move(expected_bytes), Operand::Move(byte_len)],
+            cmp_result,
+        );
+        // `compare_bytes` returns zero if and only if the bytes are equal.
+        self.cfg.terminate(
+            cmp_block,
+            source_info,
+            TerminatorKind::SwitchInt {
+                discr: Operand::Move(cmp_result),
+                targets: SwitchTargets::static_if(0, success_block, fail_block),
+            },
+        );
+    }
+
+    /// Returns a `*const u8` temporary pointing to the start of the slice at `place`.
+    fn slice_bytes_ptr(
+        &mut self,
+        block: BasicBlock,
+        source_info: SourceInfo,
+        place: Place<'tcx>,
+    ) -> Place<'tcx> {
+        let tcx = self.tcx;
+        let slice_ty = place.ty(&self.local_decls, tcx).ty;
+        let slice_ptr = self.temp(Ty::new_imm_ptr(tcx, slice_ty), source_info.span);
+        self.cfg.push_assign(
+            block,
+            source_info,
+            slice_ptr,
+            Rvalue::RawPtr(RawPtrKind::Const, place),
+        );
+
+        let bytes_ptr_ty = Ty::new_imm_ptr(tcx, tcx.types.u8);
+        let bytes_ptr = self.temp(bytes_ptr_ty, source_info.span);
+        self.cfg.push_assign(
+            block,
+            source_info,
+            bytes_ptr,
+            Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(slice_ptr), bytes_ptr_ty),
+        );
+        bytes_ptr
+    }
+
+    /// Calls the `#[rustc_nounwind]` intrinsic that is the given lang item,
+    /// and returns the block that the call returns to.
+    fn call_nounwind_intrinsic(
+        &mut self,
+        block: BasicBlock,
+        source_info: SourceInfo,
+        lang_item: LangItem,
+        generic_args: &[GenericArg<'tcx>],
+        args: impl IntoIterator<Item = Operand<'tcx>>,
+        destination: Place<'tcx>,
+    ) -> BasicBlock {
+        let def_id = self.tcx.require_lang_item(lang_item, source_info.span);
+        debug_assert!(
+            self.tcx.codegen_fn_attrs(def_id).flags.contains(CodegenFnAttrFlags::NEVER_UNWIND),
+            "{lang_item:?} must not unwind",
+        );
+        let target = self.cfg.start_new_block();
+        self.cfg.terminate(
+            block,
+            source_info,
+            TerminatorKind::Call {
+                func: Operand::function_handle(self.tcx, def_id, generic_args, source_info.span),
+                args: args.into_iter().map(|node| Spanned { node, span: DUMMY_SP }).collect(),
+                destination,
+                target: Some(target),
+                unwind: UnwindAction::Unreachable,
+                call_source: CallSource::MatchCmp,
+                fn_span: source_info.span,
+            },
+        );
+        target
+    }
 }
 
 fn trait_method<'tcx>(
     tcx: TyCtxt<'tcx>,
     trait_def_id: DefId,
     method_name: Symbol,
-    args: impl IntoIterator<Item: Into<GenericArg<'tcx>>>,
+    args: &[GenericArg<'tcx>],
 ) -> Const<'tcx> {
     // The unhygienic comparison here is acceptable because this is only
     // used on known traits.
@@ -477,7 +681,5 @@ fn trait_method<'tcx>(
         .find(|item| item.is_fn())
         .expect("trait method not found");
 
-    let method_ty = Ty::new_fn_def(tcx, item.def_id, args);
-
-    Const::zero_sized(method_ty)
+    Const::zero_sized(tcx.type_of(item.def_id).instantiate(tcx, args).skip_norm_wip())
 }

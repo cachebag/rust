@@ -1,6 +1,12 @@
 import * as vscode from "vscode";
 import { strict as nativeAssert } from "assert";
-import { exec, spawn, type SpawnOptionsWithoutStdio, type ExecOptions } from "child_process";
+import {
+    exec,
+    spawn,
+    type SpawnOptionsWithoutStdio,
+    type ExecOptionsWithStringEncoding,
+} from "child_process";
+import * as path from "path";
 import { inspect } from "util";
 import type { CargoRunnableArgs, ShellRunnableArgs } from "./lsp_ext";
 
@@ -22,6 +28,10 @@ class Log {
         log: true,
     });
 
+    show(): void {
+        this.output.show(true);
+    }
+
     trace(...messages: [unknown, ...unknown[]]): void {
         this.output.trace(this.stringify(messages));
     }
@@ -40,7 +50,7 @@ class Log {
 
     error(...messages: [unknown, ...unknown[]]): void {
         this.output.error(this.stringify(messages));
-        this.output.show(true);
+        this.show();
     }
 
     private stringify(messages: unknown[]): string {
@@ -134,7 +144,7 @@ export function memoizeAsync<Ret, TThis, Param extends string>(
 }
 
 /** Awaitable wrapper around `child_process.exec` */
-export function execute(command: string, options: ExecOptions): Promise<string> {
+export function execute(command: string, options: ExecOptionsWithStringEncoding): Promise<string> {
     log.info(`running command: ${command}`);
     return new Promise((resolve, reject) => {
         exec(command, options, (err, stdout, stderr) => {
@@ -331,25 +341,26 @@ export function normalizeDriveLetter(path: string, isWindowsOS: boolean = isWind
 
 export const RUST_TOOLCHAIN_FILES = ["rust-toolchain.toml", "rust-toolchain"] as const;
 
-export async function findRustToolchainFiles(): Promise<vscode.Uri[]> {
-    const found: vscode.Uri[] = [];
-    const workspaceFolders = vscode.workspace.workspaceFolders;
-    if (!workspaceFolders) {
-        return found;
-    }
-
-    for (const folder of workspaceFolders) {
+/**
+ * Finds the rust-toolchain file that applies to `startPath` by searching it and then each of its
+ * parent directories, like rustup does.
+ */
+export async function findRustToolchainFile(startPath: string): Promise<vscode.Uri | undefined> {
+    let directory = startPath;
+    while (true) {
         for (const filename of RUST_TOOLCHAIN_FILES) {
-            const toolchainUri = vscode.Uri.joinPath(folder.uri, filename);
+            const toolchainUri = vscode.Uri.file(path.join(directory, filename));
             try {
                 await vscode.workspace.fs.stat(toolchainUri);
-                found.push(toolchainUri);
-                // Only add the first toolchain file found per workspace folder
-                break;
+                return toolchainUri;
             } catch {
                 // File doesn't exist, continue
             }
         }
+        const parent = path.dirname(directory);
+        if (parent === directory) {
+            return undefined;
+        }
+        directory = parent;
     }
-    return found;
 }

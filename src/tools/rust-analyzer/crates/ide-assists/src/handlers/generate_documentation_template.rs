@@ -3,9 +3,9 @@ use ide_db::assists::AssistId;
 use itertools::Itertools;
 use stdx::{format_to, to_lower_snake_case};
 use syntax::{
-    AstNode, AstToken, Edition,
+    AstNode, Edition,
     algo::skip_whitespace_token,
-    ast::{self, HasDocComments, HasGenericArgs, HasName, edit::IndentLevel},
+    ast::{self, HasAttrs, HasGenericArgs, HasName, edit::IndentLevel},
     match_ast,
 };
 
@@ -43,7 +43,7 @@ use crate::assist_context::{AssistContext, Assists};
 // ```
 pub(crate) fn generate_documentation_template(
     acc: &mut Assists,
-    ctx: &AssistContext<'_>,
+    ctx: &AssistContext<'_, '_>,
 ) -> Option<()> {
     let name = ctx.find_node_at_offset::<ast::Name>()?;
     let ast_func = name.syntax().parent().and_then(ast::Fn::cast)?;
@@ -95,12 +95,14 @@ pub(crate) fn generate_documentation_template(
 // /// ```
 // pub fn add(a: i32, b: i32) -> i32 { a + b }
 // ```
-pub(crate) fn generate_doc_example(acc: &mut Assists, ctx: &AssistContext<'_>) -> Option<()> {
-    let tok: ast::Comment = ctx.find_token_at_offset()?;
-    let node = tok.syntax().parent()?;
-    let last_doc_token =
-        ast::AnyHasDocComments::cast(node.clone())?.doc_comments().last()?.syntax().clone();
-    let next_token = skip_whitespace_token(last_doc_token.next_token()?, syntax::Direction::Next)?;
+pub(crate) fn generate_doc_example(acc: &mut Assists, ctx: &AssistContext<'_, '_>) -> Option<()> {
+    let doc_at_cursor: ast::DocComment = ctx.find_node_at_offset()?;
+    let node = doc_at_cursor.syntax().parent()?;
+    let last_doc_comment = ast::AnyHasAttrs::cast(node.clone())?.doc_comments().last()?;
+    let next_token = skip_whitespace_token(
+        last_doc_comment.syntax().last_token()?.next_token()?,
+        syntax::Direction::Next,
+    )?;
 
     let example = match_ast! {
         match node {
@@ -127,7 +129,7 @@ pub(crate) fn generate_doc_example(acc: &mut Assists, ctx: &AssistContext<'_>) -
     )
 }
 
-fn make_example_for_fn(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> Option<String> {
+fn make_example_for_fn(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>) -> Option<String> {
     if !is_public(ast_func, ctx)? {
         // Doctests for private items can't actually name the item, so they're pretty useless.
         return None;
@@ -182,7 +184,7 @@ fn make_example_for_fn(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> Option<St
     Some(example)
 }
 
-fn introduction_builder(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> Option<String> {
+fn introduction_builder(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>) -> Option<String> {
     let hir_func = ctx.sema.to_def(ast_func)?;
     let container = hir_func.as_assoc_item(ctx.db())?.container(ctx.db());
     if let hir::AssocItemContainer::Impl(imp) = container {
@@ -281,31 +283,13 @@ fn safety_builder(ast_func: &ast::Fn) -> Option<Vec<String>> {
 }
 
 /// Checks if the function is public / exported
-fn is_public(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> Option<bool> {
+fn is_public(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>) -> Option<bool> {
     let hir_func = ctx.sema.to_def(ast_func)?;
-    Some(
-        hir_func.visibility(ctx.db()) == Visibility::Public
-            && all_parent_mods_public(&hir_func, ctx),
-    )
-}
-
-/// Checks that all parent modules of the function are public / exported
-fn all_parent_mods_public(hir_func: &hir::Function, ctx: &AssistContext<'_>) -> bool {
-    let mut module = hir_func.module(ctx.db());
-    loop {
-        if let Some(parent) = module.parent(ctx.db()) {
-            match ModuleDef::from(module).visibility(ctx.db()) {
-                Visibility::Public => module = parent,
-                _ => break false,
-            }
-        } else {
-            break true;
-        }
-    }
+    Some(hir_func.visibility(ctx.db()) == Visibility::Public)
 }
 
 /// Returns the name of the current crate
-fn crate_name(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> Option<String> {
+fn crate_name(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>) -> Option<String> {
     let krate = ctx.sema.scope(ast_func.syntax())?.krate();
     Some(krate.display_name(ctx.db())?.to_string())
 }
@@ -378,7 +362,7 @@ fn self_partial_type(ast_func: &ast::Fn) -> Option<String> {
 }
 
 /// Helper function to determine if the function is in a trait implementation
-fn is_in_trait_impl(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> bool {
+fn is_in_trait_impl(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>) -> bool {
     ctx.sema
         .to_def(ast_func)
         .and_then(|hir_func| hir_func.as_assoc_item(ctx.db()))
@@ -387,7 +371,7 @@ fn is_in_trait_impl(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> bool {
 }
 
 /// Helper function to determine if the function definition is in a trait definition
-fn is_in_trait_def(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> bool {
+fn is_in_trait_def(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>) -> bool {
     ctx.sema
         .to_def(ast_func)
         .and_then(|hir_func| hir_func.as_assoc_item(ctx.db()))
@@ -490,16 +474,22 @@ fn string_vec_from(string_array: &[&str]) -> Vec<String> {
 }
 
 /// Helper function to build the path of the module in the which is the node
-fn build_path(ast_func: &ast::Fn, ctx: &AssistContext<'_>, edition: Edition) -> Option<String> {
+fn build_path(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>, edition: Edition) -> Option<String> {
+    let db = ctx.db();
     let crate_name = crate_name(ast_func, ctx)?;
-    let leaf = self_partial_type(ast_func)
-        .or_else(|| ast_func.name().map(|n| n.to_string()))
-        .unwrap_or_else(|| "*".into());
-    let module_def: ModuleDef = ctx.sema.to_def(ast_func)?.module(ctx.db()).into();
-    match module_def.canonical_path(ctx.db(), edition) {
-        Some(path) => Some(format!("{crate_name}::{path}::{leaf}")),
-        None => Some(format!("{crate_name}::{leaf}")),
-    }
+    let function = ctx.sema.to_def(ast_func)?;
+    let import_def = if let Some(assoc) = function.as_assoc_item(db)
+        && let hir::AssocItemContainer::Impl(impl_) = assoc.container(db)
+    {
+        ModuleDef::Adt(impl_.self_ty(db).as_adt()?)
+    } else {
+        ModuleDef::Function(function)
+    };
+    let crate_root = function.module(db).crate_root(db);
+    let cfg = ctx.config.find_path_config(ctx.sema.is_nightly(crate_root.krate(db)));
+    let mod_path = crate_root.find_use_path(db, import_def, hir::PrefixKind::ByCrate, cfg)?;
+    let path = mod_path.display(db, edition).to_string();
+    Some(crate_name + path.strip_prefix("crate")?)
 }
 
 /// Helper function to get the return type of a function
@@ -508,7 +498,7 @@ fn return_type(ast_func: &ast::Fn) -> Option<ast::Type> {
 }
 
 /// Helper function to determine if the function returns some data
-fn returns_a_value(ast_func: &ast::Fn, ctx: &AssistContext<'_>) -> bool {
+fn returns_a_value(ast_func: &ast::Fn, ctx: &AssistContext<'_, '_>) -> bool {
     ctx.sema
         .to_def(ast_func)
         .map(|hir_func| hir_func.ret_type(ctx.db()))
@@ -966,6 +956,74 @@ impl MyStruct {
     }
 
     #[test]
+    fn supports_fn_with_re_export() {
+        check_assist(
+            generate_doc_example,
+            r#"
+pub mod a {
+    mod b {
+        ///$0
+        pub fn noop() {}
+    }
+    pub use b::noop;
+}
+"#,
+            r#"
+pub mod a {
+    mod b {
+        ///
+        ///
+        /// # Examples
+        ///
+        /// ```
+        /// use ra_test_fixture::a::noop;
+        ///
+        /// noop();
+        /// ```
+        pub fn noop() {}
+    }
+    pub use b::noop;
+}
+"#,
+        );
+        check_assist(
+            generate_doc_example,
+            r#"
+pub mod a {
+    mod b {
+        pub struct S;
+        impl S {
+            ///$0
+            pub fn noop() {}
+        }
+    }
+    pub use b::S;
+}
+"#,
+            r#"
+pub mod a {
+    mod b {
+        pub struct S;
+        impl S {
+            ///
+            ///
+            /// # Examples
+            ///
+            /// ```
+            /// use ra_test_fixture::a::S;
+            ///
+            /// S::noop();
+            /// ```
+            pub fn noop() {}
+        }
+    }
+    pub use b::S;
+}
+"#,
+        );
+    }
+
+    #[test]
     fn supports_unsafe_fn_in_trait() {
         check_assist(
             generate_documentation_template,
@@ -1214,12 +1272,14 @@ impl<T> MyGenericStruct2<T> {
         check_assist(
             generate_doc_example,
             r#"
+pub struct MyGenericStruct<T>;
 impl<T> MyGenericStruct<T> {
     ///$0
     pub fn consume(self) {}
 }
 "#,
             r#"
+pub struct MyGenericStruct<T>;
 impl<T> MyGenericStruct<T> {
     ///
     ///
@@ -1242,6 +1302,7 @@ impl<T> MyGenericStruct<T> {
         check_assist(
             generate_doc_example,
             r#"
+pub struct MyGenericStruct<T>;
 impl<T> MyGenericStruct<T> {
     ///$0
     pub fn modify(&mut self, new_value: T) {
@@ -1250,6 +1311,7 @@ impl<T> MyGenericStruct<T> {
 }
 "#,
             r#"
+pub struct MyGenericStruct<T>;
 impl<T> MyGenericStruct<T> {
     ///
     ///

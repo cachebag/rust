@@ -1,6 +1,13 @@
-//@ only-aarch64
+//@ add-minicore
+//@ compile-flags: --target aarch64-unknown-linux-gnu
+//@ needs-llvm-components: aarch64
+//@ ignore-backends: gcc
+#![crate_type = "lib"]
+#![feature(no_core)]
+#![no_core]
 
-use std::arch::{asm, global_asm};
+extern crate minicore;
+use minicore::*;
 
 fn main() {
     let mut foo = 0;
@@ -37,3 +44,10 @@ global_asm!("", options(nostack));
 //~^ ERROR the `nostack` option cannot be used with `global_asm!`
 global_asm!("", options(preserves_flags));
 //~^ ERROR the `preserves_flags` option cannot be used with `global_asm!`
+
+//@ reference: asm.abi-clobbers.must-specify
+//@ reference: asm.abi-clobbers.supported-abis
+//@ reference: asm.options.checks-mutually-exclusive
+//@ reference: asm.options.checks-noreturn
+//@ reference: asm.options.checks-pure
+//@ reference: asm.options.global_asm-restriction

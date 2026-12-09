@@ -1,4 +1,5 @@
 // Test that `doc(auto_cfg)` works with inlined cross-crate re-exports.
+//@ compile-flags: --check-cfg 'cfg(feature, values(any()))'
 //@ compile-flags: --cfg feature="extra" --cfg feature="addon"
 
 #![feature(doc_cfg)]
@@ -37,11 +38,11 @@ pub mod pre {
 pub mod post {
     // issue: <https://github.com/rust-lang/rust/issues/113982>
     //@ has 'it/post/index.html' '//*[@class="stab portability"]' 'extra'
-    //@ has - '//*[@class="stab portability"]' 'extra and extension'
+    //@ has - '//*[@class="stab portability"]' 'extension and extra'
     //@ has 'it/post/struct.Type.html' '//*[@class="stab portability"]' \
     //      'Available on crate feature extra only.'
     //@ has 'it/post/fn.compute.html' '//*[@class="stab portability"]' \
-    //      'Available on crate feature extra and extension only.'
+    //      'Available on extension and crate feature extra only.'
     #[cfg(feature = "extra")]
     pub use doc_auto_cfg::*;
 

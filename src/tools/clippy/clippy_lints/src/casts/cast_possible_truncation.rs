@@ -117,7 +117,7 @@ pub(super) fn check(
                 return;
             }
 
-            format!("casting `{cast_from}` to `{cast_to}` may truncate the value{suffix}",)
+            format!("casting `{cast_from}` to `{cast_to}` may truncate the value{suffix}")
         },
 
         (ty::Adt(def, _), Some(to_nbits)) if def.is_enum() => {
@@ -126,10 +126,10 @@ pub(super) fn check(
             {
                 let i = def.variant_index_with_ctor_id(id);
                 let variant = def.variant(i);
-                let nbits = utils::enum_value_nbits(get_discriminant_value(cx.tcx, *def, i));
+                let nbits = utils::enum_value_nbits(get_discriminant_value(cx.tcx, def, i));
                 (nbits, Some(variant))
             } else {
-                (utils::enum_ty_to_nbits(*def, cx.tcx), None)
+                (utils::enum_ty_to_nbits(def, cx.tcx), None)
             };
 
             let cast_from_ptr_size = def.repr().int.is_none_or(|ty| matches!(ty, IntegerType::Pointer(_),));
@@ -159,7 +159,7 @@ pub(super) fn check(
             format!("casting `{cast_from}` to `{cast_to}` may truncate the value")
         },
 
-        (ty::Float(FloatTy::F64), None) if matches!(cast_to.kind(), &ty::Float(FloatTy::F32)) => {
+        (ty::Float(FloatTy::F64), None) if matches!(cast_to.kind(), ty::Float(FloatTy::F32)) => {
             "casting `f64` to `f32` may truncate the value".to_string()
         },
 
@@ -181,19 +181,21 @@ fn offer_suggestion(
     expr: &Expr<'_>,
     cast_expr: &Expr<'_>,
     cast_to_span: Span,
-    diag: &mut Diag<'_, ()>,
+    diag: &mut Diag<'_>,
 ) {
     let cast_to_snip = snippet(cx, cast_to_span, "..");
+    let mut applicability = Applicability::Unspecified;
+    let sugg = Sugg::hir_with_context(cx, cast_expr, expr.span.ctxt(), "..", &mut applicability);
     let suggestion = if cast_to_snip == "_" {
-        format!("{}.try_into()", Sugg::hir(cx, cast_expr, "..").maybe_paren())
+        format!("{}.try_into()", sugg.maybe_paren())
     } else {
-        format!("{cast_to_snip}::try_from({})", Sugg::hir(cx, cast_expr, ".."))
+        format!("{cast_to_snip}::try_from({sugg})")
     };
 
     diag.span_suggestion_verbose(
         expr.span,
         "... or use `try_from` and handle the error accordingly",
         suggestion,
-        Applicability::Unspecified,
+        applicability,
     );
 }

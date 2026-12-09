@@ -5,17 +5,18 @@
 // The author of the trait object type can't fix this unlike the supertrait bound
 // equivalent where they just need to explicitly specify the assoc const.
 
-#![feature(min_generic_const_args, trait_alias)]
+#![feature(gca_min_const_items, gca_macroless_args, trait_alias)]
 #![expect(incomplete_features)]
 
 trait Trait {
-    #[type_const]
+    #[rustc_always_gca]
     const Y: i32;
 }
 
 struct Hold<T: ?Sized>(T);
 
 trait Bound = Trait<Y = { Hold::<Self> }>;
+//~^ ERROR the constant `Hold::<Self>` is not of type `i32`
 
 fn main() {
     let _: dyn Bound; //~ ERROR associated constant binding in trait object type mentions `Self`

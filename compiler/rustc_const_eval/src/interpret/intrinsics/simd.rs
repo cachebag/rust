@@ -2,11 +2,10 @@ use either::Either;
 use rustc_abi::{BackendRepr, Endian};
 use rustc_apfloat::ieee::{Double, Half, Quad, Single};
 use rustc_apfloat::{Float, Round};
-use rustc_data_structures::assert_matches;
 use rustc_middle::mir::interpret::{InterpErrorKind, Pointer, UndefinedBehaviorInfo};
-use rustc_middle::ty::{FloatTy, ScalarInt, SimdAlign};
-use rustc_middle::{bug, err_ub_format, mir, span_bug, throw_unsup_format, ty};
-use rustc_span::{Symbol, sym};
+use rustc_middle::ty::{FloatTy, SimdAlign};
+use rustc_middle::{err_ub_format, mir, throw_unsup_format, ty};
+use rustc_span::{Symbol, bug, span_bug, sym};
 use tracing::trace;
 
 use super::{
@@ -22,7 +21,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
     pub fn eval_simd_intrinsic(
         &mut self,
         intrinsic_name: Symbol,
-        generic_args: ty::GenericArgsRef<'tcx>,
+        generic_args: ty::GenericArgs<'tcx>,
         args: &[OpTy<'tcx, M::Provenance>],
         dest: &PlaceTy<'tcx, M::Provenance>,
         ret: Option<mir::BasicBlock>,
@@ -146,10 +145,18 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                             };
                             let op = op.to_scalar();
                             match float_ty {
-                                FloatTy::F16 => self.float_round::<Half>(op, rounding)?,
-                                FloatTy::F32 => self.float_round::<Single>(op, rounding)?,
-                                FloatTy::F64 => self.float_round::<Double>(op, rounding)?,
-                                FloatTy::F128 => self.float_round::<Quad>(op, rounding)?,
+                                FloatTy::F16 => {
+                                    self.float_round::<Half>(op.to_float()?, rounding)?
+                                }
+                                FloatTy::F32 => {
+                                    self.float_round::<Single>(op.to_float()?, rounding)?
+                                }
+                                FloatTy::F64 => {
+                                    self.float_round::<Double>(op.to_float()?, rounding)?
+                                }
+                                FloatTy::F128 => {
+                                    self.float_round::<Quad>(op.to_float()?, rounding)?
+                                }
                             }
                         }
                         Op::Numeric(name) => {
@@ -175,8 +182,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             | sym::simd_le
             | sym::simd_gt
             | sym::simd_ge
-            | sym::simd_fmax
-            | sym::simd_fmin
+            | sym::simd_maximum_number_nsz
+            | sym::simd_minimum_number_nsz
             | sym::simd_saturating_add
             | sym::simd_saturating_sub
             | sym::simd_arith_offset => {
@@ -212,8 +219,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                     sym::simd_le => Op::MirOp(BinOp::Le),
                     sym::simd_gt => Op::MirOp(BinOp::Gt),
                     sym::simd_ge => Op::MirOp(BinOp::Ge),
-                    sym::simd_fmax => Op::FMinMax(MinMax::MaximumNumber),
-                    sym::simd_fmin => Op::FMinMax(MinMax::MinimumNumber),
+                    sym::simd_maximum_number_nsz => Op::FMinMax(MinMax::MaximumNumberNsz),
+                    sym::simd_minimum_number_nsz => Op::FMinMax(MinMax::MinimumNumberNsz),
                     sym::simd_saturating_add => Op::SaturatingOp(BinOp::Add),
                     sym::simd_saturating_sub => Op::SaturatingOp(BinOp::Sub),
                     sym::simd_arith_offset => Op::WrappingOffset,
@@ -261,7 +268,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                         }
                         Op::SaturatingOp(mir_op) => self.saturating_arith(mir_op, &left, &right)?,
                         Op::WrappingOffset => {
-                            let ptr = left.to_scalar().to_pointer(self)?;
+                            let ptr = left.to_scalar().to_pointer(self);
                             let offset_count = right.to_scalar().to_target_isize(self)?;
                             let pointee_ty = left.layout.ty.builtin_deref(true).unwrap();
 
@@ -305,8 +312,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                     sym::simd_reduce_xor => Op::MirOp(BinOp::BitXor),
                     sym::simd_reduce_any => Op::MirOpBool(BinOp::BitOr),
                     sym::simd_reduce_all => Op::MirOpBool(BinOp::BitAnd),
-                    sym::simd_reduce_max => Op::MinMax(MinMax::MaximumNumber),
-                    sym::simd_reduce_min => Op::MinMax(MinMax::MinimumNumber),
+                    sym::simd_reduce_max => Op::MinMax(MinMax::MaximumNumberNsz),
+                    sym::simd_reduce_min => Op::MinMax(MinMax::MinimumNumberNsz),
                     _ => unreachable!(),
                 };
 
@@ -330,8 +337,8 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                             } else {
                                 // Just boring integers, no NaNs to worry about.
                                 let mirop = match mmop {
-                                    MinMax::MinimumNumber | MinMax::Minimum => BinOp::Le,
-                                    MinMax::MaximumNumber | MinMax::Maximum => BinOp::Ge,
+                                    MinMax::MinimumNumberNsz | MinMax::Minimum => BinOp::Le,
+                                    MinMax::MaximumNumberNsz | MinMax::Maximum => BinOp::Ge,
                                 };
                                 if self.binary_op(mirop, &res, &op)?.to_scalar().to_bool()? {
                                     res
@@ -406,7 +413,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                         assert!(mask.layout.size.bits() >= bitmask_len);
                         self.read_scalar(mask)?.to_bits(mask.layout.size)?.try_into().unwrap()
                     }
-                    ty::Array(elem, _len) if elem == &self.tcx.types.u8 => {
+                    ty::Array(elem, _len) if elem == self.tcx.types.u8 => {
                         // The array must have exactly the right size.
                         assert_eq!(mask.layout.size.bits(), bitmask_len);
                         // Read the raw bytes.
@@ -473,7 +480,7 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                         assert!(dest.layout.size.bits() >= bitmask_len);
                         self.write_scalar(Scalar::from_uint(res, dest.layout.size), &dest)?;
                     }
-                    ty::Array(elem, _len) if elem == &self.tcx.types.u8 => {
+                    ty::Array(elem, _len) if elem == self.tcx.types.u8 => {
                         // The array must have exactly the right size.
                         assert_eq!(dest.layout.size.bits(), bitmask_len);
                         // We have to write the result byte-for-byte.
@@ -751,54 +758,30 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
                 }
             }
             sym::simd_funnel_shl | sym::simd_funnel_shr => {
-                let (left, _) = self.project_to_simd(&args[0])?;
-                let (right, _) = self.project_to_simd(&args[1])?;
-                let (shift, _) = self.project_to_simd(&args[2])?;
-                let (dest, _) = self.project_to_simd(&dest)?;
+                let shift_left = intrinsic_name == sym::simd_funnel_shl;
 
-                let (len, elem_ty) = args[0].layout.ty.simd_size_and_type(*self.tcx);
-                let (elem_size, _signed) = elem_ty.int_size_and_signed(*self.tcx);
-                let elem_size_bits = u128::from(elem_size.bits());
+                let (left, left_len) = self.project_to_simd(&args[0])?;
+                let (right, right_len) = self.project_to_simd(&args[1])?;
+                let (shift, shift_len) = self.project_to_simd(&args[2])?;
+                let (dest, dest_len) = self.project_to_simd(&dest)?;
 
-                let is_left = intrinsic_name == sym::simd_funnel_shl;
+                assert_eq!(dest_len, left_len);
+                assert_eq!(dest_len, right_len);
+                assert_eq!(dest_len, shift_len);
 
-                for i in 0..len {
-                    let left =
-                        self.read_scalar(&self.project_index(&left, i)?)?.to_bits(elem_size)?;
-                    let right =
-                        self.read_scalar(&self.project_index(&right, i)?)?.to_bits(elem_size)?;
-                    let shift_bits =
-                        self.read_scalar(&self.project_index(&shift, i)?)?.to_bits(elem_size)?;
-
-                    if shift_bits >= elem_size_bits {
-                        throw_ub_format!(
-                            "overflowing shift by {shift_bits} in `{intrinsic_name}` in lane {i}"
-                        );
-                    }
-                    let inv_shift_bits = u32::try_from(elem_size_bits - shift_bits).unwrap();
-
-                    // A funnel shift left by S can be implemented as `(x << S) | y.unbounded_shr(SIZE - S)`.
-                    // The `unbounded_shr` is needed because otherwise if `S = 0`, it would be `x | y`
-                    // when it should be `x`.
-                    //
-                    // This selects the least-significant `SIZE - S` bits of `x`, followed by the `S` most
-                    // significant bits of `y`. As `left` and `right` both occupy the lower `SIZE` bits,
-                    // we can treat the lower `SIZE` bits as an integer of the right width and use
-                    // the same implementation, but on a zero-extended `x` and `y`. This works because
-                    // `x << S` just pushes the `SIZE-S` MSBs out, and `y >> (SIZE - S)` shifts in
-                    // zeros, as it is zero-extended. To the lower `SIZE` bits, this looks just like a
-                    // funnel shift left.
-                    //
-                    // Note that the `unbounded_sh{l,r}`s are needed only in case we are using this on
-                    // `u128xN` and `inv_shift_bits == 128`.
-                    let result_bits = if is_left {
-                        (left << shift_bits) | right.unbounded_shr(inv_shift_bits)
-                    } else {
-                        left.unbounded_shl(inv_shift_bits) | (right >> shift_bits)
-                    };
-                    let (result, _overflow) = ScalarInt::truncate_from_uint(result_bits, elem_size);
-
+                for i in 0..dest_len {
+                    let left = self.read_immediate(&self.project_index(&left, i)?)?;
+                    let right = self.read_immediate(&self.project_index(&right, i)?)?;
+                    let shift_bits = self.read_immediate(&self.project_index(&shift, i)?)?;
                     let dest = self.project_index(&dest, i)?;
+
+                    let result = self.funnel_shift(&left, &right, &shift_bits, shift_left)
+                        .map_err_kind(|_err| {
+                            err_ub_format!(
+                                "overflowing shift by {shift_bits} in `{intrinsic_name}` in lane {i}"
+                            )
+                        })?;
+
                     self.write_scalar(result, &dest)?;
                 }
             }
@@ -825,10 +808,10 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         let left = left.to_scalar();
         let right = right.to_scalar();
         interp_ok(match float_ty {
-            FloatTy::F16 => self.float_minmax::<Half>(left, right, op)?,
-            FloatTy::F32 => self.float_minmax::<Single>(left, right, op)?,
-            FloatTy::F64 => self.float_minmax::<Double>(left, right, op)?,
-            FloatTy::F128 => self.float_minmax::<Quad>(left, right, op)?,
+            FloatTy::F16 => self.float_minmax::<Half>(left.to_float()?, right.to_float()?, op)?,
+            FloatTy::F32 => self.float_minmax::<Single>(left.to_float()?, right.to_float()?, op)?,
+            FloatTy::F64 => self.float_minmax::<Double>(left.to_float()?, right.to_float()?, op)?,
+            FloatTy::F128 => self.float_minmax::<Quad>(left.to_float()?, right.to_float()?, op)?,
         })
     }
 
@@ -838,7 +821,20 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
         vector_layout: TyAndLayout<'tcx>,
         alignment: SimdAlign,
     ) -> InterpResult<'tcx> {
-        assert_matches!(vector_layout.backend_repr, BackendRepr::SimdVector { .. });
+        // Packed SIMD types with non-power-of-two element counts use BackendRepr::Memory
+        // instead of BackendRepr::SimdVector. We need to handle both cases.
+        // FIXME: remove the BackendRepr::Memory case when SIMD vectors are always passed as BackendRepr::SimdVector.
+        assert!(vector_layout.ty.is_simd(), "check_simd_ptr_alignment called on non-SIMD type");
+        match vector_layout.backend_repr {
+            BackendRepr::SimdVector { .. } | BackendRepr::Memory { .. } => {}
+            _ => {
+                span_bug!(
+                    self.cur_span(),
+                    "SIMD type has unexpected backend_repr: {:?}",
+                    vector_layout.backend_repr
+                );
+            }
+        }
 
         let align = match alignment {
             ty::SimdAlign::Unaligned => {
@@ -848,9 +844,9 @@ impl<'tcx, M: Machine<'tcx>> InterpCx<'tcx, M> {
             ty::SimdAlign::Element => {
                 // Take the alignment of the only field, which is an array and therefore has the same
                 // alignment as the element type.
-                vector_layout.field(self, 0).align.abi
+                vector_layout.field(self, 0).align
             }
-            ty::SimdAlign::Vector => vector_layout.align.abi,
+            ty::SimdAlign::Vector => vector_layout.align,
         };
 
         self.check_ptr_align(ptr, align)

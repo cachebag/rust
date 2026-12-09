@@ -7,6 +7,8 @@ use std::collections::vec_deque::Drain;
 use std::fmt::Debug;
 use std::ops::Bound::*;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use Taggy::*;
 use Taggypar::*;
@@ -1096,6 +1098,323 @@ fn test_retain() {
     assert_eq!(&v[..], &[2, 4]);
 }
 
+fn wrapped_deque<T>(mut items: Vec<T>) -> VecDeque<T> {
+    let mut v = VecDeque::with_capacity(items.len());
+    let back = items.split_off(items.len() / 2);
+    v.extend(back);
+    for x in items.into_iter().rev() {
+        v.push_front(x);
+    }
+    v
+}
+
+fn deque_with_head<T>(
+    cap: usize,
+    head: usize,
+    items: Vec<T>,
+    mut filler: impl FnMut() -> T,
+) -> VecDeque<T> {
+    let mut v = VecDeque::with_capacity(cap);
+    let cap = v.capacity();
+    assert!(head < cap);
+    for _ in 0..head {
+        v.push_back(filler());
+    }
+    for _ in 0..head {
+        let _ = v.pop_front();
+    }
+    let len = items.len();
+    v.extend(items);
+    assert_eq!(v.capacity(), cap);
+    assert_eq!(v.as_slices().1.len(), (head + len).saturating_sub(cap));
+    v
+}
+
+#[test]
+fn test_retain_empty() {
+    let mut v = VecDeque::<u64>::new();
+    v.retain(|_| unreachable!());
+    assert!(v.is_empty());
+
+    let mut v = VecDeque::<u64>::with_capacity(8);
+    v.extend([1, 2, 3]);
+    v.clear();
+    v.retain(|_| unreachable!());
+    assert!(v.is_empty());
+}
+
+const RETAIN_LENS: [usize; 9] = [0, 1, 2, 3, 5, 8, 17, 64, 100];
+
+fn retain_keep(pattern: usize, len: usize, i: usize) -> bool {
+    match pattern {
+        0 => true,
+        1 => false,
+        2 => i % 2 == 0,
+        3 => i % 3 != 1,
+        _ => i >= len / 2,
+    }
+}
+
+fn retain_expected(len: usize, pattern: usize) -> Vec<usize> {
+    (0..len).filter(|&i| retain_keep(pattern, len, i)).collect()
+}
+
+fn check_retain_pattern(mut v: VecDeque<usize>, len: usize, pattern: usize) -> VecDeque<usize> {
+    let mut calls = 0;
+    v.retain(|&x| {
+        assert_eq!(x, calls);
+        calls += 1;
+        retain_keep(pattern, len, x)
+    });
+    assert_eq!(calls, len);
+    v
+}
+
+#[test]
+fn test_retain_matches_filter() {
+    for len in RETAIN_LENS {
+        let items: Vec<usize> = (0..len).collect();
+        for pattern in 0..5 {
+            for wrapped in [false, true] {
+                let v = if wrapped {
+                    wrapped_deque(items.clone())
+                } else {
+                    VecDeque::from(items.clone())
+                };
+                let v = check_retain_pattern(v, len, pattern);
+                assert_eq!(
+                    v,
+                    retain_expected(len, pattern),
+                    "len={len} pattern={pattern} wrapped={wrapped}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_retain_head_positions() {
+    let cap = VecDeque::<usize>::with_capacity(8).capacity();
+    for head in 0..cap {
+        for len in 0..=cap {
+            let items: Vec<usize> = (0..len).collect();
+            for pattern in 0..5 {
+                let v = deque_with_head(cap, head, items.clone(), || usize::MAX);
+                let v = check_retain_pattern(v, len, pattern);
+                assert_eq!(
+                    v,
+                    retain_expected(len, pattern),
+                    "head={head} len={len} pattern={pattern}"
+                );
+                assert_eq!(v.capacity(), cap);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static RETAIN_DROPS: Cell<usize> = const { Cell::new(0) };
+    static RETAIN_DROP_PANIC_AT: Cell<usize> = const { Cell::new(usize::MAX) };
+}
+
+struct Counted(usize);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        let n = RETAIN_DROPS.with(|d| {
+            d.set(d.get() + 1);
+            d.get()
+        });
+        if n == RETAIN_DROP_PANIC_AT.with(Cell::get) {
+            panic!();
+        }
+    }
+}
+
+fn counted_deque(len: usize, layout: usize) -> VecDeque<Counted> {
+    let items: Vec<Counted> = (0..len).map(Counted).collect();
+    let v = match layout {
+        0 => VecDeque::from(items),
+        1 => wrapped_deque(items),
+        _ => deque_with_head(len, layout - 2, items, || Counted(usize::MAX)),
+    };
+    RETAIN_DROPS.with(|d| d.set(0));
+    v
+}
+
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "test requires unwinding support")]
+fn test_retain_pred_panic_counted() {
+    for len in [7, 20] {
+        for panic_at in [0, 3, len / 2 + 1, len - 1] {
+            for layout in 0..len + 2 {
+                let mut v = counted_deque(len, layout);
+                catch_unwind(AssertUnwindSafe(|| {
+                    v.retain(|c| {
+                        if c.0 == panic_at {
+                            panic!();
+                        }
+                        retain_keep(3, len, c.0)
+                    })
+                }))
+                .unwrap_err();
+                let expected = (0..len).filter(|&i| i >= panic_at || retain_keep(3, len, i));
+                let rejected = (0..panic_at).filter(|&i| !retain_keep(3, len, i)).count();
+                let ctx = format!("len={len} panic_at={panic_at} layout={layout}");
+                assert_eq!(RETAIN_DROPS.with(Cell::get), rejected, "{ctx}");
+                assert!(v.iter().map(|c| c.0).eq(expected), "{ctx}");
+                drop(v);
+                assert_eq!(RETAIN_DROPS.with(Cell::get), len, "{ctx}");
+            }
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "test requires unwinding support")]
+fn test_retain_drop_panic_counted() {
+    for len in [7, 20] {
+        let rejected: Vec<usize> = (0..len).filter(|&i| !retain_keep(3, len, i)).collect();
+        for nth in [1, 2, rejected.len() / 2, rejected.len()] {
+            for layout in 0..len + 2 {
+                let mut v = counted_deque(len, layout);
+                RETAIN_DROP_PANIC_AT.with(|p| p.set(nth));
+                catch_unwind(AssertUnwindSafe(|| v.retain(|c| retain_keep(3, len, c.0))))
+                    .unwrap_err();
+                RETAIN_DROP_PANIC_AT.with(|p| p.set(usize::MAX));
+                let panicked = rejected[nth - 1];
+                let expected = (0..len).filter(|&i| i > panicked || retain_keep(3, len, i));
+                let ctx = format!("len={len} nth={nth} layout={layout}");
+                assert_eq!(RETAIN_DROPS.with(Cell::get), nth, "{ctx}");
+                assert!(v.iter().map(|c| c.0).eq(expected), "{ctx}");
+                drop(v);
+                assert_eq!(RETAIN_DROPS.with(Cell::get), len, "{ctx}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_retain_zst_wrapping_head() {
+    thread_local! {
+        static ZST_DROPS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    struct Zst;
+
+    impl Drop for Zst {
+        fn drop(&mut self) {
+            ZST_DROPS.with(|d| d.set(d.get() + 1));
+        }
+    }
+
+    for front in [1, 5, 64] {
+        for back in [0, 1, 5, 64] {
+            let mut v = VecDeque::new();
+            for _ in 0..front {
+                v.push_front(Zst);
+            }
+            for _ in 0..back {
+                v.push_back(Zst);
+            }
+            let len = front + back;
+            ZST_DROPS.with(|d| d.set(0));
+            let mut calls = 0;
+            v.retain(|_| {
+                calls += 1;
+                calls % 3 != 0
+            });
+            let rejected = len / 3;
+            assert_eq!(calls, len);
+            assert_eq!(v.len(), len - rejected);
+            assert_eq!(ZST_DROPS.with(Cell::get), rejected);
+            drop(v);
+            assert_eq!(ZST_DROPS.with(Cell::get), len);
+        }
+    }
+}
+
+#[test]
+fn test_retain_predicate_order() {
+    for len in [5u64, 200] {
+        for to_keep in [true, false] {
+            let mut number_of_executions = 0;
+            let mut v = wrapped_deque((0..len).collect());
+            let mut next_expected = 0;
+            v.retain(|&x| {
+                assert_eq!(next_expected, x);
+                next_expected += 1;
+                number_of_executions += 1;
+                to_keep
+            });
+            assert_eq!(number_of_executions, len);
+        }
+    }
+}
+
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "test requires unwinding support")]
+fn test_retain_pred_panic_with_hole() {
+    for len in [5, 200] {
+        let rcs = (0..len).map(Rc::new).collect::<Vec<_>>();
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut v = wrapped_deque(rcs.clone());
+            v.retain(|r| match **r {
+                1 => false,
+                x if x == len - 2 => panic!(),
+                x => x % 3 != 0,
+            });
+        }))
+        .unwrap_err();
+        assert!(rcs.iter().all(|r| Rc::strong_count(r) == 1));
+    }
+}
+
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "test requires unwinding support")]
+fn test_retain_pred_panic_no_hole() {
+    for len in [5, 200] {
+        let rcs = (0..len).map(Rc::new).collect::<Vec<_>>();
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut v = wrapped_deque(rcs.clone());
+            v.retain(|r| match **r {
+                x if x == len - 2 => panic!(),
+                _ => true,
+            });
+        }))
+        .unwrap_err();
+        assert!(rcs.iter().all(|r| Rc::strong_count(r) == 1));
+    }
+}
+
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "test requires unwinding support")]
+fn test_retain_drop_panic() {
+    struct Wrap(Rc<i32>);
+
+    impl Drop for Wrap {
+        fn drop(&mut self) {
+            if *self.0 == 3 {
+                panic!();
+            }
+        }
+    }
+
+    for len in [5, 200] {
+        let rcs = (0..len).map(Rc::new).collect::<Vec<_>>();
+        catch_unwind(AssertUnwindSafe(|| {
+            let mut v = wrapped_deque(rcs.iter().map(|r| Wrap(r.clone())).collect());
+            v.retain(|w| match *w.0 {
+                1 => false,
+                3 => false,
+                x => x % 3 != 0,
+            });
+        }))
+        .unwrap_err();
+        assert!(rcs.iter().all(|r| Rc::strong_count(r) == 1));
+    }
+}
+
 #[test]
 fn test_extend_ref() {
     let mut v = VecDeque::new();
@@ -1635,7 +1954,7 @@ fn truncate_leak() {
 
 #[test]
 #[cfg_attr(not(panic = "unwind"), ignore = "test requires unwinding support")]
-fn truncate_front_leak() {
+fn retain_back_leak() {
     struct_with_counted_drop!(D(bool), DROPS => |this: &D| if this.0 { panic!("panic in `drop`"); } );
 
     let mut q = VecDeque::new();
@@ -1648,7 +1967,7 @@ fn truncate_front_leak() {
     q.push_front(D(false));
     q.push_front(D(false));
 
-    catch_unwind(AssertUnwindSafe(|| q.truncate_front(1))).ok();
+    catch_unwind(AssertUnwindSafe(|| q.retain_back(1))).ok();
 
     assert_eq!(DROPS.get(), 7);
 }
@@ -1817,20 +2136,20 @@ fn test_collect_from_into_iter_keeps_allocation() {
 }
 
 #[test]
-fn test_truncate_front() {
+fn test_retain_back() {
     let mut v = VecDeque::with_capacity(13);
     v.extend(0..7);
     assert_eq!(v.as_slices(), ([0, 1, 2, 3, 4, 5, 6].as_slice(), [].as_slice()));
-    v.truncate_front(10);
+    v.retain_back(10);
     assert_eq!(v.len(), 7);
     assert_eq!(v.as_slices(), ([0, 1, 2, 3, 4, 5, 6].as_slice(), [].as_slice()));
-    v.truncate_front(7);
+    v.retain_back(7);
     assert_eq!(v.len(), 7);
     assert_eq!(v.as_slices(), ([0, 1, 2, 3, 4, 5, 6].as_slice(), [].as_slice()));
-    v.truncate_front(3);
+    v.retain_back(3);
     assert_eq!(v.as_slices(), ([4, 5, 6].as_slice(), [].as_slice()));
     assert_eq!(v.len(), 3);
-    v.truncate_front(0);
+    v.retain_back(0);
     assert_eq!(v.as_slices(), ([].as_slice(), [].as_slice()));
     assert_eq!(v.len(), 0);
 
@@ -1841,13 +2160,13 @@ fn test_truncate_front() {
     v.push_front(8);
     v.push_front(7);
     assert_eq!(v.as_slices(), ([7, 8, 9].as_slice(), [0, 1, 2, 3, 4, 5, 6].as_slice()));
-    v.truncate_front(12);
+    v.retain_back(12);
     assert_eq!(v.as_slices(), ([7, 8, 9].as_slice(), [0, 1, 2, 3, 4, 5, 6].as_slice()));
-    v.truncate_front(10);
+    v.retain_back(10);
     assert_eq!(v.as_slices(), ([7, 8, 9].as_slice(), [0, 1, 2, 3, 4, 5, 6].as_slice()));
-    v.truncate_front(8);
+    v.retain_back(8);
     assert_eq!(v.as_slices(), ([9].as_slice(), [0, 1, 2, 3, 4, 5, 6].as_slice()));
-    v.truncate_front(5);
+    v.retain_back(5);
     assert_eq!(v.as_slices(), ([2, 3, 4, 5, 6].as_slice(), [].as_slice()));
 }
 
@@ -1855,7 +2174,7 @@ fn test_truncate_front() {
 fn test_extend_from_within() {
     let mut v = VecDeque::with_capacity(8);
     v.extend(0..6);
-    v.truncate_front(4);
+    v.retain_back(4);
     assert_eq!(v, [2, 3, 4, 5]);
     v.extend_from_within(1..4);
     assert_eq!(v, [2, 3, 4, 5, 3, 4, 5]);
@@ -1915,7 +2234,7 @@ fn test_extend_from_within_clone() {
         panic: false,
     }));
     // remove the dummy elements
-    v.truncate_front(4);
+    v.retain_back(4);
     assert_eq!(v.iter().map(|tr| tr.id).collect::<Vec<_>>(), [0, 1, 2, 3]);
 
     v.extend_from_within(2..);
@@ -1947,7 +2266,7 @@ fn test_extend_from_within_clone_panic() {
         panic: false,
     }));
     // remove the dummy elements
-    v.truncate_front(4);
+    v.retain_back(4);
     assert_eq!(v.iter().map(|tr| tr.id).collect::<Vec<_>>(), [0, 1, 2, 3]);
 
     // panic after wrapping
@@ -1963,7 +2282,7 @@ fn test_extend_from_within_clone_panic() {
     // nothing should have been dropped
     assert_eq!(drop_count.get(), 0);
 
-    v.truncate_front(2);
+    v.retain_back(2);
     assert_eq!(drop_count.get(), 4);
     assert_eq!(v.iter().map(|tr| tr.id).collect::<Vec<_>>(), [0, 1]);
 
@@ -1985,7 +2304,7 @@ fn test_extend_from_within_clone_panic() {
 fn test_prepend_from_within() {
     let mut v = VecDeque::with_capacity(8);
     v.extend(0..6);
-    v.truncate_front(4);
+    v.retain_back(4);
     v.prepend_from_within(..=0);
     assert_eq!(v.as_slices(), ([2, 2, 3, 4, 5].as_slice(), [].as_slice()));
     v.prepend_from_within(2..);
@@ -2007,7 +2326,7 @@ fn test_prepend_from_within_clone() {
         panic: false,
     }));
     // remove the dummy elements
-    v.truncate_front(4);
+    v.retain_back(4);
     assert_eq!(v.iter().map(|tr| tr.id).collect::<Vec<_>>(), [0, 1, 2, 3]);
 
     v.prepend_from_within(..2);
@@ -2034,7 +2353,7 @@ fn test_prepend_from_within_clone_panic() {
         panic: false,
     }));
     // remove the dummy elements
-    v.truncate_front(4);
+    v.retain_back(4);
     assert_eq!(v.iter().map(|tr| tr.id).collect::<Vec<_>>(), [0, 1, 2, 3]);
 
     // panic after wrapping
@@ -2050,7 +2369,7 @@ fn test_prepend_from_within_clone_panic() {
     // nothing should have been dropped
     assert_eq!(drop_count.get(), 0);
 
-    v.truncate_front(2);
+    v.retain_back(2);
     assert_eq!(drop_count.get(), 4);
     assert_eq!(v.iter().map(|tr| tr.id).collect::<Vec<_>>(), [2, 3]);
 
@@ -2071,7 +2390,7 @@ fn test_prepend_from_within_clone_panic() {
 #[test]
 fn test_extend_and_prepend_from_within() {
     let mut v = ('0'..='9').map(String::from).collect::<VecDeque<_>>();
-    v.truncate_front(5);
+    v.retain_back(5);
     v.extend_from_within(4..);
     v.prepend_from_within(..2);
     assert_eq!(v.iter().map(|s| &**s).collect::<String>(), "56567899");
@@ -2095,7 +2414,7 @@ fn test_extend_front() {
     let mut v = VecDeque::with_capacity(8);
     let cap = v.capacity();
     v.extend(0..4);
-    v.truncate_front(2);
+    v.retain_back(2);
     v.extend_front(4..8);
     assert_eq!(v.as_slices(), ([7, 6].as_slice(), [5, 4, 2, 3].as_slice()));
     assert_eq!(v.capacity(), cap);
@@ -2335,4 +2654,177 @@ fn test_splice_forget() {
     let a = [10, 11, 12];
     std::mem::forget(v.splice(2..4, a));
     assert_eq!(v, &[1, 2]);
+}
+
+#[test]
+fn test_splice_wrapping() {
+    let mut vec = VecDeque::with_capacity(10);
+    vec.push_front(7u8);
+    vec.push_back(9);
+
+    vec.splice(1..1, [8]);
+
+    assert_eq!(Vec::from(vec), [7, 8, 9]);
+}
+
+#[test]
+fn test_splice_wrapping_and_resize() {
+    let mut vec = VecDeque::new();
+
+    for i in [1; 6] {
+        vec.push_front(i);
+    }
+
+    vec.splice(1..1, [2, 3, 4]);
+
+    assert_eq!(Vec::from(vec), [1, 2, 3, 4, 1, 1, 1, 1, 1])
+}
+
+#[test]
+fn truncate_to_range_basic() {
+    // no-op
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(..);
+    assert_eq!(v, [0, 1, 2, 3, 4, 5]);
+
+    // clear
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(3..3);
+    assert_eq!(v, [] as [i32; 0]);
+
+    // truncate
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(..3);
+    assert_eq!(v, [0, 1, 2]);
+
+    // truncate front
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(2..);
+    assert_eq!(v, [2, 3, 4, 5]);
+
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(2..5);
+    assert_eq!(v, [2, 3, 4]);
+
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(3..=5);
+    assert_eq!(v, [3, 4, 5]);
+
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(..=3);
+    assert_eq!(v, [0, 1, 2, 3]);
+}
+
+fn make_wrapped() -> VecDeque<i32> {
+    let mut v = VecDeque::new();
+    v.extend(0..5);
+    v.push_front(-1);
+    v.push_front(-2);
+    v.push_front(-3);
+    assert_eq!(v.as_slices(), ([-3, -2, -1].as_slice(), [0, 1, 2, 3, 4].as_slice()));
+    v
+}
+
+#[test]
+fn truncate_to_range_kept_in_front() {
+    let mut v = make_wrapped();
+    v.truncate_to_range(1..3);
+    assert_eq!(v, [-2, -1]);
+}
+
+#[test]
+fn truncate_to_range_kept_in_back() {
+    let mut v = make_wrapped();
+    v.truncate_to_range(4..7);
+    assert_eq!(v, [1, 2, 3]);
+}
+
+#[test]
+fn truncate_to_range_kept_straddles() {
+    let mut v = make_wrapped();
+    v.truncate_to_range(1..6);
+    assert_eq!(v, [-2, -1, 0, 1, 2]);
+}
+
+#[test]
+#[cfg_attr(not(panic = "unwind"), ignore = "test requires unwinding support")]
+fn truncate_to_range_leak() {
+    struct_with_counted_drop!(D(bool), DROPS => |this: &D| if this.0 { panic!("panic in `drop`"); } );
+
+    let mut q = VecDeque::new();
+    q.push_back(D(true));
+    q.push_back(D(false));
+    q.push_back(D(false));
+    q.push_back(D(false));
+    q.push_back(D(false));
+    q.push_front(D(false));
+    q.push_front(D(false));
+    q.push_front(D(false));
+
+    catch_unwind(AssertUnwindSafe(|| q.truncate_to_range(4..7))).ok();
+
+    assert_eq!(DROPS.get(), 5);
+}
+
+#[test]
+fn truncate_to_range_calls_drop() {
+    static DROPPED: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug)]
+    struct Foo(u8);
+
+    impl Drop for Foo {
+        fn drop(&mut self) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let mut deque: VecDeque<_> = (0..12).map(Foo).collect();
+    deque.truncate_to_range(1..5);
+    assert!(deque.iter().map(|x| x.0).eq([1, 2, 3, 4]));
+    assert_eq!(8, DROPPED.load(Ordering::Relaxed));
+}
+
+#[test]
+#[should_panic]
+fn truncate_to_range_start_greater_than_end() {
+    let mut v: VecDeque<_> = (0..6).collect();
+    #[allow(clippy::reversed_empty_ranges)]
+    v.truncate_to_range(4..2);
+}
+
+#[test]
+#[should_panic]
+fn truncate_to_range_end_past_len() {
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(2..7);
+}
+
+#[test]
+#[should_panic]
+fn truncate_to_range_start_past_len() {
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(7..8);
+}
+
+#[test]
+#[should_panic]
+fn truncate_to_range_inclusive_end_overflow() {
+    let mut v: VecDeque<_> = (0..6).collect();
+    v.truncate_to_range(0..=usize::MAX);
+}
+
+#[test]
+fn issue_162452_vec_deque_from_empty_vec_into_iter() {
+    for n in 1..20 {
+        let v = Vec::from_iter(0..n);
+
+        let mut it = v.into_iter();
+        for _ in &mut it {}
+
+        let mut d: VecDeque<_> = it.collect();
+
+        d.push_back(n);
+        assert_eq!(Some(n), d.pop_front());
+    }
 }

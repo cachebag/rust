@@ -1,7 +1,7 @@
 //! See `README.md`.
 
 use std::ops::Range;
-use std::{cmp, fmt, mem};
+use std::{cmp, fmt, iter, mem};
 
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::undo_log::UndoLogs;
@@ -9,7 +9,8 @@ use rustc_data_structures::unify as ut;
 use rustc_index::IndexVec;
 use rustc_macros::{TypeFoldable, TypeVisitable};
 use rustc_middle::ty::{self, ReBound, ReStatic, ReVar, Region, RegionVid, Ty, TyCtxt};
-use rustc_middle::{bug, span_bug};
+use rustc_span::{Span, bug, span_bug};
+use rustc_type_ir::TypeVisitableExt;
 use tracing::{debug, instrument};
 
 use self::CombineMapType::*;
@@ -25,7 +26,11 @@ pub struct RegionConstraintStorage<'tcx> {
     /// For each `RegionVid`, the corresponding `RegionVariableOrigin`.
     pub(super) var_infos: IndexVec<RegionVid, RegionVariableInfo<'tcx>>,
 
-    pub(super) data: RegionConstraintData<'tcx>,
+    pub(super) legacy_data: RegionConstraintData<'tcx>,
+    // FIXME(-Zassumptions-on-binders): We should merge `solver_data` and `legacy_data`
+    // into just one field and have the representation of region constraints be
+    // the same regardless of whether abby is enabled or not
+    pub(super) solver_data: SolverRegionConstraintData<'tcx>,
 
     /// For a given pair of regions (R1, R2), maps to a region R3 that
     /// is designated as their LUB (edges R1 <= R3 and R2 <= R3
@@ -78,6 +83,130 @@ pub struct RegionConstraintData<'tcx> {
     pub verifys: Vec<Verify<'tcx>>,
 }
 
+pub type SolverRegionConstraint<'tcx> =
+    rustc_type_ir::region_constraint::RegionConstraint<TyCtxt<'tcx>, Span>;
+
+/// Leaf region constraint with additional info that we don't care in
+/// deduplication and evaluation. But they're necessary for undo log
+/// or leak check.
+#[derive(Clone, Debug)]
+pub struct SolverLeafRegionConstraint<'tcx> {
+    // FIXME(-Zassumptions-on-binders): borrow rather than clone if it improves perf.
+    pub leaf: rustc_type_ir::region_constraint::LeafRegionConstraint<TyCtxt<'tcx>>,
+    pub visible_for_leak_check: ty::VisibleForLeakCheck,
+    pub is_duplicate: bool,
+    pub span: Span,
+}
+
+// Only used to name the tuple field. Enum is too verbose.
+type IsDuplicate = bool;
+
+#[derive(Clone, Debug)]
+pub struct SolverRegionConstraintData<'tcx> {
+    constraint: SolverRegionConstraint<'tcx>,
+    // This is used to store info lost in deduplication.
+    // The first field is the index to `and_constraint`.
+    //
+    // The motivation is to support snapshot-based leak check. To achieve that,
+    // we need to know the `VisibleForLeakCheck` for each added leaf constraint
+    // regardless of duplication.
+    // We can't store the visibility directly in the region constraint,
+    // since deduplication requires merging visibilities and merged visibilities
+    // can't be restored in `probe/commit_if_ok` rollback. Besides, storing visibilities
+    // in the region constraint would add so much boilerplate to region constraint
+    // handling since we only have a few places that care about `VisibleForLeakCheck`.
+    // We can't store the visibility on the undo log entry either since we don't
+    // push entries if we're not in a snapshot.
+    // So we have to use a separate list here to record visibilites.
+    // `IsDuplicate` is necessary even if we don't have leak check. Otherwise
+    // we can't decide whether to pop a leaf constraint when rolling back.
+    // `IsDuplicate` can be put on the undo log entry but is stored here to avoid leaking
+    // storage details out. This doesn't matter much.
+    //
+    // FIXME(-Zassumptions-on-binders): rework the storage to be a list of
+    // `(RegionConstraint, VisibleForLeakCheck)` rather than one big combined
+    // region constraint. That will clean all this up.
+    // See project-assumptions-on-binders#60.
+    leafs_not_deduplicated: Vec<(usize, ty::VisibleForLeakCheck, IsDuplicate)>,
+}
+
+impl<'tcx> Default for SolverRegionConstraintData<'tcx> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<'tcx> SolverRegionConstraintData<'tcx> {
+    pub(crate) fn new() -> Self {
+        Self { constraint: SolverRegionConstraint::new_true(), leafs_not_deduplicated: Vec::new() }
+    }
+
+    pub(crate) fn get_constraint(&self) -> SolverRegionConstraint<'tcx> {
+        self.constraint.clone()
+    }
+
+    #[instrument(level = "debug", skip(self))]
+    pub(crate) fn overwrite(&mut self, constraint: SolverRegionConstraint<'tcx>) {
+        self.constraint = constraint;
+    }
+
+    #[instrument(level = "debug", skip(self, span), ret)]
+    pub(crate) fn add_leaf_constraint(
+        &mut self,
+        leaf_constraint: rustc_type_ir::region_constraint::LeafRegionConstraint<TyCtxt<'tcx>>,
+        vis: ty::VisibleForLeakCheck,
+        span: Span,
+    ) -> Option<usize> {
+        let prev_len = self.constraint.and_constraint.len();
+        let leaf_index = self.constraint.and_constraint.add(leaf_constraint, span);
+        let is_duplicate = self.constraint.and_constraint.len() == prev_len;
+        leaf_index.map(|leaf_index| {
+            self.leafs_not_deduplicated.push((leaf_index, vis, is_duplicate));
+            self.leafs_not_deduplicated.len() - 1
+        })
+    }
+
+    pub(crate) fn pop_leaf_constraint(&mut self) {
+        let (deduplicated_index, _vis, is_duplicate) = self.leafs_not_deduplicated.pop().unwrap();
+        if !is_duplicate {
+            self.constraint.and_constraint.pop().unwrap();
+            assert_eq!(self.constraint.and_constraint.len(), deduplicated_index);
+        }
+    }
+
+    pub(crate) fn get_leaf(&self, index: usize) -> Option<SolverLeafRegionConstraint<'tcx>> {
+        self.leafs_not_deduplicated.get(index).map(
+            |&(deduplicated_index, visible_for_leak_check, is_duplicate)| {
+                let (leaf, span) = &self.constraint.and_constraint[deduplicated_index];
+                SolverLeafRegionConstraint {
+                    leaf: leaf.clone(),
+                    visible_for_leak_check,
+                    is_duplicate,
+                    span: *span,
+                }
+            },
+        )
+    }
+
+    pub(crate) fn iter_leafs(&self) -> impl Iterator<Item = SolverLeafRegionConstraint<'tcx>> {
+        self.leafs_not_deduplicated.iter().map(
+            |&(deduplicated_index, visible_for_leak_check, is_duplicate)| {
+                let (leaf, span) = &self.constraint.and_constraint[deduplicated_index];
+                SolverLeafRegionConstraint {
+                    leaf: leaf.clone(),
+                    visible_for_leak_check,
+                    is_duplicate,
+                    span: *span,
+                }
+            },
+        )
+    }
+
+    pub(crate) fn leafs_len(&self) -> usize {
+        self.leafs_not_deduplicated.len()
+    }
+}
+
 /// Represents a constraint that influences the inference process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ConstraintKind {
@@ -96,21 +225,83 @@ pub enum ConstraintKind {
     /// directly affect inference, but instead is checked after
     /// inference is complete.
     RegSubReg,
+
+    /// A region variable is equal to another.
+    VarEqVar,
+
+    /// A region variable is equal to a concrete region. This does not
+    /// directly affect inference, but instead is checked after
+    /// inference is complete.
+    VarEqReg,
+
+    /// An equality constraint where neither side is a variable. This does not
+    /// directly affect inference, but instead is checked after
+    /// inference is complete.
+    RegEqReg,
 }
 
 /// Represents a constraint that influences the inference process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub struct Constraint<'tcx> {
     pub kind: ConstraintKind,
-    // If `kind` is `VarSubVar` or `VarSubReg`, this must be a `ReVar`.
+    // If `kind` is `VarSubVar`, `VarSubReg`, `VarEqVar` or `VarEqReg`, this must be a `ReVar`.
     pub sub: Region<'tcx>,
-    // If `kind` is `VarSubVar` or `RegSubVar`, this must be a `ReVar`.
+    // If `kind` is `VarSubVar`, `RegSubVar` or `VarEqVar`, this must be a `ReVar`.
     pub sup: Region<'tcx>,
+    pub visible_for_leak_check: ty::VisibleForLeakCheck,
 }
 
 impl Constraint<'_> {
     pub fn involves_placeholders(&self) -> bool {
         self.sub.is_placeholder() || self.sup.is_placeholder()
+    }
+
+    pub fn iter_outlives(self) -> impl Iterator<Item = Self> {
+        let Constraint { kind, sub, sup, visible_for_leak_check } = self;
+
+        match kind {
+            ConstraintKind::VarSubVar
+            | ConstraintKind::RegSubVar
+            | ConstraintKind::VarSubReg
+            | ConstraintKind::RegSubReg => iter::once(self).chain(None),
+
+            ConstraintKind::VarEqVar => iter::once(Constraint {
+                kind: ConstraintKind::VarSubVar,
+                sub,
+                sup,
+                visible_for_leak_check,
+            })
+            .chain(Some(Constraint {
+                kind: ConstraintKind::VarSubVar,
+                sub: sup,
+                sup: sub,
+                visible_for_leak_check,
+            })),
+            ConstraintKind::VarEqReg => iter::once(Constraint {
+                kind: ConstraintKind::VarSubReg,
+                sub,
+                sup,
+                visible_for_leak_check,
+            })
+            .chain(Some(Constraint {
+                kind: ConstraintKind::RegSubVar,
+                sub: sup,
+                sup: sub,
+                visible_for_leak_check,
+            })),
+            ConstraintKind::RegEqReg => iter::once(Constraint {
+                kind: ConstraintKind::RegSubReg,
+                sub,
+                sup,
+                visible_for_leak_check,
+            })
+            .chain(Some(Constraint {
+                kind: ConstraintKind::RegSubReg,
+                sub: sup,
+                sup: sub,
+                visible_for_leak_check,
+            })),
+        }
     }
 }
 
@@ -126,6 +317,8 @@ pub struct Verify<'tcx> {
 pub enum GenericKind<'tcx> {
     Param(ty::ParamTy),
     Placeholder(ty::PlaceholderType<'tcx>),
+    // FIXME: we expect this alias to be rigid in the next solver.
+    // But we can't assert that in construction since this enum is public.
     Alias(ty::AliasTy<'tcx>),
 }
 
@@ -245,7 +438,7 @@ pub(crate) struct TwoRegions<'tcx> {
     b: Region<'tcx>,
 }
 
-#[derive(Copy, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum UndoLog<'tcx> {
     /// We added `RegionVid`.
     AddVar(RegionVid),
@@ -258,6 +451,12 @@ pub(crate) enum UndoLog<'tcx> {
 
     /// We added a GLB/LUB "combination variable".
     AddCombination(CombineMapType, TwoRegions<'tcx>),
+
+    /// Overwrite the `-Zassumptions-on-binders` storage
+    OverwriteSolverRegionConstraint { old_constraint: Box<SolverRegionConstraint<'tcx>> },
+
+    /// We added the given leaf solver constraint.
+    AddSolverLeafRegionConstraint(usize),
 }
 
 #[derive(Copy, Clone, PartialEq)]
@@ -325,7 +524,9 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         // or updated in some way.
         let RegionConstraintStorage {
             var_infos: _,
-            data,
+            legacy_data,
+            // FIXME(-Zassumptions-on-binders): Handle solver_data
+            solver_data: _,
             lubs,
             glbs,
             unification_table: _,
@@ -339,7 +540,7 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         lubs.clear();
         glbs.clear();
 
-        let data = mem::take(data);
+        let data = mem::take(legacy_data);
 
         // Clear all unifications and recreate the variables a "now
         // un-unified" state. Note that when we unify `a` and `b`, we
@@ -357,8 +558,68 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         data
     }
 
-    pub fn data(&self) -> &RegionConstraintData<'tcx> {
-        &self.storage.data
+    pub fn legacy_data(&self) -> &RegionConstraintData<'tcx> {
+        &self.storage.legacy_data
+    }
+
+    pub fn solver_data(&self) -> &SolverRegionConstraintData<'tcx> {
+        &self.storage.solver_data
+    }
+
+    pub fn take_and_reset_solver_data(&mut self) -> SolverRegionConstraint<'tcx> {
+        assert!(!UndoLogs::<UndoLog<'_>>::in_snapshot(&self.undo_log));
+        self.storage.solver_data.leafs_not_deduplicated.clear();
+        mem::take(&mut self.storage.solver_data).constraint
+    }
+
+    pub fn overwrite_solver_constraint(&mut self, constraint: SolverRegionConstraint<'tcx>) {
+        assert!(
+            !constraint.has_escaping_bound_vars(),
+            "solver region constraint has escaping bound vars, which is indicative of a bug in how constraints are handled: {constraint:?}",
+        );
+
+        let old_constraint = self.storage.solver_data.get_constraint();
+        self.storage.solver_data.overwrite(constraint);
+        self.undo_log
+            .push(OverwriteSolverRegionConstraint { old_constraint: Box::new(old_constraint) });
+    }
+
+    pub fn register_solver_constraint(
+        &mut self,
+        constraint: SolverRegionConstraint<'tcx>,
+        vis: ty::VisibleForLeakCheck,
+    ) {
+        assert!(
+            !constraint.has_escaping_bound_vars(),
+            "solver region constraint has escaping bound vars, which is indicative of a bug in how constraints are handled: {constraint:?}",
+        );
+
+        if constraint.or_constraint.is_true() {
+            for (leaf, span) in constraint.and_constraint.into_iter() {
+                debug!(
+                    "RegionConstraintCollector: add_solver_leaf_region_constraint({:?}, {:?})",
+                    leaf, vis
+                );
+                if let Some(index) = self.storage.solver_data.add_leaf_constraint(leaf, vis, span) {
+                    self.undo_log.push(AddSolverLeafRegionConstraint(index));
+                }
+            }
+        } else {
+            // FIXME(-Zassumptions-on-binders): We should assert that the overwrite log is not used
+            // under `min_coroutine`.
+            let old_constraint = self.storage.solver_data.get_constraint();
+            let new_constraint = rustc_type_ir::region_constraint::RegionConstraint::build_and(
+                old_constraint.clone(),
+                constraint,
+            );
+
+            // FIXME(-Zassumptions-on-binders): This is pretty bad for perf, we don't make incremental
+            // changes to the region constraints, instead we just rewrite the entire thing every time
+            // and store the old version.
+            self.undo_log
+                .push(OverwriteSolverRegionConstraint { old_constraint: Box::new(old_constraint) });
+            self.storage.solver_data.overwrite(new_constraint);
+        }
     }
 
     pub(super) fn start_snapshot(&self) -> RegionSnapshot {
@@ -394,8 +655,8 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         // cannot add constraints once regions are resolved
         debug!("RegionConstraintCollector: add_constraint({:?})", constraint);
 
-        let index = self.storage.data.constraints.len();
-        self.storage.data.constraints.push((constraint, origin));
+        let index = self.storage.legacy_data.constraints.len();
+        self.storage.legacy_data.constraints.push((constraint, origin));
         self.undo_log.push(AddConstraint(index));
     }
 
@@ -410,8 +671,8 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
             return;
         }
 
-        let index = self.storage.data.verifys.len();
-        self.storage.data.verifys.push(verify);
+        let index = self.storage.legacy_data.verifys.len();
+        self.storage.legacy_data.verifys.push(verify);
         self.undo_log.push(AddVerify(index));
     }
 
@@ -420,41 +681,85 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         origin: SubregionOrigin<'tcx>,
         a: Region<'tcx>,
         b: Region<'tcx>,
+        visible_for_leak_check: ty::VisibleForLeakCheck,
     ) {
         if a != b {
-            // Eventually, it would be nice to add direct support for
-            // equating regions.
-            self.make_subregion(origin.clone(), a, b);
-            self.make_subregion(origin, b, a);
-
-            match (a.kind(), b.kind()) {
-                (ty::ReVar(a), ty::ReVar(b)) => {
-                    debug!("make_eqregion: unifying {:?} with {:?}", a, b);
-                    if self.unification_table_mut().unify_var_var(a, b).is_ok() {
+            // FIXME: We could only emit constraints if `unify_var_{var, value}` fails when
+            // equating region vars.
+            match (a.kind(), b.kind(), a, b) {
+                (ReBound(..), _, _, _) | (_, ReBound(..), _, _) => {
+                    span_bug!(origin.span(), "cannot relate bound region: {:?} == {:?}", a, b);
+                }
+                (ReVar(a_vid), ReVar(b_vid), _, _) => {
+                    self.add_constraint(
+                        Constraint {
+                            kind: ConstraintKind::VarEqVar,
+                            sub: a,
+                            sup: b,
+                            visible_for_leak_check,
+                        },
+                        origin,
+                    );
+                    debug!("make_eqregion: unifying {:?} with {:?}", a_vid, b_vid);
+                    if self.unification_table_mut().unify_var_var(a_vid, b_vid).is_ok() {
                         self.storage.any_unifications = true;
                     }
                 }
-                (ty::ReVar(vid), _) => {
-                    debug!("make_eqregion: unifying {:?} with {:?}", vid, b);
+                (ReVar(vid), _, var, reg) | (_, ReVar(vid), reg, var) => {
+                    if reg.is_static() {
+                        // all regions are subregions of static, so don't go bidirectional here
+                        self.add_constraint(
+                            Constraint {
+                                kind: ConstraintKind::RegSubVar,
+                                sub: reg,
+                                sup: var,
+                                visible_for_leak_check,
+                            },
+                            origin,
+                        );
+                    } else {
+                        self.add_constraint(
+                            Constraint {
+                                kind: ConstraintKind::VarEqReg,
+                                sub: var,
+                                sup: reg,
+                                visible_for_leak_check,
+                            },
+                            origin,
+                        );
+                    }
+                    debug!("make_eqregion: unifying {:?} with {:?}", vid, reg);
                     if self
                         .unification_table_mut()
-                        .unify_var_value(vid, RegionVariableValue::Known { value: b })
+                        .unify_var_value(vid, RegionVariableValue::Known { value: reg })
                         .is_ok()
                     {
                         self.storage.any_unifications = true;
                     };
                 }
-                (_, ty::ReVar(vid)) => {
-                    debug!("make_eqregion: unifying {:?} with {:?}", a, vid);
-                    if self
-                        .unification_table_mut()
-                        .unify_var_value(vid, RegionVariableValue::Known { value: a })
-                        .is_ok()
-                    {
-                        self.storage.any_unifications = true;
-                    };
+                (ReStatic, _, st, reg) | (_, ReStatic, reg, st) => {
+                    // all regions are subregions of static, so don't go bidirectional here
+                    self.add_constraint(
+                        Constraint {
+                            kind: ConstraintKind::RegSubReg,
+                            sub: st,
+                            sup: reg,
+                            visible_for_leak_check,
+                        },
+                        origin,
+                    );
                 }
-                (_, _) => {}
+                _ => {
+                    self.add_constraint(
+                        Constraint {
+                            kind: ConstraintKind::RegEqReg,
+                            sub: a,
+                            sup: b,
+                            visible_for_leak_check,
+                        },
+                        origin,
+                    );
+                }
             }
         }
     }
@@ -465,6 +770,7 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         origin: SubregionOrigin<'tcx>,
         sub: Region<'tcx>,
         sup: Region<'tcx>,
+        visible_for_leak_check: ty::VisibleForLeakCheck,
     ) {
         // cannot add constraints once regions are resolved
         debug!("origin = {:#?}", origin);
@@ -479,19 +785,33 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
             (ReVar(sub_id), ReVar(sup_id)) => {
                 if sub_id != sup_id {
                     self.add_constraint(
-                        Constraint { kind: ConstraintKind::VarSubVar, sub, sup },
+                        Constraint {
+                            kind: ConstraintKind::VarSubVar,
+                            sub,
+                            sup,
+                            visible_for_leak_check,
+                        },
                         origin,
                     );
                 }
             }
-            (_, ReVar(_)) => self
-                .add_constraint(Constraint { kind: ConstraintKind::RegSubVar, sub, sup }, origin),
-            (ReVar(_), _) => self
-                .add_constraint(Constraint { kind: ConstraintKind::VarSubReg, sub, sup }, origin),
+            (_, ReVar(_)) => self.add_constraint(
+                Constraint { kind: ConstraintKind::RegSubVar, sub, sup, visible_for_leak_check },
+                origin,
+            ),
+            (ReVar(_), _) => self.add_constraint(
+                Constraint { kind: ConstraintKind::VarSubReg, sub, sup, visible_for_leak_check },
+                origin,
+            ),
             _ => {
                 if sub != sup {
                     self.add_constraint(
-                        Constraint { kind: ConstraintKind::RegSubReg, sub, sup },
+                        Constraint {
+                            kind: ConstraintKind::RegSubReg,
+                            sub,
+                            sup,
+                            visible_for_leak_check,
+                        },
                         origin,
                     )
                 }
@@ -549,7 +869,7 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
 
     /// Resolves a region var to its value in the unification table, if it exists.
     /// Otherwise, it is resolved to the root `ReVar` in the table.
-    pub fn opportunistic_resolve_var(
+    pub fn shallow_resolve_region_var(
         &mut self,
         tcx: TyCtxt<'tcx>,
         vid: ty::RegionVid,
@@ -562,7 +882,7 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         }
     }
 
-    pub fn probe_value(
+    pub fn try_resolve_region_var(
         &mut self,
         vid: ty::RegionVid,
     ) -> Result<ty::Region<'tcx>, ty::UniverseIndex> {
@@ -600,8 +920,12 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
         let new_r = ty::Region::new_var(tcx, c);
         for old_r in [a, b] {
             match t {
-                Glb => self.make_subregion(origin.clone(), new_r, old_r),
-                Lub => self.make_subregion(origin.clone(), old_r, new_r),
+                Glb => {
+                    self.make_subregion(origin.clone(), new_r, old_r, ty::VisibleForLeakCheck::Yes)
+                }
+                Lub => {
+                    self.make_subregion(origin.clone(), old_r, new_r, ty::VisibleForLeakCheck::Yes)
+                }
             }
         }
         debug!("combine_vars() c={:?}", c);
@@ -616,7 +940,7 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
             | ty::ReEarlyParam(..)
             | ty::ReError(_) => ty::UniverseIndex::ROOT,
             ty::RePlaceholder(placeholder) => placeholder.universe,
-            ty::ReVar(vid) => match self.probe_value(vid) {
+            ty::ReVar(vid) => match self.try_resolve_region_var(vid) {
                 Ok(value) => self.universe(value),
                 Err(universe) => universe,
             },
@@ -640,7 +964,7 @@ impl<'tcx> RegionConstraintCollector<'_, 'tcx> {
     pub fn region_constraints_added_in_snapshot(&self, mark: &Snapshot<'tcx>) -> bool {
         self.undo_log
             .region_constraints_in_snapshot(mark)
-            .any(|&elt| matches!(elt, AddConstraint(_)))
+            .any(|elt| matches!(elt, &AddConstraint(_)))
     }
 
     #[inline]
@@ -680,7 +1004,7 @@ impl<'tcx> GenericKind<'tcx> {
         match *self {
             GenericKind::Param(ref p) => p.to_ty(tcx),
             GenericKind::Placeholder(ref p) => Ty::new_placeholder(tcx, *p),
-            GenericKind::Alias(ref p) => p.to_ty(tcx),
+            GenericKind::Alias(ref p) => p.to_ty(tcx, ty::IsRigid::yes_if_next_solver(tcx)),
         }
     }
 }
@@ -734,18 +1058,25 @@ impl<'tcx> Rollback<UndoLog<'tcx>> for RegionConstraintStorage<'tcx> {
                 assert_eq!(self.var_infos.len(), vid.index());
             }
             AddConstraint(index) => {
-                self.data.constraints.pop().unwrap();
-                assert_eq!(self.data.constraints.len(), index);
+                self.legacy_data.constraints.pop().unwrap();
+                assert_eq!(self.legacy_data.constraints.len(), index);
             }
             AddVerify(index) => {
-                self.data.verifys.pop();
-                assert_eq!(self.data.verifys.len(), index);
+                self.legacy_data.verifys.pop();
+                assert_eq!(self.legacy_data.verifys.len(), index);
             }
             AddCombination(Glb, ref regions) => {
                 self.glbs.remove(regions);
             }
             AddCombination(Lub, ref regions) => {
                 self.lubs.remove(regions);
+            }
+            OverwriteSolverRegionConstraint { old_constraint } => {
+                self.solver_data.overwrite(*old_constraint);
+            }
+            AddSolverLeafRegionConstraint(index) => {
+                self.solver_data.pop_leaf_constraint();
+                assert_eq!(self.solver_data.leafs_len(), index);
             }
         }
     }

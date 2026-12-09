@@ -147,6 +147,7 @@ pub fn discriminant<T>(t: T) {
 pub fn f_copy_nonoverlapping() {
     // CHECK-LABEL: fn f_copy_nonoverlapping(
     // CHECK: copy_nonoverlapping({{.*}});
+    // CHECK-NEXT: {{_[0-9]+}} = const ();
 
     let src = ();
     let mut dst = ();
@@ -159,6 +160,7 @@ pub fn f_copy_nonoverlapping() {
 pub fn assume() {
     // CHECK-LABEL: fn assume(
     // CHECK: assume({{.*}});
+    // CHECK-NEXT: {{_[0-9]+}} = const ();
 
     unsafe {
         std::intrinsics::assume(true);
@@ -195,17 +197,6 @@ pub fn read_via_copy_uninhabited(r: &Never) -> Never {
     // CHECK: unreachable;
 
     unsafe { core::intrinsics::read_via_copy(r) }
-}
-
-// EMIT_MIR lower_intrinsics.write_via_move_string.LowerIntrinsics.diff
-pub fn write_via_move_string(r: &mut String, v: String) {
-    // CHECK-LABEL: fn write_via_move_string(
-    // CHECK: [[ptr:_.*]] = &raw mut (*_1);
-    // CHECK: [[tmp:_.*]] = move _2;
-    // CHECK: (*[[ptr]]) = move [[tmp]];
-    // CHECK: return;
-
-    unsafe { core::intrinsics::write_via_move(r, v) }
 }
 
 pub enum Never {}

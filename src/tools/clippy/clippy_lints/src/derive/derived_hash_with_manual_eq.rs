@@ -15,7 +15,7 @@ pub(super) fn check<'tcx>(
     adt_hir_id: HirId,
     hash_is_automatically_derived: bool,
 ) {
-    if let Some(peq_trait_def_id) = cx.tcx.lang_items().eq_trait()
+    if let Some(peq_trait_def_id) = cx.tcx.lang_items().partial_eq_trait()
         && let Some(def_id) = trait_ref.trait_def_id()
         && cx.tcx.is_diagnostic_item(sym::Hash, def_id)
     {
@@ -31,7 +31,7 @@ pub(super) fn check<'tcx>(
 
             // Only care about `impl PartialEq<Foo> for Foo`
             // For `impl PartialEq<B> for A, input_types is [A, B]
-            if trait_ref.instantiate_identity().args.type_at(1) == ty {
+            if trait_ref.instantiate_identity().skip_norm_wip().args.type_at(1) == ty {
                 span_lint_hir_and_then(
                     cx,
                     DERIVED_HASH_WITH_MANUAL_EQ,

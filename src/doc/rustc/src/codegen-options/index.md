@@ -3,10 +3,6 @@
 All of these options are passed to `rustc` via the `-C` flag, short for "codegen." You can see
 a version of this list for your exact compiler by running `rustc -C help`.
 
-## ar
-
-This option is deprecated and does nothing.
-
 ## code-model
 
 This option lets you choose which code model to use. \
@@ -16,7 +12,7 @@ may be able to use more compact addressing modes.
 
 The specific ranges depend on target architectures and addressing modes available to them. \
 For x86 more detailed description of its code models can be found in
-[System V Application Binary Interface](https://github.com/hjl-tools/x86-psABI/wiki/x86-64-psABI-1.0.pdf)
+[System V Application Binary Interface](https://gitlab.com/x86-psABIs/x86-64-ABI/-/jobs/artifacts/master/raw/x86-64-ABI/abi.pdf?job=build)
 specification.
 
 Supported values for this option are:
@@ -156,6 +152,14 @@ at start-up, because the combination is invalid.
 > reason for that is that it's how it was for rustc 1.44 and prior. In 1.45 this
 > option was added to turn off what had always been the default.
 
+## embed-metadata
+
+This option instructs `rustc` to include the full metadata in `rlib` and `dylib`
+crate types. The default value is `yes` (enabled). If disabled (`no`), only stub
+metadata will be stored in these files, to reduce their size on disk. When using
+`-Cembed-metadata=no`, you will probably want to use `--emit=metadata` to produce
+the full metadata into a separate `.rmeta` file.
+
 ## extra-filename
 
 This option allows you to put extra data in each output filename. It takes a
@@ -173,6 +177,12 @@ values:
 
 The default behaviour, if frame pointers are not force-enabled, depends on the
 target.
+
+#### Implementation notes
+
+On s390x targets, frame pointers cannot be used to walk the stack. Instead of enabling frame
+pointers, this flag enables the `backchain`, which stores a pointer to the caller's frame in each
+function's frame.
 
 ## force-unwind-tables
 
@@ -193,12 +203,6 @@ crate, improving re-compile times. This takes a path to a directory where
 incremental files will be stored.
 
 Using incremental compilation inhibits certain optimizations (for example by increasing the amount of codegen units) and is therefore not recommended for release builds.
-
-## inline-threshold
-
-This option is deprecated and does nothing.
-
-Consider using `-Cllvm-args=--inline-threshold=...`.
 
 ## instrument-coverage
 
@@ -270,19 +274,21 @@ It is also possible to enable or disable specific self-contained components in a
 You can pass a comma-separated list of self-contained components, individually enabled
 (`+component`) or disabled (`-component`).
 
-Currently, only the `linker` granular option is stabilized, and only on the `x86_64-unknown-linux-gnu` target:
+Currently, only the `linker` granular option is stabilized, and only on the `x86_64-unknown-linux-gnu` and
+`loongarch64-unknown-linux-gnu` targets:
 - `linker`: toggle the usage of self-contained linker binaries (linker, dlltool, and their necessary libraries)
 
-Note that only the `-linker` opt-out is stable on the `x86_64-unknown-linux-gnu` target: `+linker` is
-already the default on this target.
+Note that only the `-linker` opt-out is stable on the `x86_64-unknown-linux-gnu` and `loongarch64-unknown-linux-gnu`
+targets: `+linker` is already the default on these targets.
 
 #### Implementation notes
 
-On the `x86_64-unknown-linux-gnu` target, when using the default linker flavor (using `cc` as the
-linker driver) and linker features (to try using `lld`), `rustc` will try to use the self-contained
-linker by passing a `-B /path/to/sysroot/` link argument to the driver to find `rust-lld` in the
-sysroot. For backwards-compatibility, and to limit name and `PATH` collisions, this is done using a
-shim executable (the `lld-wrapper` tool) that forwards execution to the `rust-lld` executable itself.
+On the `x86_64-unknown-linux-gnu` and `loongarch64-unknown-linux-gnu` targets, when using the default
+linker flavor (using `cc` as the linker driver) and linker features (to try using `lld`), `rustc` will
+try to use the self-contained linker by passing a `-B /path/to/sysroot/` link argument to the driver to
+find `rust-lld` in the sysroot. For backwards-compatibility, and to limit name and `PATH` collisions,
+this is done using a shim executable (the `lld-wrapper` tool) that forwards execution to the `rust-lld`
+executable itself.
 
 ## linker
 
@@ -306,7 +312,7 @@ linker feature we'd want to use.
 The flag accepts a comma-separated list of features, individually enabled (`+feature`) or disabled
 (`-feature`).
 
-Currently only one is stable, and only on the `x86_64-unknown-linux-gnu` target:
+Currently only one is stable, and only on the `x86_64-unknown-linux-gnu` and `loongarch64-unknown-linux-gnu` targets:
 - `lld`: to toggle trying to use the lld linker, either the system-installed binary, or the self-contained
   `rust-lld` linker (via the [`-Clink-self-contained=+linker`](#link-self-contained) flag).
 
@@ -314,16 +320,16 @@ For example, use:
 - `-Clinker-features=+lld` to opt into using the `lld` linker, when possible (see the Implementation notes below)
 - `-Clinker-features=-lld` to opt out instead, for targets where it is configured as the default linker
 
-Note that only the `-lld` opt-out is stable on the `x86_64-unknown-linux-gnu` target: `+lld` is
-already the default on this target.
+Note that only the `-lld` opt-out is stable on the `x86_64-unknown-linux-gnu` and `loongarch64-unknown-linux-gnu` targets: `+lld` is
+already the default on these targets.
 
 #### Implementation notes
 
-On the `x86_64-unknown-linux-gnu` target, when using the default linker flavor (using `cc` as the
-linker driver), `rustc` will try to use lld by passing a `-fuse-ld=lld` link argument to the driver.
-`rustc` will also try to detect if that _causes_ an error during linking (for example, if GCC is too
-old to understand the flag, and returns an error) and will then retry linking without this argument,
-as a fallback.
+On the `x86_64-unknown-linux-gnu` and `loongarch64-unknown-linux-gnu` targets, when using the default
+linker flavor (using `cc` as the linker driver), `rustc` will try to use lld by passing a `-fuse-ld=lld`
+link argument to the driver. `rustc` will also try to detect if that _causes_ an error during linking
+(for example, if GCC is too old to understand the flag, and returns an error) and will then retry linking
+without this argument, as a fallback.
 
 If the user _also_ passes a `-Clink-arg=-fuse-ld=$value`, both will be given to the linker
 driver but the user's will be passed last, and would generally have priority over `rustc`'s.
@@ -443,10 +449,6 @@ of the following values:
 
 The default behaviour, if the flag is not specified, depends on the target.
 
-## no-stack-check
-
-This option is deprecated and does nothing.
-
 ## no-vectorize-loops
 
 This flag disables [loop
@@ -538,6 +540,15 @@ profiling data for use with profile-guided optimization (PGO). The flag takes
 an optional argument which is the path to a directory into which the
 instrumented binary will emit the collected data. See the chapter on
 [profile-guided optimization] for more information.
+
+## profile-sample-use
+
+This flag specifies the profiling data file to be used for sample-based
+profile-guided optimization (SPGO). The flag takes a mandatory argument which
+is the path to a valid `.prof` file. See the chapter on
+[profile-guided optimization] for more information.
+The `-Zdebuginfo-for-profiling` can be used to improve the quality of the
+profiling data.
 
 ## profile-use
 
@@ -654,16 +665,6 @@ deleted once compilation finishes. It takes one of the following values:
 
 * `y`, `yes`, `on`, `true` or no value: save temporary files.
 * `n`, `no`, `off` or `false`: delete temporary files (the default).
-
-## soft-float
-
-This option controls whether `rustc` generates code that emulates floating
-point instructions in software. It takes one of the following values:
-
-* `y`, `yes`, `on`, `true` or no value: use soft floats.
-* `n`, `no`, `off` or `false`: use hardware floats (the default).
-
-This flag only works on `*eabihf` targets and **is unsound and deprecated**.
 
 ## split-debuginfo
 

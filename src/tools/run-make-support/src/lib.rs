@@ -16,12 +16,14 @@ pub mod diff;
 pub mod env;
 pub mod external_deps;
 pub mod linker;
+pub mod obj;
+pub mod parallel;
 pub mod path_helpers;
 pub mod run;
 pub mod scoped_run;
 pub mod string;
-pub mod symbols;
 pub mod targets;
+pub mod wasm;
 
 // Internally we call our fs-related support module as `fs`, but re-export its content as `rfs`
 // to tests to avoid colliding with commonly used `use std::fs;`.
@@ -33,10 +35,29 @@ pub mod rfs {
     pub use crate::fs::*;
 }
 
+/// Older version of the [`obj`] module. Prefer importing from there instead.
+pub mod symbols {
+    pub use crate::obj::{
+        ContainsAllSymbolSubstringsOutcome, ContainsAllSymbolsOutcome,
+        exported_dynamic_symbol_names, object_contains_all_symbol_substring,
+        object_contains_all_symbols, object_contains_any_symbol,
+        object_contains_any_symbol_substring,
+    };
+}
+
 // Re-exports of third-party library crates.
-pub use {
-    bstr, gimli, libc, object, regex, rustdoc_json_types, serde_json, similar, tempfile, wasmparser,
-};
+pub use bstr;
+pub use gimli;
+pub use libc;
+pub use object;
+pub use regex;
+pub use rustdoc_json_types;
+pub use serde_json;
+pub use similar;
+pub use tempfile;
+pub use wasmparser;
+#[cfg(windows)]
+pub use windows;
 
 // Helpers for building names of output artifacts that are potentially target-specific.
 pub use crate::artifact_names::{
@@ -47,6 +68,7 @@ pub use crate::assertion_helpers::{
     assert_contains, assert_contains_regex, assert_count_is, assert_dirs_are_equal, assert_equals,
     assert_not_contains, assert_not_contains_regex,
 };
+pub use crate::command::CompletedProcess;
 // `diff` is implemented in terms of the [similar] library.
 //
 // [similar]: https://github.com/mitsuhiko/similar
@@ -71,15 +93,18 @@ pub use crate::external_deps::llvm::{
     llvm_readobj,
 };
 pub use crate::external_deps::python::python_command;
-pub use crate::external_deps::rustc::{self, Rustc, bare_rustc, rustc, rustc_path};
+pub use crate::external_deps::rustc::{
+    self, Rustc, bare_rustc, rustc, rustc_minicore, rustc_path, stable_bare_rustc,
+};
 pub use crate::external_deps::rustdoc::{Rustdoc, bare_rustdoc, rustdoc};
 // Path-related helpers.
 pub use crate::path_helpers::{
     build_root, cwd, filename_contains, filename_not_in_denylist, has_extension, has_prefix,
-    has_suffix, not_contains, path, shallow_find_directories, shallow_find_files, source_root,
+    has_suffix, not_contains, path, recursive_find_files, shallow_find_directories,
+    shallow_find_files, source_root,
 };
 // Convenience helpers for running binaries and other commands.
-pub use crate::run::{cmd, run, run_fail, run_with_args};
+pub use crate::run::{cmd, run, run_fail, run_fail_with_args, run_with_args};
 // Helpers for scoped test execution where certain properties are attempted to be maintained.
 pub use crate::scoped_run::{run_in_tmpdir, test_while_readonly};
 pub use crate::string::{

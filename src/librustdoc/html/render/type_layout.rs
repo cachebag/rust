@@ -3,9 +3,9 @@ use std::fmt;
 use askama::Template;
 use rustc_abi::{Primitive, TagEncoding, Variants};
 use rustc_hir::def_id::DefId;
-use rustc_middle::span_bug;
+use rustc_middle::ty;
 use rustc_middle::ty::layout::LayoutError;
-use rustc_middle::ty::{self};
+use rustc_span::span_bug;
 use rustc_span::symbol::Symbol;
 
 use crate::html::render::Context;
@@ -27,13 +27,13 @@ struct TypeLayoutSize {
 
 pub(crate) fn document_type_layout(cx: &Context<'_>, ty_def_id: DefId) -> impl fmt::Display {
     fmt::from_fn(move |f| {
-        if !cx.shared.show_type_layout {
+        if !cx.show_type_layout {
             return Ok(());
         }
 
-        let tcx = cx.tcx();
-        let typing_env = ty::TypingEnv::post_analysis(tcx, ty_def_id);
-        let ty = tcx.type_of(ty_def_id).instantiate_identity();
+        let tcx = cx.tcx;
+        let typing_env = ty::TypingEnv::post_analysis_no_rigid_aliases(tcx, ty_def_id);
+        let ty = tcx.type_of(ty_def_id).instantiate_identity().skip_norm_wip();
         let type_layout = tcx.layout_of(typing_env.as_query_input(ty));
 
         let variants = if let Ok(type_layout) = type_layout
@@ -45,6 +45,8 @@ pub(crate) fn document_type_layout(cx: &Context<'_>, ty_def_id: DefId) -> impl f
                 0
             } else if let Primitive::Int(i, _) = tag.primitive() {
                 i.size().bytes()
+            } else if let Primitive::Bool = tag.primitive() {
+                1
             } else {
                 span_bug!(tcx.def_span(ty_def_id), "tag is neither niche nor int")
             };
@@ -55,7 +57,7 @@ pub(crate) fn document_type_layout(cx: &Context<'_>, ty_def_id: DefId) -> impl f
                         span_bug!(tcx.def_span(ty_def_id), "not an adt")
                     };
                     let name = adt.variant(variant_idx).name;
-                    let is_unsized = variant_layout.is_unsized();
+                    let is_unsized = variant_layout.backend_repr.is_unsized();
                     let is_uninhabited = variant_layout.is_uninhabited();
                     let size = variant_layout.size.bytes() - tag_size;
                     let type_layout_size = TypeLayoutSize { is_unsized, is_uninhabited, size };

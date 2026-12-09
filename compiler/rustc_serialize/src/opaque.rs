@@ -29,6 +29,9 @@ const BUF_SIZE: usize = 64 * 1024;
 /// `Vec`. `FileEncoder` is better because its memory use is determined by the
 /// size of the buffer, rather than the full length of the encoded data, and
 /// because it doesn't need to reallocate memory along the way.
+///
+/// The `'a` lifetime is the borrow of the optional flush strategy (see
+/// `flush_strategy`); it is unused (`'static`) for encoders created without one.
 pub struct FileEncoder {
     // The input buffer. For adequate performance, we need to be able to write
     // directly to the unwritten region of the buffer, without calling copy_from_slice.
@@ -43,6 +46,7 @@ pub struct FileEncoder {
     // comment on `trait Encoder`.
     res: Result<(), io::Error>,
     path: PathBuf,
+    flush_strategy: Option<Box<dyn FnMut(&[u8]) + Send>>,
     #[cfg(debug_assertions)]
     finished: bool,
 }
@@ -62,9 +66,19 @@ impl FileEncoder {
             flushed: 0,
             file,
             res: Ok(()),
+            flush_strategy: None,
             #[cfg(debug_assertions)]
             finished: false,
         })
+    }
+
+    pub fn with_flush_strategy<P: AsRef<Path>>(
+        path: P,
+        strategy: Box<dyn FnMut(&[u8]) + Send>,
+    ) -> io::Result<Self> {
+        let mut encoder = Self::new(path)?;
+        encoder.flush_strategy = Some(strategy);
+        Ok(encoder)
     }
 
     #[inline]
@@ -86,6 +100,9 @@ impl FileEncoder {
             self.res = self.file.write_all(&self.buf[..self.buffered]);
         }
         self.flushed += self.buffered;
+        if let Some(f) = &mut self.flush_strategy {
+            f(&self.buf[..self.buffered]);
+        }
         self.buffered = 0;
     }
 
@@ -115,6 +132,9 @@ impl FileEncoder {
         } else {
             if self.res.is_ok() {
                 self.res = self.file.write_all(buf);
+                if let Some(f) = &mut self.flush_strategy {
+                    f(buf);
+                }
             }
             self.flushed += buf.len();
         }

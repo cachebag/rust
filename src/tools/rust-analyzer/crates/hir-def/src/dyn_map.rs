@@ -27,14 +27,15 @@
 pub mod keys {
     use std::marker::PhantomData;
 
+    use either::Either;
     use hir_expand::{MacroCallId, attrs::AttrId};
     use rustc_hash::FxHashMap;
     use syntax::{AstNode, AstPtr, ast};
 
     use crate::{
-        BlockId, ConstId, EnumId, EnumVariantId, ExternBlockId, ExternCrateId, FieldId, FunctionId,
-        ImplId, LifetimeParamId, Macro2Id, MacroRulesId, ProcMacroId, StaticId, StructId, TraitId,
-        TypeAliasId, TypeOrConstParamId, UnionId, UseId,
+        BlockId, BuiltinDeriveImplId, ConstId, ConstParamId, EnumId, EnumVariantId, ExternBlockId,
+        ExternCrateId, FieldId, FunctionId, ImplId, LifetimeParamId, Macro2Id, MacroRulesId,
+        ProcMacroId, StaticId, StructId, TraitId, TypeAliasId, TypeParamId, UnionId, UseId,
         dyn_map::{DynMap, Policy},
     };
 
@@ -57,8 +58,8 @@ pub mod keys {
     pub const ENUM_VARIANT: Key<ast::Variant, EnumVariantId> = Key::new();
     pub const TUPLE_FIELD: Key<ast::TupleField, FieldId> = Key::new();
     pub const RECORD_FIELD: Key<ast::RecordField, FieldId> = Key::new();
-    pub const TYPE_PARAM: Key<ast::TypeParam, TypeOrConstParamId> = Key::new();
-    pub const CONST_PARAM: Key<ast::ConstParam, TypeOrConstParamId> = Key::new();
+    pub const TYPE_PARAM: Key<ast::TypeParam, TypeParamId> = Key::new();
+    pub const CONST_PARAM: Key<ast::ConstParam, ConstParamId> = Key::new();
     pub const LIFETIME_PARAM: Key<ast::LifetimeParam, LifetimeParamId> = Key::new();
 
     pub const MACRO_RULES: Key<ast::MacroRules, MacroRulesId> = Key::new();
@@ -67,11 +68,12 @@ pub mod keys {
     pub const MACRO_CALL: Key<ast::MacroCall, MacroCallId> = Key::new();
     pub const ATTR_MACRO_CALL: Key<ast::Item, MacroCallId> = Key::new();
     pub const DERIVE_MACRO_CALL: Key<
-        ast::Attr,
+        ast::Meta,
         (
             AttrId,
             /* derive() */ MacroCallId,
-            /* actual derive macros */ Box<[Option<MacroCallId>]>,
+            /* actual derive macros */
+            Box<[Option<Either<MacroCallId, BuiltinDeriveImplId>>]>,
         ),
     > = Key::new();
 
@@ -117,10 +119,6 @@ pub struct Key<K, V, P = (K, V)> {
 }
 
 impl<K, V, P> Key<K, V, P> {
-    #[allow(
-        clippy::new_without_default,
-        reason = "this a const fn, so it can't be default yet. See <https://github.com/rust-lang/rust/issues/63065>"
-    )]
     pub(crate) const fn new() -> Key<K, V, P> {
         Key { _phantom: PhantomData }
     }

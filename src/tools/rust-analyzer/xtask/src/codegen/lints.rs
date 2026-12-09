@@ -1,9 +1,8 @@
 //! Generates descriptor structures for unstable features from the unstable book
 //! and lints from rustc, rustdoc, and clippy.
-#![allow(clippy::disallowed_types)]
 
 use std::{
-    collections::{HashMap, hash_map},
+    collections::{HashMap, HashSet, hash_map},
     fs,
     path::Path,
     str::FromStr,
@@ -14,7 +13,7 @@ use stdx::format_to;
 use xshell::{Shell, cmd};
 
 use crate::{
-    codegen::{add_preamble, ensure_file_contents, reformat},
+    codegen::{add_preamble, clone_rust, ensure_file_contents, reformat},
     project_root,
     util::list_files,
 };
@@ -24,23 +23,7 @@ const DESTINATION: &str = "crates/ide-db/src/generated/lints.rs";
 /// This clones rustc repo, and so is not worth to keep up-to-date on a constant basis.
 pub(crate) fn generate(check: bool) {
     let sh = &Shell::new().unwrap();
-
-    let rust_repo = project_root().join("./target/rust");
-    if rust_repo.exists() {
-        cmd!(sh, "git -C {rust_repo} pull --rebase").run().unwrap();
-    } else {
-        cmd!(sh, "git clone --depth=1 https://github.com/rust-lang/rust {rust_repo}")
-            .run()
-            .unwrap();
-    }
-    // need submodules for Cargo to parse the workspace correctly
-    cmd!(
-        sh,
-        "git -C {rust_repo} submodule update --init --recursive --depth=1 --
-         compiler library src/tools src/doc/book"
-    )
-    .run()
-    .unwrap();
+    let rust_repo = clone_rust(sh);
 
     let mut contents = String::from(
         r"
@@ -69,11 +52,12 @@ pub struct LintGroup {
     contents.push('\n');
 
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
     let unstable_book = project_root().join("./target/unstable-book-gen");
     cmd!(
         sh,
         "{cargo} run --manifest-path {rust_repo}/src/tools/unstable-book-gen/Cargo.toml --
-         {rust_repo}/library {rust_repo}/compiler {rust_repo}/src {unstable_book}"
+         {rust_repo}/library {rust_repo}/compiler {rust_repo}/src {rustc} {unstable_book}"
     )
     .run()
     .unwrap();
@@ -83,7 +67,7 @@ pub struct LintGroup {
     let lints_json = project_root().join("./target/clippy_lints.json");
     cmd!(
         sh,
-        "curl https://rust-lang.github.io/rust-clippy/stable/lints.json --output {lints_json}"
+        "curl -f https://raw.githubusercontent.com/rust-lang/rust-clippy/21fd71e3fe6eb063cfb619ecc37b1023f5283894/beta/lints.json --output {lints_json}"
     )
     .run()
     .unwrap();
@@ -348,10 +332,12 @@ fn generate_lint_descriptor(sh: &Shell, buf: &mut String) {
     buf.push_str(r#"pub const DEFAULT_LINTS: &[Lint] = &["#);
     buf.push('\n');
 
+    let mut known_lints: HashSet<&String> = HashSet::with_capacity(lints.len() + lint_groups.len());
     for (name, lint) in &lints {
         push_lint_completion(buf, name, lint);
+        known_lints.insert(name);
     }
-    for (name, (group, _)) in &lint_groups {
+    for (name, (group, _)) in lint_groups.iter().filter(|(name, _)| !known_lints.contains(name)) {
         push_lint_completion(buf, name, group);
     }
     buf.push_str("];\n\n");
@@ -372,10 +358,15 @@ fn generate_lint_descriptor(sh: &Shell, buf: &mut String) {
     buf.push_str(r#"pub const RUSTDOC_LINTS: &[Lint] = &["#);
     buf.push('\n');
 
+    let mut known_rustdoc_lints: HashSet<&String> =
+        HashSet::with_capacity(lints_rustdoc.len() + lint_groups_rustdoc.len());
     for (name, lint) in &lints_rustdoc {
         push_lint_completion(buf, name, lint);
+        known_rustdoc_lints.insert(name);
     }
-    for (name, (group, _)) in &lint_groups_rustdoc {
+    for (name, (group, _)) in
+        lint_groups_rustdoc.iter().filter(|(name, _)| !known_rustdoc_lints.contains(name))
+    {
         push_lint_completion(buf, name, group);
     }
     buf.push_str("];\n\n");

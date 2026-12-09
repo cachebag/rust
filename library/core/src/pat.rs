@@ -7,13 +7,11 @@ use crate::ops::{CoerceUnsized, DispatchFromDyn};
 /// ```ignore (cannot test this from within core yet)
 /// type Positive = std::pat::pattern_type!(i32 is 1..);
 /// ```
-#[macro_export]
-#[rustc_builtin_macro(pattern_type)]
-#[unstable(feature = "pattern_type_macro", issue = "123646")]
-macro_rules! pattern_type {
-    ($($arg:tt)*) => {
-        /* compiler built-in */
-    };
+#[allow_internal_unstable(internal_syntax)]
+#[unstable(feature = "pattern_types", issue = "123646")]
+#[diagnostic::opaque]
+pub macro pattern_type($( $arg:tt )*) {
+    k#pattern_type($( $arg )*)
 }
 
 /// A trait implemented for integer types and `char`.
@@ -44,7 +42,7 @@ macro_rules! impl_range_pat {
     ($($ty:ty,)*) => {
         $(
             #[rustc_const_unstable(feature = "pattern_type_range_trait", issue = "123646")]
-            impl const RangePattern for $ty {
+            const impl RangePattern for $ty {
                 const MIN: $ty = <$ty>::MIN;
                 const MAX: $ty = <$ty>::MAX;
                 fn sub_one(self) -> Self {
@@ -64,7 +62,7 @@ impl_range_pat! {
 }
 
 #[rustc_const_unstable(feature = "pattern_type_range_trait", issue = "123646")]
-impl const RangePattern for char {
+const impl RangePattern for char {
     const MIN: Self = char::MIN;
 
     const MAX: Self = char::MAX;

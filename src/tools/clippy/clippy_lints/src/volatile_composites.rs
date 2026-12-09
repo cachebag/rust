@@ -1,11 +1,11 @@
 use clippy_utils::diagnostics::span_lint;
-use clippy_utils::res::MaybeDef;
+use clippy_utils::res::MaybeDef as _;
 use clippy_utils::sym;
+use rustc_attr_ir::LangItem;
 use rustc_hir::{Expr, ExprKind};
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_middle::ty::layout::LayoutOf;
-use rustc_middle::ty::{self, Ty, TypeVisitableExt};
-use rustc_session::declare_lint_pass;
+use rustc_lint::{LateContext, LateLintPass, declare_lint_pass};
+use rustc_middle::ty::layout::LayoutOf as _;
+use rustc_middle::ty::{self, Ty, TypeVisitableExt as _};
 
 declare_clippy_lint! {
     /// ### What it does
@@ -57,6 +57,7 @@ declare_clippy_lint! {
     nursery,
     "warn about volatile read/write applied to composite types"
 }
+
 declare_lint_pass!(VolatileComposites => [VOLATILE_COMPOSITES]);
 
 /// Zero-sized types are intrinsically safe to use volatile on since they won't
@@ -90,7 +91,7 @@ fn is_struct_repr_transparent<'tcx>(cx: &LateContext<'tcx>, ty: Ty<'tcx>) -> boo
         && let [fieldty] = adt_def
             .all_fields()
             .filter_map(|field| {
-                let fty = field.ty(cx.tcx, args);
+                let fty = field.ty(cx.tcx, args).skip_norm_wip();
                 if is_zero_sized_ty(cx, fty) { None } else { Some(fty) }
             })
             .collect::<Vec<_>>()
@@ -152,9 +153,9 @@ impl<'tcx> LateLintPass<'tcx> for VolatileComposites {
                 let self_ty = cx.typeck_results().expr_ty(self_arg);
                 match self_ty.kind() {
                     // Raw pointers
-                    ty::RawPtr(innerty, _) => report_volatile_safe(cx, expr, *innerty),
+                    ty::RawPtr(innerty, _) => report_volatile_safe(cx, expr, innerty),
                     // std::ptr::NonNull
-                    ty::Adt(_, args) if self_ty.is_diag_item(cx, sym::NonNull) => {
+                    ty::Adt(_, args) if self_ty.is_lang_item(cx.tcx, LangItem::NonNull) => {
                         report_volatile_safe(cx, expr, args.type_at(0));
                     },
                     _ => (),
@@ -171,7 +172,7 @@ impl<'tcx> LateLintPass<'tcx> for VolatileComposites {
                     )
                     && let ty::RawPtr(ptrty, _) = cx.typeck_results().expr_ty_adjusted(arg_ptr).kind()
                 {
-                    report_volatile_safe(cx, expr, *ptrty);
+                    report_volatile_safe(cx, expr, ptrty);
                 }
             },
             _ => {},

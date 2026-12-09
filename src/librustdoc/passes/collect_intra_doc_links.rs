@@ -1,6 +1,6 @@
-//! This module implements [RFC 1946]: Intra-rustdoc-links
+//! Resolves intra-doc links ([RFC 1946]).
 //!
-//! [RFC 1946]: https://github.com/rust-lang/rfcs/blob/master/text/1946-intra-rustdoc-links.md
+//! [RFC 1946]: https://rust-lang.github.io/rfcs/1946-intra-rustdoc-links.html
 
 use std::borrow::Cow;
 use std::fmt::Display;
@@ -8,50 +8,48 @@ use std::mem;
 use std::ops::Range;
 
 use rustc_ast::util::comments::may_have_doc_links;
+use rustc_attr_ir::{Attribute, AttributeKind, find_attr};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet, FxIndexMap, FxIndexSet};
 use rustc_data_structures::intern::Interned;
 use rustc_errors::{Applicability, Diag, DiagMessage};
-use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def::Namespace::*;
 use rustc_hir::def::{DefKind, MacroKinds, Namespace, PerNS};
 use rustc_hir::def_id::{CRATE_DEF_ID, DefId, LOCAL_CRATE};
-use rustc_hir::{Attribute, Mutability, Safety};
+use rustc_hir::{Mutability, Safety};
+use rustc_lint::Lint;
+use rustc_middle::ty;
 use rustc_middle::ty::{Ty, TyCtxt};
-use rustc_middle::{bug, span_bug, ty};
 use rustc_resolve::rustdoc::pulldown_cmark::LinkType;
 use rustc_resolve::rustdoc::{
-    MalformedGenerics, has_primitive_or_keyword_or_attribute_docs, prepare_to_doc_link_resolution,
-    source_span_for_markdown_range, strip_generics_from_path,
+    DocStrings, MalformedGenerics, has_primitive_or_keyword_or_attribute_docs_hir,
+    prepare_to_doc_link_resolution, source_span_for_markdown_range, strip_generics_from_path,
 };
-use rustc_session::config::CrateType;
-use rustc_session::lint::Lint;
-use rustc_span::BytePos;
+use rustc_span::def_id::ModId;
+use rustc_span::edit_distance::find_best_match_for_name;
 use rustc_span::symbol::{Ident, Symbol, sym};
+use rustc_span::{BytePos, bug, span_bug};
+use rustc_structures::CrateType;
 use smallvec::{SmallVec, smallvec};
 use tracing::{debug, info, instrument, trace};
 
 use crate::clean::utils::find_nearest_parent_module;
-use crate::clean::{self, Crate, Item, ItemId, ItemLink, PrimitiveType};
+use crate::clean::{self, Crate, Item, ItemId, ItemLink, PrimitiveType, reexport_chain};
 use crate::core::DocContext;
-use crate::html::markdown::{MarkdownLink, MarkdownLinkRange, markdown_links};
+use crate::html::markdown::{MarkdownLink, MarkdownLinkRange, MarkdownLinks, markdown_links};
 use crate::lint::{BROKEN_INTRA_DOC_LINKS, PRIVATE_INTRA_DOC_LINKS};
-use crate::passes::Pass;
 use crate::visit::DocVisitor;
 
-pub(crate) const COLLECT_INTRA_DOC_LINKS: Pass =
-    Pass { name: "collect-intra-doc-links", run: None, description: "resolves intra-doc links" };
-
-pub(crate) fn collect_intra_doc_links<'a, 'tcx>(
+pub(super) fn collect_intra_doc_links(
     krate: Crate,
-    cx: &'a mut DocContext<'tcx>,
-) -> (Crate, LinkCollector<'a, 'tcx>) {
-    let mut collector = LinkCollector {
-        cx,
-        visited_links: FxHashMap::default(),
-        ambiguous_links: FxIndexMap::default(),
-    };
+    cx: &mut DocContext<'_>,
+) -> (Crate, LinkCollection) {
+    let mut collector = LinkCollector { cx, links: LinkCollection::default() };
     collector.visit_crate(&krate);
-    (krate, collector)
+    (krate, collector.links)
+}
+
+pub(super) fn resolve_ambiguous_links(links: LinkCollection, cx: &mut DocContext<'_>) {
+    LinkCollector { cx, links }.resolve_ambiguities();
 }
 
 fn filter_assoc_items_by_name_and_namespace(
@@ -117,9 +115,9 @@ impl Res {
             DefKind::Fn | DefKind::AssocFn => return Suggestion::Function,
             // FIXME: handle macros with multiple kinds, and attribute/derive macros that aren't
             // proc macros
-            DefKind::Macro(MacroKinds::BANG) => return Suggestion::Macro,
-
+            DefKind::Macro(MacroKinds::ATTR) => "attribute",
             DefKind::Macro(MacroKinds::DERIVE) => "derive",
+            DefKind::Macro(_) => return Suggestion::Macro,
             DefKind::Struct => "struct",
             DefKind::Enum => "enum",
             DefKind::Trait => "trait",
@@ -169,7 +167,7 @@ struct UnresolvedPath<'a> {
     /// Item on which the link is resolved, used for resolving `Self`.
     item_id: DefId,
     /// The scope the link was resolved in.
-    module_id: DefId,
+    module_id: ModId,
     /// If part of the link resolved, this has the `Res`.
     ///
     /// In `[std::io::Error::x]`, `std::io::Error` would be a partial resolution.
@@ -207,7 +205,7 @@ pub(crate) enum UrlFragment {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub(crate) struct ResolutionInfo {
     item_id: DefId,
-    module_id: DefId,
+    module_id: ModId,
     dis: Option<Disambiguator>,
     path_str: Box<str>,
     extra_fragment: Option<String>,
@@ -219,6 +217,7 @@ pub(crate) struct DiagnosticInfo<'a> {
     dox: &'a str,
     ori_link: &'a str,
     link_range: MarkdownLinkRange,
+    link_kind: LinkType,
 }
 
 pub(crate) struct OwnedDiagnosticInfo {
@@ -226,6 +225,7 @@ pub(crate) struct OwnedDiagnosticInfo {
     dox: String,
     ori_link: String,
     link_range: MarkdownLinkRange,
+    link_kind: LinkType,
 }
 
 impl From<DiagnosticInfo<'_>> for OwnedDiagnosticInfo {
@@ -235,6 +235,7 @@ impl From<DiagnosticInfo<'_>> for OwnedDiagnosticInfo {
             dox: f.dox.to_string(),
             ori_link: f.ori_link.to_string(),
             link_range: f.link_range.clone(),
+            link_kind: f.link_kind,
         }
     }
 }
@@ -246,15 +247,21 @@ impl OwnedDiagnosticInfo {
             ori_link: &self.ori_link,
             dox: &self.dox,
             link_range: self.link_range.clone(),
+            link_kind: self.link_kind,
         }
     }
 }
 
-pub(crate) struct LinkCollector<'a, 'tcx> {
-    pub(crate) cx: &'a mut DocContext<'tcx>,
+struct LinkCollector<'a, 'tcx> {
+    cx: &'a mut DocContext<'tcx>,
+    links: LinkCollection,
+}
+
+#[derive(Default)]
+pub(super) struct LinkCollection {
     /// Cache the resolved links so we can avoid resolving (and emitting errors for) the same link.
     /// The link will be `None` if it could not be resolved (i.e. the error was cached).
-    pub(crate) visited_links: FxHashMap<ResolutionInfo, Option<(Res, Option<UrlFragment>)>>,
+    visited: FxHashMap<ResolutionInfo, Option<(Res, Option<UrlFragment>)>>,
     /// According to `rustc_resolve`, these links are ambiguous.
     ///
     /// However, we cannot link to an item that has been stripped from the documentation. If all
@@ -265,7 +272,7 @@ pub(crate) struct LinkCollector<'a, 'tcx> {
     /// We could get correct results by simply delaying everything. This would have fewer happy
     /// codepaths, but we want to distinguish different kinds of error conditions, and this is easy
     /// to do by resolving links as soon as possible.
-    pub(crate) ambiguous_links: FxIndexMap<(ItemId, String), Vec<AmbiguousLinks>>,
+    ambiguous: FxIndexMap<(ItemId, String), Vec<AmbiguousLinks>>,
 }
 
 pub(crate) struct AmbiguousLinks {
@@ -285,7 +292,7 @@ impl<'tcx> LinkCollector<'_, 'tcx> {
         &self,
         path_str: &'path str,
         item_id: DefId,
-        module_id: DefId,
+        module_id: ModId,
     ) -> Result<(Res, DefId), UnresolvedPath<'path>> {
         let tcx = self.cx.tcx;
         let no_res = || UnresolvedPath {
@@ -310,7 +317,7 @@ impl<'tcx> LinkCollector<'_, 'tcx> {
 
         match ty_res {
             Res::Def(DefKind::Enum | DefKind::TyAlias, did) => {
-                match tcx.type_of(did).instantiate_identity().kind() {
+                match tcx.type_of(did).instantiate_identity().skip_norm_wip().kind() {
                     ty::Adt(def, _) if def.is_enum() => {
                         if let Some(variant) =
                             def.variants().iter().find(|v| v.name == variant_name)
@@ -327,7 +334,12 @@ impl<'tcx> LinkCollector<'_, 'tcx> {
                             })
                         }
                     }
-                    _ => unreachable!(),
+                    _ => Err(UnresolvedPath {
+                        item_id,
+                        module_id,
+                        partial_res: Some(Res::Def(DefKind::TyAlias, did)),
+                        unresolved: variant_name.to_string().into(),
+                    }),
                 }
             }
             _ => Err(UnresolvedPath {
@@ -349,7 +361,7 @@ impl<'tcx> LinkCollector<'_, 'tcx> {
         path_str: &str,
         ns: Namespace,
         item_id: DefId,
-        module_id: DefId,
+        module_id: ModId,
     ) -> Option<Res> {
         if let res @ Some(..) = resolve_self_ty(self.cx.tcx, path_str, ns, item_id) {
             return res;
@@ -386,7 +398,7 @@ impl<'tcx> LinkCollector<'_, 'tcx> {
         ns: Namespace,
         disambiguator: Option<Disambiguator>,
         item_id: DefId,
-        module_id: DefId,
+        module_id: ModId,
     ) -> Result<Vec<(Res, Option<DefId>)>, UnresolvedPath<'path>> {
         let tcx = self.cx.tcx;
 
@@ -505,7 +517,9 @@ fn resolve_self_ty<'tcx>(
     };
 
     match tcx.def_kind(self_id) {
-        DefKind::Impl { .. } => ty_to_res(tcx, tcx.type_of(self_id).instantiate_identity()),
+        DefKind::Impl { .. } => {
+            ty_to_res(tcx, tcx.type_of(self_id).instantiate_identity().skip_norm_wip())
+        }
         DefKind::Use => None,
         def_kind => Some(Res::Def(def_kind, self_id)),
     }
@@ -516,7 +530,7 @@ fn resolve_self_ty<'tcx>(
 /// This is used for resolving type aliases.
 fn ty_to_res<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Res> {
     use PrimitiveType::*;
-    Some(match *ty.kind() {
+    Some(match ty.kind() {
         ty::Bool => Res::Primitive(Bool),
         ty::Char => Res::Primitive(Char),
         ty::Int(ity) => Res::Primitive(ity.into()),
@@ -533,10 +547,10 @@ fn ty_to_res<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Res> {
         ty::FnDef(..) => panic!("type alias to a function definition"),
         ty::FnPtr(..) => Res::Primitive(Fn),
         ty::Never => Res::Primitive(Never),
-        ty::Adt(ty::AdtDef(Interned(&ty::AdtDefData { did, .. }, _)), _) | ty::Foreign(did) => {
-            Res::from_def_id(tcx, did)
-        }
-        ty::Alias(..)
+        ty::Adt(ty::AdtDef(Interned(&ty::AdtDefData { did, .. }, _)), _)
+        | ty::View(ty::AdtDef(Interned(&ty::AdtDefData { did, .. }, _)), _, _)
+        | ty::Foreign(did) => Res::from_def_id(tcx, did),
+        ty::Alias(_, ..)
         | ty::Closure(..)
         | ty::CoroutineClosure(..)
         | ty::Coroutine(..)
@@ -593,7 +607,7 @@ fn resolve_associated_item<'tcx>(
     item_name: Symbol,
     ns: Namespace,
     disambiguator: Option<Disambiguator>,
-    module_id: DefId,
+    module_id: ModId,
 ) -> Vec<(Res, DefId)> {
     let item_ident = Ident::with_dummy_span(item_name);
 
@@ -602,7 +616,8 @@ fn resolve_associated_item<'tcx>(
             // Resolve the link on the type the alias points to.
             // FIXME: if the associated item is defined directly on the type alias,
             // it will show up on its documentation page, we should link there instead.
-            let Some(aliased_res) = ty_to_res(tcx, tcx.type_of(alias_did).instantiate_identity())
+            let Some(aliased_res) =
+                ty_to_res(tcx, tcx.type_of(alias_did).instantiate_identity().skip_norm_wip())
             else {
                 return vec![];
             };
@@ -653,7 +668,7 @@ fn resolve_assoc_on_primitive<'tcx>(
     prim: PrimitiveType,
     ns: Namespace,
     item_ident: Ident,
-    module_id: DefId,
+    module_id: ModId,
 ) -> Vec<(Res, DefId)> {
     let root_res = Res::Primitive(prim);
     let items = resolve_primitive_inherent_assoc_item(tcx, prim, ns, item_ident);
@@ -678,11 +693,11 @@ fn resolve_assoc_on_adt<'tcx>(
     item_ident: Ident,
     ns: Namespace,
     disambiguator: Option<Disambiguator>,
-    module_id: DefId,
+    module_id: ModId,
 ) -> Vec<(Res, DefId)> {
     debug!("looking for associated item named {item_ident} for item {adt_def_id:?}");
     let root_res = Res::from_def_id(tcx, adt_def_id);
-    let adt_ty = tcx.type_of(adt_def_id).instantiate_identity();
+    let adt_ty = tcx.type_of(adt_def_id).instantiate_identity().skip_norm_wip();
     let adt_def = adt_ty.ty_adt_def().expect("must be ADT");
     // Checks if item_name is a variant of the `SomeItem` enum
     if ns == TypeNS && adt_def.is_enum() {
@@ -723,7 +738,7 @@ fn resolve_assoc_on_simple_type<'tcx>(
     ty_def_id: DefId,
     item_ident: Ident,
     ns: Namespace,
-    module_id: DefId,
+    module_id: ModId,
 ) -> Vec<(Res, DefId)> {
     let root_res = Res::from_def_id(tcx, ty_def_id);
     // Checks if item_name belongs to `impl SomeItem`
@@ -743,7 +758,7 @@ fn resolve_assoc_on_simple_type<'tcx>(
     // Although having both would be ambiguous, use impl version for compatibility's sake.
     // To handle that properly resolve() would have to support
     // something like [`ambi_fn`](<SomeStruct as SomeTrait>::ambi_fn)
-    let ty = tcx.type_of(ty_def_id).instantiate_identity();
+    let ty = tcx.type_of(ty_def_id).instantiate_identity().skip_norm_wip();
     let trait_assoc_items = resolve_associated_trait_item(ty, module_id, item_ident, ns, tcx)
         .into_iter()
         .map(|item| (root_res, item.def_id))
@@ -769,7 +784,7 @@ fn resolve_structfield<'tcx>(adt_def: ty::AdtDef<'tcx>, item_name: Symbol) -> Op
 /// `<io::Error as error::Error>::source`.
 fn resolve_associated_trait_item<'tcx>(
     ty: Ty<'tcx>,
-    module: DefId,
+    module: ModId,
     item_ident: Ident,
     ns: Namespace,
     tcx: TyCtxt<'tcx>,
@@ -829,7 +844,7 @@ fn trait_assoc_to_impl_assoc_item<'tcx>(
 fn trait_impls_for<'tcx>(
     tcx: TyCtxt<'tcx>,
     ty: Ty<'tcx>,
-    module: DefId,
+    module: ModId,
 ) -> FxIndexSet<(DefId, DefId)> {
     let mut impls = FxIndexSet::default();
 
@@ -1053,33 +1068,95 @@ fn preprocess_link(
     }))
 }
 
-fn preprocessed_markdown_links(s: &str) -> Vec<PreprocessedMarkdownLink> {
+fn preprocessed_markdown_links(s: &str) -> MarkdownLinks<PreprocessedMarkdownLink> {
     markdown_links(s, |link| {
         preprocess_link(&link, s).map(|pp_link| PreprocessedMarkdownLink(pp_link, link))
     })
+}
+
+/// Compare lowercase labels so case differences are less likely to hide a typo,
+/// but return the original candidate to preserve its spelling in suggestions.
+fn find_best_match_for_reference_label(candidates: &[Symbol], lookup: Symbol) -> Option<Symbol> {
+    let normalize = |name: Symbol| Symbol::intern(&name.as_str().to_lowercase());
+
+    let normalized_lookup = normalize(lookup);
+    let normalized_candidates =
+        candidates.iter().map(|&candidate| normalize(candidate)).collect::<Vec<_>>();
+
+    let best = find_best_match_for_name(&normalized_candidates, normalized_lookup, None)?;
+
+    let index = normalized_candidates.iter().position(|&candidate| candidate == best)?;
+
+    Some(candidates[index])
+}
+
+/// Returns a source span for replacing a Markdown reference label.
+/// Returns `None` when the source or replacement is unsuitable for a direct edit.
+fn reference_label_suggestion_span(
+    tcx: TyCtxt<'_>,
+    diag_info: &DiagnosticInfo<'_>,
+    replacement: &str,
+) -> Option<rustc_span::Span> {
+    let MarkdownLinkRange::Destination(label_range) = &diag_info.link_range else {
+        return None;
+    };
+
+    if replacement.chars().any(|ch| matches!(ch, '[' | ']' | '\\' | '\n' | '\r')) {
+        return None;
+    }
+
+    let (label_span, _) = source_span_for_markdown_range(
+        tcx,
+        diag_info.dox,
+        label_range,
+        &diag_info.item.attrs.doc_strings,
+    )?;
+
+    let source_map = tcx.sess.source_map();
+    if label_span.in_external_macro(source_map) || source_map.is_imported(label_span) {
+        return None;
+    }
+
+    let original_label = diag_info.dox.get(label_range.clone())?;
+    let source = source_map.span_to_snippet(label_span).ok()?;
+
+    (source.as_str() == original_label).then_some(label_span)
 }
 
 impl LinkCollector<'_, '_> {
     #[instrument(level = "debug", skip_all)]
     fn resolve_links(&mut self, item: &Item) {
         let tcx = self.cx.tcx;
-        if !self.cx.document_private()
-            && let Some(def_id) = item.item_id.as_def_id()
-            && let Some(def_id) = def_id.as_local()
-            && !tcx.effective_visibilities(()).is_exported(def_id)
-            && !has_primitive_or_keyword_or_attribute_docs(&item.attrs.other_attrs)
+        let document_private = self.cx.document_private();
+        let effective_visibilities = tcx.effective_visibilities(());
+        let should_skip_link_resolution = |item_id: DefId| {
+            !document_private
+                && item_id
+                    .as_local()
+                    .is_some_and(|local_def_id| !effective_visibilities.is_exported(local_def_id))
+                && !has_primitive_or_keyword_or_attribute_docs_hir(&item.attrs.other_attrs)
+        };
+
+        if let Some(def_id) = item.item_id.as_def_id()
+            && should_skip_link_resolution(def_id)
         {
             // Skip link resolution for non-exported items.
             return;
         }
 
-        let mut insert_links = |item_id, doc: &str| {
-            let module_id = match tcx.def_kind(item_id) {
-                DefKind::Mod if item.inner_docs(tcx) => item_id,
-                _ => find_nearest_parent_module(tcx, item_id).unwrap(),
-            };
-            for md_link in preprocessed_markdown_links(&doc) {
-                let link = self.resolve_link(&doc, item, item_id, module_id, &md_link);
+        let mut try_insert_links_inner = |item_id, module_id, doc: &str| {
+            let markdown_links = preprocessed_markdown_links(doc);
+
+            for md_link in &markdown_links.links {
+                let link = self.resolve_link(
+                    doc,
+                    item,
+                    item_id,
+                    module_id,
+                    md_link,
+                    &markdown_links.reference_labels,
+                );
+
                 if let Some(link) = link {
                     self.cx
                         .cache
@@ -1091,26 +1168,58 @@ impl LinkCollector<'_, '_> {
             }
         };
 
+        let mut try_insert_links = |item_id, docs: &DocStrings| {
+            if should_skip_link_resolution(item_id) {
+                return;
+            }
+            match tcx.def_kind(item_id) {
+                DefKind::Mod => {
+                    if !docs.outer.is_empty() {
+                        try_insert_links_inner(
+                            item_id,
+                            find_nearest_parent_module(tcx, item_id).unwrap(),
+                            &docs.outer,
+                        );
+                    }
+                    if !docs.inner.is_empty() {
+                        try_insert_links_inner(item_id, ModId::new_unchecked(item_id), &docs.inner);
+                    }
+                }
+                _ => {
+                    // It's the same handling for non-module items.
+                    let module_id = find_nearest_parent_module(tcx, item_id).unwrap();
+                    try_insert_links_inner(
+                        item_id,
+                        module_id,
+                        &format!("{}{}", docs.outer, docs.inner),
+                    );
+                }
+            }
+        };
+
         // We want to resolve in the lexical scope of the documentation.
         // In the presence of re-exports, this is not the same as the module of the item.
         // Rather than merging all documentation into one, resolve it one attribute at a time
         // so we know which module it came from.
         for (item_id, doc) in prepare_to_doc_link_resolution(&item.attrs.doc_strings) {
-            if !may_have_doc_links(&doc) {
+            if !may_have_doc_links(&doc.inner) && !may_have_doc_links(&doc.outer) {
                 continue;
             }
 
-            debug!("combined_docs={doc}");
+            debug!("combined_docs=outer: {} inner: {}", doc.outer, doc.inner);
             // NOTE: if there are links that start in one crate and end in another, this will not resolve them.
             // This is a degenerate case and it's not supported by rustdoc.
             let item_id = item_id.unwrap_or_else(|| item.item_id.expect_def_id());
-            insert_links(item_id, &doc)
+            try_insert_links(item_id, &doc)
         }
 
         // Also resolve links in the note text of `#[deprecated]`.
         for attr in &item.attrs.other_attrs {
-            let Attribute::Parsed(AttributeKind::Deprecation { span: depr_span, deprecation }) =
-                attr
+            let Attribute::Parsed(AttributeKind::Deprecated {
+                span: depr_span,
+                deprecation,
+                is_inner,
+            }) = attr
             else {
                 continue;
             };
@@ -1126,20 +1235,28 @@ impl LinkCollector<'_, '_> {
             // `use` statement, we need to use the `def_id` of the `use` statement, not the
             // inlined item.
             // <https://github.com/rust-lang/rust/pull/151120>
-            let item_id = if let Some(inline_stmt_id) = item.inline_stmt_id
-                && tcx.get_all_attrs(inline_stmt_id).iter().any(|attr| {
-                    matches!(
-                        attr,
-                        Attribute::Parsed(AttributeKind::Deprecation {
-                            span: attr_span, ..
-                        }) if attr_span == depr_span,
-                    )
-                }) {
-                inline_stmt_id.to_def_id()
+            let item_id = if let Some(inline_stmt_id) = item.inline_stmt_id {
+                let target_def_id = item.item_id.expect_def_id();
+                reexport_chain(tcx, inline_stmt_id, target_def_id)
+                    .iter()
+                    .flat_map(|reexport| reexport.id())
+                    .find(|&reexport_def_id| {
+                        find_attr!(
+                            tcx,
+                            reexport_def_id,
+                            Deprecated { span, .. } if span == depr_span
+                        )
+                    })
+                    .unwrap_or(target_def_id)
             } else {
                 item.item_id.expect_def_id()
             };
-            insert_links(item_id, note)
+            let attr = if *is_inner {
+                DocStrings { outer: String::new(), inner: note.to_owned() }
+            } else {
+                DocStrings { outer: note.to_owned(), inner: String::new() }
+            };
+            try_insert_links(item_id, &attr);
         }
     }
 
@@ -1148,15 +1265,14 @@ impl LinkCollector<'_, '_> {
     }
 
     /// This is the entry point for resolving an intra-doc link.
-    ///
-    /// FIXME(jynelson): this is way too many arguments
     fn resolve_link(
         &mut self,
         dox: &str,
         item: &Item,
         item_id: DefId,
-        module_id: DefId,
+        module_id: ModId,
         PreprocessedMarkdownLink(pp_link, ori_link): &PreprocessedMarkdownLink,
+        refdef_labels: &[String],
     ) -> Option<ItemLink> {
         trace!("considering link '{}'", ori_link.link);
 
@@ -1165,10 +1281,19 @@ impl LinkCollector<'_, '_> {
             dox,
             ori_link: &ori_link.link,
             link_range: ori_link.range.clone(),
+            link_kind: ori_link.kind,
         };
         let PreprocessingInfo { path_str, disambiguator, extra_fragment, link_text } =
             pp_link.as_ref().map_err(|err| err.report(self.cx, diag_info.clone())).ok()?;
         let disambiguator = *disambiguator;
+        // A missing Markdown definition might indicate a misspelled label.
+        // The link might still resolve to a Rust item, so don't diagnose it yet.
+        let refdef_labels = match ori_link.kind {
+            LinkType::ShortcutUnknown | LinkType::CollapsedUnknown | LinkType::ReferenceUnknown => {
+                Some(refdef_labels)
+            }
+            _ => None,
+        };
 
         let mut resolved = self.resolve_with_disambiguator_cached(
             ResolutionInfo {
@@ -1183,6 +1308,8 @@ impl LinkCollector<'_, '_> {
             // resolutions are cached, for other links we want to report an error every
             // time so they are not cached.
             matches!(ori_link.kind, LinkType::Reference | LinkType::Shortcut),
+            // Borrowed labels, available if Rust-item resolution fails.
+            refdef_labels,
         )?;
 
         if resolved.len() > 1 {
@@ -1192,7 +1319,8 @@ impl LinkCollector<'_, '_> {
                 resolved,
             };
 
-            self.ambiguous_links
+            self.links
+                .ambiguous
                 .entry((item.item_id, path_str.to_string()))
                 .or_default()
                 .push(links);
@@ -1206,7 +1334,7 @@ impl LinkCollector<'_, '_> {
 
     /// Returns `true` if a link could be generated from the given intra-doc information.
     ///
-    /// This is a very light version of `format::href_with_root_path` since we're only interested
+    /// This is a very light version of `format::href_with_jump_to_def_path_depth` since we're only interested
     /// about whether we can generate a link to an item or not.
     ///
     /// * If `original_did` is local, then we check if the item is reexported or public.
@@ -1248,8 +1376,8 @@ impl LinkCollector<'_, '_> {
             || !did.is_local()
     }
 
-    pub(crate) fn resolve_ambiguities(&mut self) {
-        let mut ambiguous_links = mem::take(&mut self.ambiguous_links);
+    fn resolve_ambiguities(&mut self) {
+        let mut ambiguous_links = mem::take(&mut self.links.ambiguous);
         for ((item_id, path_str), info_items) in ambiguous_links.iter_mut() {
             for info in info_items {
                 info.resolved.retain(|(res, _)| match res {
@@ -1404,7 +1532,13 @@ impl LinkCollector<'_, '_> {
         // Disallow e.g. linking to enums with `struct@`
         debug!("saw kind {kind:?} with disambiguator {disambiguator:?}");
         match (kind, disambiguator) {
-                | (DefKind::Const | DefKind::ConstParam | DefKind::AssocConst | DefKind::AnonConst, Some(Disambiguator::Kind(DefKind::Const)))
+                | (
+                    DefKind::Const
+                    | DefKind::ConstParam
+                    | DefKind::AssocConst
+                    | DefKind::AnonConst,
+                    Some(Disambiguator::Kind(DefKind::Const)),
+                )
                 // NOTE: this allows 'method' to mean both normal functions and associated functions
                 // This can't cause ambiguity because both are in the same namespace.
                 | (DefKind::Fn | DefKind::AssocFn, Some(Disambiguator::Kind(DefKind::Fn)))
@@ -1442,7 +1576,7 @@ impl LinkCollector<'_, '_> {
     ) {
         // The resolved item did not match the disambiguator; give a better error than 'not found'
         let msg = format!("incompatible link kind for `{path_str}`");
-        let callback = |diag: &mut Diag<'_, ()>, sp: Option<rustc_span::Span>, link_range| {
+        let callback = |diag: &mut Diag<'_>, sp: Option<rustc_span::Span>, link_range| {
             let note = format!(
                 "this link resolved to {} {}, which is not {} {}",
                 resolved.article(),
@@ -1475,7 +1609,7 @@ impl LinkCollector<'_, '_> {
             Some((sp, _)) => sp,
             None => item.attr_span(self.cx.tcx),
         };
-        rustc_session::parse::feature_err(
+        rustc_session::diagnostics::feature_err(
             self.cx.tcx.sess,
             sym::intra_doc_pointers,
             span,
@@ -1492,14 +1626,15 @@ impl LinkCollector<'_, '_> {
         // If errors are cached then they are only reported on first occurrence
         // which we want in some cases but not in others.
         cache_errors: bool,
+        refdef_labels: Option<&[String]>,
     ) -> Option<Vec<(Res, Option<UrlFragment>)>> {
-        if let Some(res) = self.visited_links.get(&key)
+        if let Some(res) = self.links.visited.get(&key)
             && (res.is_some() || cache_errors)
         {
             return res.clone().map(|r| vec![r]);
         }
 
-        let mut candidates = self.resolve_with_disambiguator(&key, diag.clone());
+        let mut candidates = self.resolve_with_disambiguator(&key, diag.clone(), refdef_labels);
 
         // FIXME: it would be nice to check that the feature gate was enabled in the original crate, not just ignore it altogether.
         // However I'm not sure how to check that across crates.
@@ -1540,9 +1675,9 @@ impl LinkCollector<'_, '_> {
             out.push((res, fragment));
         }
         if let [r] = out.as_slice() {
-            self.visited_links.insert(key, Some(r.clone()));
+            self.links.visited.insert(key, Some(r.clone()));
         } else if cache_errors {
-            self.visited_links.insert(key, None);
+            self.links.visited.insert(key, None);
         }
         Some(out)
     }
@@ -1552,6 +1687,7 @@ impl LinkCollector<'_, '_> {
         &mut self,
         key: &ResolutionInfo,
         diag: DiagnosticInfo<'_>,
+        refdef_labels: Option<&[String]>,
     ) -> Vec<(Res, Option<DefId>)> {
         let disambiguator = key.dis;
         let path_str = &key.path_str;
@@ -1563,24 +1699,14 @@ impl LinkCollector<'_, '_> {
                 match self.resolve(path_str, expected_ns, disambiguator, item_id, module_id) {
                     Ok(candidates) => candidates,
                     Err(err) => {
-                        // We only looked in one namespace. Try to give a better error if possible.
-                        // FIXME: really it should be `resolution_failure` that does this, not `resolve_with_disambiguator`.
-                        // See https://github.com/rust-lang/rust/pull/76955#discussion_r493953382 for a good approach.
-                        let mut err = ResolutionFailure::NotResolved(err);
-                        for other_ns in [TypeNS, ValueNS, MacroNS] {
-                            if other_ns != expected_ns
-                                && let Ok(&[res, ..]) = self
-                                    .resolve(path_str, other_ns, None, item_id, module_id)
-                                    .as_deref()
-                            {
-                                err = ResolutionFailure::WrongNamespace {
-                                    res: full_res(self.cx.tcx, res),
-                                    expected_ns,
-                                };
-                                break;
-                            }
-                        }
-                        resolution_failure(self, diag, path_str, disambiguator, smallvec![err]);
+                        resolution_failure(
+                            self,
+                            diag,
+                            path_str,
+                            disambiguator,
+                            smallvec![ResolutionFailure::NotResolved(err)],
+                            refdef_labels,
+                        );
                         vec![]
                     }
                 }
@@ -1620,6 +1746,7 @@ impl LinkCollector<'_, '_> {
                         path_str,
                         disambiguator,
                         candidates.into_iter().filter_map(|res| res.err()).collect(),
+                        refdef_labels,
                     );
                     vec![]
                 } else if len == 1 {
@@ -1899,8 +2026,8 @@ fn report_diagnostic(
     tcx: TyCtxt<'_>,
     lint: &'static Lint,
     msg: impl Into<DiagMessage> + Display,
-    DiagnosticInfo { item, ori_link: _, dox, link_range }: &DiagnosticInfo<'_>,
-    decorate: impl FnOnce(&mut Diag<'_, ()>, Option<rustc_span::Span>, MarkdownLinkRange),
+    DiagnosticInfo { item, dox, link_range, .. }: &DiagnosticInfo<'_>,
+    decorate: impl FnOnce(&mut Diag<'_>, Option<rustc_span::Span>, MarkdownLinkRange),
 ) {
     let Some(hir_id) = DocContext::as_local_hir_id(tcx, item.item_id) else {
         // If non-local, no need to check anything.
@@ -1910,61 +2037,128 @@ fn report_diagnostic(
 
     let sp = item.attr_span(tcx);
 
-    tcx.node_span_lint(lint, hir_id, sp, |lint| {
-        lint.primary_message(msg);
+    tcx.emit_node_span_lint(
+        lint,
+        hir_id,
+        sp,
+        rustc_errors::DiagDecorator(|lint| {
+            lint.primary_message(msg);
 
-        let (span, link_range) = match link_range {
-            MarkdownLinkRange::Destination(md_range) => {
-                let mut md_range = md_range.clone();
-                let sp =
-                    source_span_for_markdown_range(tcx, dox, &md_range, &item.attrs.doc_strings)
-                        .map(|(mut sp, _)| {
-                            while dox.as_bytes().get(md_range.start) == Some(&b' ')
-                                || dox.as_bytes().get(md_range.start) == Some(&b'`')
-                            {
-                                md_range.start += 1;
-                                sp = sp.with_lo(sp.lo() + BytePos(1));
-                            }
-                            while dox.as_bytes().get(md_range.end - 1) == Some(&b' ')
-                                || dox.as_bytes().get(md_range.end - 1) == Some(&b'`')
-                            {
-                                md_range.end -= 1;
-                                sp = sp.with_hi(sp.hi() - BytePos(1));
-                            }
-                            sp
-                        });
-                (sp, MarkdownLinkRange::Destination(md_range))
-            }
-            MarkdownLinkRange::WholeLink(md_range) => (
-                source_span_for_markdown_range(tcx, dox, md_range, &item.attrs.doc_strings)
-                    .map(|(sp, _)| sp),
-                link_range.clone(),
-            ),
-        };
+            let (span, link_range) = match link_range {
+                MarkdownLinkRange::Destination(md_range) => {
+                    let mut md_range = md_range.clone();
+                    let sp = source_span_for_markdown_range(
+                        tcx,
+                        dox,
+                        &md_range,
+                        &item.attrs.doc_strings,
+                    )
+                    .map(|(mut sp, _)| {
+                        while dox.as_bytes().get(md_range.start) == Some(&b' ')
+                            || dox.as_bytes().get(md_range.start) == Some(&b'`')
+                        {
+                            md_range.start += 1;
+                            sp = sp.with_lo(sp.lo() + BytePos(1));
+                        }
+                        while dox.as_bytes().get(md_range.end - 1) == Some(&b' ')
+                            || dox.as_bytes().get(md_range.end - 1) == Some(&b'`')
+                        {
+                            md_range.end -= 1;
+                            sp = sp.with_hi(sp.hi() - BytePos(1));
+                        }
+                        sp
+                    });
+                    (sp, MarkdownLinkRange::Destination(md_range))
+                }
+                MarkdownLinkRange::WholeLink(md_range) => (
+                    source_span_for_markdown_range(tcx, dox, md_range, &item.attrs.doc_strings)
+                        .map(|(sp, _)| sp),
+                    link_range.clone(),
+                ),
+            };
 
-        if let Some(sp) = span {
-            lint.span(sp);
-        } else {
-            // blah blah blah\nblah\nblah [blah] blah blah\nblah blah
-            //                       ^     ~~~~
-            //                       |     link_range
-            //                       last_new_line_offset
-            let md_range = link_range.inner_range().clone();
-            let last_new_line_offset = dox[..md_range.start].rfind('\n').map_or(0, |n| n + 1);
-            let line = dox[last_new_line_offset..].lines().next().unwrap_or("");
+            if let Some(sp) = span {
+                lint.span(sp);
+            } else {
+                // blah blah blah\nblah\nblah [blah] blah blah\nblah blah
+                //                       ^     ~~~~
+                //                       |     link_range
+                //                       last_new_line_offset
+                let md_range = link_range.inner_range().clone();
+                let last_new_line_offset = dox[..md_range.start].rfind('\n').map_or(0, |n| n + 1);
+                let line = dox[last_new_line_offset..].lines().next().unwrap_or("");
 
-            // Print the line containing the `md_range` and manually mark it with '^'s.
-            lint.note(format!(
-                "the link appears in this line:\n\n{line}\n\
+                // Print the line containing the `md_range` and manually mark it with '^'s.
+                lint.note(format!(
+                    "the link appears in this line:\n\n{line}\n\
                      {indicator: <before$}{indicator:^<found$}",
-                indicator = "",
-                before = md_range.start - last_new_line_offset,
-                found = md_range.len(),
-            ));
-        }
+                    indicator = "",
+                    before = md_range.start - last_new_line_offset,
+                    found = md_range.len(),
+                ));
+            }
 
-        decorate(lint, span, link_range);
-    });
+            decorate(lint, span, link_range);
+        }),
+    );
+}
+
+fn suggest_path_name_typo(
+    collector: &LinkCollector<'_, '_>,
+    diag: &mut Diag<'_>,
+    span: Option<rustc_span::Span>,
+    link_range: &MarkdownLinkRange,
+    dox: &str,
+    module: ModId,
+    unresolved: &str,
+    has_partial_res: bool,
+    disambiguator: Option<Disambiguator>,
+) -> bool {
+    if unresolved.chars().count() <= 1 {
+        // There are too many false positives for single character typos.
+        return false;
+    }
+
+    let tcx = collector.cx.tcx;
+    let lookup = Symbol::intern(unresolved);
+    let children = if let Some(local_module) = module.as_local() {
+        tcx.module_children_local(local_module.to_local_def_id())
+    } else {
+        tcx.module_children(module.to_def_id())
+    };
+    let candidates = children
+        .iter()
+        .filter(|child| {
+            disambiguator.is_none_or(|disambiguator| child.res.matches_ns(disambiguator.ns()))
+        })
+        .map(|child| child.ident.name)
+        .filter(|&name| name != lookup)
+        .collect::<Vec<_>>();
+
+    let Some(candidate) = find_best_match_for_name(&candidates, lookup, None) else {
+        // No plausible correction was found.
+        return false;
+    };
+
+    let msg = format!("there's a similarly named item `{candidate}`");
+    if let (Some(span), MarkdownLinkRange::Destination(range)) = (span, link_range) {
+        let link = &dox[range.clone()];
+        // A partial resolution means that the unresolved name follows a resolved parent path.
+        let start = if has_partial_res { link.rfind(unresolved) } else { link.find(unresolved) };
+        if let Some(start) = start {
+            let mut suggestion = link.to_owned();
+            suggestion.replace_range(start..start + unresolved.len(), candidate.as_str());
+            diag.span_suggestion_verbose(span, msg, suggestion, Applicability::MaybeIncorrect);
+
+            // A replacement suggestion was emitted.
+            return true;
+        }
+    }
+
+    // We found a candidate but could not construct a precise replacement.
+    // Textual typo advice still counts as useful advice.
+    diag.help(msg);
+    true
 }
 
 /// Reports a link that failed to resolve.
@@ -1978,6 +2172,7 @@ fn resolution_failure(
     path_str: &str,
     disambiguator: Option<Disambiguator>,
     kinds: SmallVec<[ResolutionFailure<'_>; 3]>,
+    refdef_labels: Option<&[String]>,
 ) {
     let tcx = collector.cx.tcx;
     report_diagnostic(
@@ -1996,13 +2191,36 @@ fn resolution_failure(
                 )
             };
             // ignore duplicates
-            let mut variants_seen = SmallVec::<[_; 3]>::new();
+            let mut variants_seen =
+                SmallVec::<[_; const { mem::variant_count::<ResolutionFailure<'_>>() }]>::new();
             for mut failure in kinds {
                 let variant = mem::discriminant(&failure);
                 if variants_seen.contains(&variant) {
                     continue;
                 }
                 variants_seen.push(variant);
+
+                if let ResolutionFailure::NotResolved(unresolved) = &failure
+                    && let Some(expected_ns) = disambiguator.map(Disambiguator::ns)
+                    && let Some(res) = [TypeNS, ValueNS, MacroNS]
+                        .into_iter()
+                        .filter(|ns| *ns != expected_ns)
+                        .find_map(|ns| {
+                            collector
+                                .resolve(
+                                    path_str,
+                                    ns,
+                                    None,
+                                    unresolved.item_id,
+                                    unresolved.module_id,
+                                )
+                                .ok()
+                                .and_then(|candidates| candidates.first().copied())
+                        })
+                {
+                    failure =
+                        ResolutionFailure::WrongNamespace { res: full_res(tcx, res), expected_ns };
+                }
 
                 if let ResolutionFailure::NotResolved(UnresolvedPath {
                     item_id,
@@ -2013,22 +2231,83 @@ fn resolution_failure(
                 {
                     use DefKind::*;
 
+                    let reference_candidate = refdef_labels.and_then(|labels| {
+                        // Match the original link label, rather than the path produced by
+                        // Rust-specific preprocessing.
+                        let label = diag_info.ori_link;
+
+                        if labels.is_empty() || label.is_empty() {
+                            return None;
+                        }
+
+                        let lookup = Symbol::intern(label);
+                        let candidates = labels
+                            .iter()
+                            .map(|reference_label| Symbol::intern(reference_label))
+                            .collect::<Vec<_>>();
+
+                        find_best_match_for_reference_label(&candidates, lookup)
+                    });
+
+                    // Both a replacement and plain help count as reference-label advice.
+                    // Suppress the Rust-item typo and bracket-escaping fallbacks after either.
+                    let refdef_label_was_suggested = reference_candidate.is_some_and(|candidate| {
+                        let replacement = candidate.as_str();
+                        let message =
+                            format!("there is a similarly named reference label `{replacement}`");
+
+                        if let Some(span) =
+                            reference_label_suggestion_span(tcx, &diag_info, replacement)
+                        {
+                            diag.span_suggestion_verbose(
+                                span,
+                                message,
+                                replacement,
+                                Applicability::MaybeIncorrect,
+                            );
+                        } else {
+                            diag.help(message);
+                        }
+
+                        true
+                    });
+
                     let item_id = *item_id;
                     let module_id = *module_id;
 
                     // Check if _any_ parent of the path gets resolved.
                     // If so, report it and say the first which failed; if not, say the first path segment didn't resolve.
+                    // Also check if `path_str` is an invalid path.
+
+                    // Examples of `path_str` that are invalid:
+                    // - "std::::path", during splitting this would yield an empty segment
+                    // - "std:::path", this would eventually yield "std:"
+                    let mut path_is_invalid = false;
+                    let is_invalid_segment =
+                        |segment: &str| segment.is_empty() || segment.contains(':');
+
                     let mut name = path_str;
                     'outer: loop {
                         // FIXME(jynelson): this might conflict with my `Self` fix in #76467
                         let Some((start, end)) = name.rsplit_once("::") else {
+                            // `name` is now the first path segment, which didn't resolve.
                             // avoid bug that marked [Quux::Z] as missing Z, not Quux
+                            if is_invalid_segment(name) {
+                                path_is_invalid = true;
+                                break;
+                            }
                             if partial_res.is_none() {
                                 *unresolved = name.into();
+                                // If `partial_res` somehow had a value, we preserve the original `unresolved`.
                             }
                             break;
                         };
-                        name = start;
+                        if is_invalid_segment(end) {
+                            // If any segment is invalid, stop and say so, instead of saying
+                            // "no item named ...", which would look nonsensical.
+                            path_is_invalid = true;
+                            break;
+                        }
                         for ns in [TypeNS, ValueNS, MacroNS] {
                             if let Ok(v_res) =
                                 collector.resolve(start, ns, None, item_id, module_id)
@@ -2041,17 +2320,25 @@ fn resolution_failure(
                                 }
                             }
                         }
-                        *unresolved = end.into();
+                        if start.is_empty() && partial_res.is_none() {
+                            // `start` being empty means `path_str` was written like "::path::to::item".
+                            // In this case, `end` is the first path segment that we should report.
+                            *unresolved = end.into();
+                            break;
+                        }
+                        name = start;
                     }
 
                     let last_found_module = match *partial_res {
-                        Some(Res::Def(DefKind::Mod, id)) => Some(id),
+                        Some(Res::Def(DefKind::Mod, id)) => Some(ModId::new_unchecked(id)),
                         None => Some(module_id),
                         _ => None,
                     };
                     // See if this was a module: `[path]` or `[std::io::nope]`
                     if let Some(module) = last_found_module {
-                        let note = if partial_res.is_some() {
+                        let note = if path_is_invalid {
+                            "invalid path separator".into()
+                        } else if partial_res.is_some() {
                             // Part of the link resolved; e.g. `std::io::nonexistent`
                             let module_name = tcx.item_name(module);
                             format!("no item named `{unresolved}` in module `{module_name}`")
@@ -2064,6 +2351,21 @@ fn resolution_failure(
                         } else {
                             diag.note(note);
                         }
+
+                        // Prefer a concrete correction over generic advice about external links.
+                        let suggested_item = !path_is_invalid
+                            && !refdef_label_was_suggested
+                            && suggest_path_name_typo(
+                                collector,
+                                diag,
+                                sp,
+                                &link_range,
+                                diag_info.dox,
+                                module,
+                                unresolved,
+                                partial_res.is_some(),
+                                disambiguator,
+                            );
 
                         if !path_str.contains("::") {
                             if disambiguator.is_none_or(|d| d.ns() == MacroNS)
@@ -2078,13 +2380,37 @@ fn resolution_failure(
                                     "`macro_rules` named `{path_str}` exists in this crate, \
                                      but it is not in scope at this link's location"
                                 ));
-                            } else {
+                            } else if !refdef_label_was_suggested {
                                 // If the link has `::` in it, assume it was meant to be an
                                 // intra-doc link. Otherwise, the `[]` might be unrelated.
                                 diag.help(
                                     "to escape `[` and `]` characters, \
                                            add '\\' before them like `\\[` or `\\]`",
                                 );
+
+                                // Use the original Markdown label in the reference-definition example.
+                                let label = diag_info.ori_link;
+
+                                // Keep this as fallback advice for missing references, rather than
+                                // competing with a typo correction or a more specific Rust-path error.
+                                if !suggested_item
+                                    && !path_is_invalid
+                                    && partial_res.is_none()
+                                    && disambiguator.is_none()
+                                    && matches!(
+                                        diag_info.link_kind,
+                                        LinkType::ShortcutUnknown
+                                            | LinkType::CollapsedUnknown
+                                            | LinkType::ReferenceUnknown
+                                    )
+                                    && !label.contains(['[', ']', '\\', '\n', '\r'])
+                                {
+                                    // We cannot know the destination, so offer help rather than an edit.
+                                    diag.help(format!(
+                                        "if you intended to link to external documentation, \
+                                         add a link reference definition: `[{label}]: https://...`"
+                                    ));
+                                }
                             }
                         }
 
@@ -2098,7 +2424,8 @@ fn resolution_failure(
                         Res::Primitive(_) => None,
                     };
                     let is_struct_variant = |did| {
-                        if let ty::Adt(def, _) = tcx.type_of(did).instantiate_identity().kind()
+                        if let ty::Adt(def, _) =
+                            tcx.type_of(did).instantiate_identity().skip_norm_wip().kind()
                             && def.is_enum()
                             && let Some(variant) =
                                 def.variants().iter().find(|v| v.name == res.name(tcx))
@@ -2128,18 +2455,17 @@ fn resolution_failure(
                             | Field
                             | Closure
                             | AssocTy
-                            | AssocConst
+                            | AssocConst { .. }
                             | AssocFn
                             | Fn
                             | Macro(_)
-                            | Const
+                            | Const { .. }
                             | ConstParam
                             | ExternCrate
                             | Use
                             | LifetimeParam
                             | Ctor(_, _)
-                            | AnonConst
-                            | InlineConst => {
+                            | AnonConst => {
                                 let note = assoc_item_not_allowed(res);
                                 if let Some(span) = sp {
                                     diag.span_label(span, note);
@@ -2155,7 +2481,10 @@ fn resolution_failure(
                             | TraitAlias
                             | TyParam
                             | Static { .. } => "associated item",
-                            Impl { .. } | GlobalAsm | SyntheticCoroutineBody => {
+                            Impl { .. }
+                            | GlobalAsm
+                            | SyntheticCoroutineBody
+                            | TestBinderConstraints => {
                                 unreachable!("not a path")
                             }
                         }
@@ -2284,7 +2613,7 @@ fn report_malformed_generics(
                     );
                     "fully-qualified syntax is unsupported"
                 }
-                MalformedGenerics::InvalidPathSeparator => "has invalid path separator",
+                MalformedGenerics::InvalidPathSeparator => "invalid path separator",
                 MalformedGenerics::TooManyAngleBrackets => "too many angle brackets",
                 MalformedGenerics::EmptyAngleBrackets => "empty angle brackets",
             };
@@ -2388,7 +2717,7 @@ fn ambiguity_error(
 /// disambiguator.
 fn suggest_disambiguator(
     res: Res,
-    diag: &mut Diag<'_, ()>,
+    diag: &mut Diag<'_>,
     path_str: &str,
     link_range: MarkdownLinkRange,
     sp: Option<rustc_span::Span>,

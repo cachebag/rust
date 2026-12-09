@@ -84,7 +84,7 @@ impl<'t> Bindings<'t> {
                         builder.push(tt::Leaf::Ident(tt::Ident {
                             sym: sym::missing,
                             span,
-                            is_raw: tt::IdentIsRaw::No,
+                            kind: tt::IdentKind::Normal,
                         }));
                     }
                     MetaVarKind::Lifetime => {
@@ -97,7 +97,7 @@ impl<'t> Bindings<'t> {
                             tt::Leaf::Ident(tt::Ident {
                                 sym: sym::missing,
                                 span,
-                                is_raw: tt::IdentIsRaw::No,
+                                kind: tt::IdentKind::Normal,
                             }),
                         ]);
                     }
@@ -105,7 +105,7 @@ impl<'t> Bindings<'t> {
                         builder.push(tt::Leaf::Ident(tt::Ident {
                             sym: sym::missing,
                             span,
-                            is_raw: tt::IdentIsRaw::No,
+                            kind: tt::IdentKind::Normal,
                         }));
                     }
                 }
@@ -222,7 +222,7 @@ fn expand_subtree(
                 let index =
                     ctx.nesting.get(ctx.nesting.len() - 1 - depth).map_or(0, |nest| nest.idx);
                 builder.push(tt::Leaf::Literal(tt::Literal {
-                    text_and_suffix: Symbol::integer(index),
+                    text_and_suffix: sym::Integer::get(index),
                     span: ctx.call_site,
                     kind: tt::LitKind::Integer,
                     suffix_len: 0,
@@ -234,7 +234,7 @@ fn expand_subtree(
                     0
                 });
                 builder.push(tt::Leaf::Literal(tt::Literal {
-                    text_and_suffix: Symbol::integer(length),
+                    text_and_suffix: sym::Integer::get(length),
                     span: ctx.call_site,
                     kind: tt::LitKind::Integer,
                     suffix_len: 0,
@@ -275,10 +275,10 @@ fn expand_subtree(
                     }
                 }
 
-                let res = count(binding, 0, depth.unwrap_or(0));
+                let res = count(binding, 0, *depth);
 
                 builder.push(tt::Leaf::Literal(tt::Literal {
-                    text_and_suffix: Symbol::integer(res),
+                    text_and_suffix: sym::Integer::get(res),
                     span: ctx.call_site,
                     suffix_len: 0,
                     kind: tt::LitKind::Integer,
@@ -365,9 +365,9 @@ fn expand_subtree(
 
                 let needs_raw =
                     parser::SyntaxKind::from_keyword(&concatenated, Edition::LATEST).is_some();
-                let is_raw = if needs_raw { tt::IdentIsRaw::Yes } else { tt::IdentIsRaw::No };
+                let kind = if needs_raw { tt::IdentKind::Raw } else { tt::IdentKind::Normal };
                 builder.push(tt::Leaf::Ident(tt::Ident {
-                    is_raw,
+                    kind,
                     span: result_span,
                     sym: Symbol::intern(&concatenated),
                 }));
@@ -452,7 +452,7 @@ fn expand_var(
             // We just treat it a normal tokens
             builder.extend([
                 tt::Leaf::from(tt::Punct { char: '$', spacing: tt::Spacing::Alone, span: id }),
-                tt::Leaf::from(tt::Ident { sym: v.clone(), span: id, is_raw: tt::IdentIsRaw::No }),
+                tt::Leaf::from(tt::Ident { sym: v.clone(), span: id, kind: tt::IdentKind::Normal }),
             ]);
             ExpandResult::ok(())
         }

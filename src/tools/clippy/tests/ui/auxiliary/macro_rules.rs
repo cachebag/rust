@@ -1,5 +1,3 @@
-#![allow(dead_code)]
-
 //! Used to test that certain lints don't trigger in imported external macros
 #[macro_export]
 macro_rules! try_err {
@@ -68,4 +66,12 @@ macro_rules! double_parens {
         let c = std::convert::identity((5));
         InterruptMask((($a.union($b).union($c).union($d)).into_bits()) as u32)
     }};
+}
+
+/// Used for testing undocumented_may_panic_call
+#[macro_export]
+macro_rules! external_macro_may_panic {
+    ($func:path) => {
+        $func()
+    };
 }

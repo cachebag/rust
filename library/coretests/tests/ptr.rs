@@ -1,3 +1,12 @@
+#![feature(array_ptr_get)]
+#![feature(extern_types)]
+#![feature(freeze)]
+#![feature(pointer_is_aligned_to)]
+#![feature(ptr_metadata)]
+#![feature(strict_provenance_lints)]
+#![feature(unsize)]
+#![deny(implicit_provenance_casts)]
+
 use core::cell::RefCell;
 use core::marker::Freeze;
 use core::mem::MaybeUninit;
@@ -384,7 +393,7 @@ fn align_offset_stride_one() {
 #[test]
 fn align_offset_various_strides() {
     unsafe fn test_stride<T>(ptr: *const T, align: usize) -> bool {
-        let numptr = ptr as usize;
+        let numptr = ptr.addr();
         let mut expected = usize::MAX;
         // Naive but definitely correct way to find the *first* aligned element of stride::<T>.
         for el in 0..align {

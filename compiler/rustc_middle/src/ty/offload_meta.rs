@@ -1,15 +1,25 @@
 use bitflags::bitflags;
+use rustc_abi::{BackendRepr, TyAbiInterface};
+use rustc_span::sym;
+use rustc_target::callconv::ArgAbi;
 
 use crate::ty::{self, PseudoCanonicalInput, Ty, TyCtxt, TypingEnv};
 
+#[derive(Debug, Copy, Clone)]
 pub struct OffloadMetadata {
-    pub payload_size: u64,
+    pub payload_size: OffloadSize,
     pub mode: MappingFlags,
+}
+
+#[derive(Debug, Copy, Clone)]
+pub enum OffloadSize {
+    Static(u64),
+    Slice { element_size: u64 },
 }
 
 bitflags! {
     /// Mirrors `OpenMPOffloadMappingFlags` from Clang/OpenMP.
-    #[derive(Debug, Copy, Clone)]
+    #[derive(Debug, Copy, Clone, PartialEq, Eq)]
     #[repr(transparent)]
     pub struct MappingFlags: u64 {
         /// No flags.
@@ -56,20 +66,83 @@ impl OffloadMetadata {
             mode: MappingFlags::from_ty(tcx, ty),
         }
     }
+
+    pub fn handle_abi<'tcx, C>(
+        cx: &C,
+        tcx: TyCtxt<'tcx>,
+        ty: Ty<'tcx>,
+        arg_abi: &ArgAbi<'tcx, Ty<'tcx>>,
+    ) -> Vec<(Self, Ty<'tcx>)>
+    where
+        Ty<'tcx>: TyAbiInterface<'tcx, C>,
+    {
+        if let Some(elem_ty) = region_element_ty(tcx, ty) {
+            let ptr = OffloadMetadata::from_ty(tcx, Ty::new_slice(tcx, elem_ty));
+            let len = OffloadMetadata::from_ty(tcx, tcx.types.usize);
+            // `Region` is a `{ ptr, len }` pair, but field order is not guaranteed.
+            return arg_abi
+                .layout
+                .fields
+                .index_by_increasing_offset()
+                .filter(|&i| arg_abi.layout.field(cx, i).size.bytes() != 0)
+                .map(|i| {
+                    if arg_abi.layout.field(cx, i).ty == tcx.types.usize {
+                        (len, tcx.types.usize)
+                    } else {
+                        (ptr, Ty::new_mut_ptr(tcx, elem_ty))
+                    }
+                })
+                .collect();
+        }
+
+        match arg_abi.layout.backend_repr {
+            BackendRepr::ScalarPair { a: _, b: _, b_offset: _ } => (0..2)
+                .map(|i| {
+                    let ty = arg_abi.layout.field(cx, i).ty;
+                    (OffloadMetadata::from_ty(tcx, ty), ty)
+                })
+                .collect(),
+            _ => vec![(OffloadMetadata::from_ty(tcx, ty), ty)],
+        }
+    }
+}
+
+pub fn is_region_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::Adt(def, _) if Some(def.did()) == tcx.get_diagnostic_item(sym::offload_region)
+    )
+}
+
+fn region_element_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    if is_region_ty(tcx, ty) {
+        let ty::Adt(_, args) = ty.kind() else { unreachable!() };
+        Some(args.type_at(1))
+    } else {
+        None
+    }
 }
 
 // FIXME(Sa4dUs): implement a solid logic to determine the payload size
-fn get_payload_size<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> u64 {
+fn get_payload_size<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> OffloadSize {
     match ty.kind() {
-        ty::RawPtr(inner, _) | ty::Ref(_, inner, _) => get_payload_size(tcx, *inner),
-        _ => tcx
-            .layout_of(PseudoCanonicalInput {
+        ty::Slice(elem_ty) => {
+            let layout = tcx.layout_of(PseudoCanonicalInput {
+                typing_env: TypingEnv::fully_monomorphized(),
+                value: elem_ty,
+            });
+            OffloadSize::Slice { element_size: layout.unwrap().size.bytes() }
+        }
+        ty::RawPtr(inner, _) | ty::Ref(_, inner, _) => get_payload_size(tcx, inner),
+        _ => OffloadSize::Static(
+            tcx.layout_of(PseudoCanonicalInput {
                 typing_env: TypingEnv::fully_monomorphized(),
                 value: ty,
             })
             .unwrap()
             .size
             .bytes(),
+        ),
     }
 }
 
@@ -82,6 +155,7 @@ impl MappingFlags {
                 MappingFlags::LITERAL | MappingFlags::IMPLICIT
             }
 
+            // FIXME: This should not treat aliases this way.
             ty::Adt(_, _) | ty::Tuple(_) | ty::Array(_, _) | ty::Alias(_, _) | ty::Param(_) => {
                 MappingFlags::TO
             }
@@ -111,6 +185,9 @@ impl MappingFlags {
                     .span_err(rustc_span::DUMMY_SP, format!("type `{ty:?}` cannot be offloaded"));
                 MappingFlags::empty()
             }
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 }

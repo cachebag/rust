@@ -1,16 +1,17 @@
 #![expect(incomplete_features)]
-#![feature(min_generic_const_args)]
+#![feature(gca_min_const_items)]
+
+use std::gca;
 
 struct S;
 
 // FIXME(mgca): need support for ctors without anon const
 // (we use a const-block to trigger an anon const here)
-#[type_const]
-const FREE: S = const { S };
+const FREE: S = gca!(const { S });
 //~^ ERROR `S` must implement `ConstParamTy` to be used as the type of a const generic parameter
 
 trait Tr {
-    #[type_const]
+    #[rustc_always_gca]
     const N: S;
     //~^ ERROR `S` must implement `ConstParamTy` to be used as the type of a const generic parameter
 }
@@ -18,8 +19,7 @@ trait Tr {
 impl Tr for S {
     // FIXME(mgca): need support for ctors without anon const
     // (we use a const-block to trigger an anon const here)
-    #[type_const]
-    const N: S = const { S };
+    const N: S = gca!(const { S });
     //~^ ERROR `S` must implement `ConstParamTy` to be used as the type of a const generic parameter
 }
 

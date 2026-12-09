@@ -4,26 +4,33 @@
 
 use rustc_middle::mir::visit::*;
 use rustc_middle::mir::*;
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
+use rustc_span::ErrorGuaranteed;
+
+use crate::PassPolicy;
 
 pub(super) struct PostAnalysisNormalize;
 
 impl<'tcx> crate::MirPass<'tcx> for PostAnalysisNormalize {
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
-        // FIXME(#132279): This is used during the phase transition from analysis
-        // to runtime, so we have to manually specify the correct typing mode.
-        let typing_env = ty::TypingEnv::post_analysis(tcx, body.source.def_id());
-        PostAnalysisNormalizeVisitor { tcx, typing_env }.visit_body_preserves_cfg(body);
+        let typing_env = body.typing_env(tcx);
+        let mut pass = PostAnalysisNormalizeVisitor { tcx, typing_env, tainted_by_errors: None };
+        pass.visit_body_preserves_cfg(body);
+        if let Some(guar) = pass.tainted_by_errors {
+            body.tainted_by_errors = Some(guar);
+        }
     }
 
-    fn is_required(&self) -> bool {
-        true
+    fn policy(&self, _ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        // Reveals opaque types and normalizes MIR while transitioning to the runtime dialect.
+        PassPolicy::Required
     }
 }
 
 struct PostAnalysisNormalizeVisitor<'tcx> {
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
+    tainted_by_errors: Option<ErrorGuaranteed>,
 }
 
 impl<'tcx> MutVisitor<'tcx> for PostAnalysisNormalizeVisitor<'tcx> {
@@ -63,8 +70,15 @@ impl<'tcx> MutVisitor<'tcx> for PostAnalysisNormalizeVisitor<'tcx> {
         // We have to use `try_normalize_erasing_regions` here, since it's
         // possible that we visit impossible-to-satisfy where clauses here,
         // see #91745
-        if let Ok(c) = self.tcx.try_normalize_erasing_regions(self.typing_env, constant.const_) {
+        if let Ok(c) = self.tcx.try_normalize_erasing_regions(
+            self.typing_env,
+            ty::set_aliases_to_non_rigid(self.tcx, constant.const_),
+        ) {
             constant.const_ = c;
+
+            if let Err(guar) = c.error_reported() {
+                self.tainted_by_errors = Some(guar);
+            }
         }
         self.super_const_operand(constant, location);
     }
@@ -74,8 +88,29 @@ impl<'tcx> MutVisitor<'tcx> for PostAnalysisNormalizeVisitor<'tcx> {
         // We have to use `try_normalize_erasing_regions` here, since it's
         // possible that we visit impossible-to-satisfy where clauses here,
         // see #91745
-        if let Ok(t) = self.tcx.try_normalize_erasing_regions(self.typing_env, *ty) {
+        if let Ok(t) = self.tcx.try_normalize_erasing_regions(
+            self.typing_env,
+            ty::set_aliases_to_non_rigid(self.tcx, *ty),
+        ) {
             *ty = t;
+
+            if let Err(guar) = t.error_reported() {
+                self.tainted_by_errors = Some(guar);
+            }
+        }
+    }
+
+    #[inline]
+    fn visit_args(&mut self, args: &mut ty::GenericArgs<'tcx>, _: Location) {
+        if let Ok(a) = self.tcx.try_normalize_erasing_regions(
+            self.typing_env,
+            ty::set_aliases_to_non_rigid(self.tcx, *args),
+        ) {
+            *args = a;
+
+            if let Err(guar) = a.error_reported() {
+                self.tainted_by_errors = Some(guar);
+            }
         }
     }
 }

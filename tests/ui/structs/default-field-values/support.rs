@@ -31,7 +31,7 @@ pub const trait ConstDefault {
     fn value() -> Self;
 }
 
-impl const ConstDefault for i32 {
+const impl ConstDefault for i32 {
     fn value() -> i32 {
         101
     }
@@ -39,12 +39,19 @@ impl const ConstDefault for i32 {
 
 pub struct Qux<A, const C: i32, X: const ConstDefault> {
     bar: S = Qux::<A, C, X>::S, // Associated constant from inherent impl
+    //~^ WARN
     baz: i32 = foo(), // Constant function
+    //~^ WARN
     bat: i32 = <Qux<A, C, X> as T>::K, // Associated constant from explicit trait
+    //~^ WARN
     baq: i32 = Self::K, // Associated constant from implicit trait
+    //~^ WARN
     bay: i32 = C, // `const` parameter
+    //~^ WARN
     bak: Vec<A> = Vec::new(), // Associated constant function
+    //~^ WARN
     ban: X = X::value(), // Associated constant function from `const` trait parameter
+    //~^ WARN
 }
 
 impl<A, const C: i32, X: const ConstDefault> Qux<A, C, X> {
@@ -63,7 +70,7 @@ const fn foo() -> i32 {
     42
 }
 
-fn main () {
+fn main() {
     let x = Foo { .. };
     let y = Foo::default();
     let z = Foo { baz: 1, .. };
@@ -81,6 +88,7 @@ fn main () {
     assert!(matches!(Bar::Foo { bar: S, baz: 1 }, z));
 
     let x = Qux::<i32, 4, i32> { .. };
+    #[rustfmt::skip]
     assert!(matches!(
         Qux::<i32, 4, i32> {
             bar: S,

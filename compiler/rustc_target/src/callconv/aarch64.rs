@@ -1,16 +1,16 @@
 use std::iter;
 
-use rustc_abi::{BackendRepr, HasDataLayout, Primitive, TyAbiInterface};
+use rustc_abi::{BackendRepr, CanonAbi, HasDataLayout, Primitive, TyAbiInterface};
 
-use crate::callconv::{ArgAbi, FnAbi, Reg, RegKind, Uniform};
-use crate::spec::{Abi, HasTargetSpec, Target};
+use crate::callconv::{ArgAbi, ComputeCallConv, FnAbi, Reg, RegKind, Uniform};
+use crate::spec::{Arch, HasTargetSpec, RustcAbi, Target};
 
 /// Indicates the variant of the AArch64 ABI we are compiling for.
 /// Used to accommodate Apple and Microsoft's deviations from the usual AAPCS ABI.
 ///
 /// Corresponds to Clang's `AArch64ABIInfo::ABIKind`.
 #[derive(Copy, Clone, Debug, PartialEq)]
-pub(crate) enum AbiKind {
+enum AbiKind {
     AAPCS,
     DarwinPCS,
     Win64,
@@ -32,10 +32,11 @@ where
 
         let valid_unit = match unit.kind {
             RegKind::Integer => false,
+            RegKind::PpcF128 => unreachable!(),
             // The softfloat ABI treats floats like integers, so they
             // do not get homogeneous aggregate treatment.
-            RegKind::Float => cx.target_spec().abi != Abi::SoftFloat,
-            RegKind::Vector => size.bits() == 64 || size.bits() == 128,
+            RegKind::Float => cx.target_spec().rustc_abi != Some(RustcAbi::Softfloat),
+            RegKind::Vector { .. } => unit.size.bits() == 64 || unit.size.bits() == 128,
         };
 
         valid_unit.then_some(Uniform::consecutive(unit, size))
@@ -43,7 +44,7 @@ where
 }
 
 fn softfloat_float_abi<Ty>(target: &Target, arg: &mut ArgAbi<'_, Ty>) {
-    if target.abi != Abi::SoftFloat {
+    if target.rustc_abi != Some(RustcAbi::Softfloat) {
         return;
     }
     // Do *not* use the float registers for passing arguments, as that would make LLVM pick the ABI
@@ -56,7 +57,7 @@ fn softfloat_float_abi<Ty>(target: &Target, arg: &mut ArgAbi<'_, Ty>) {
         && let Primitive::Float(f) = s.primitive()
     {
         arg.cast_to(Reg { kind: RegKind::Integer, size: f.size() });
-    } else if let BackendRepr::ScalarPair(s1, s2) = arg.layout.backend_repr
+    } else if let BackendRepr::ScalarPair { a: s1, b: s2, b_offset: _ } = arg.layout.backend_repr
         && (matches!(s1.primitive(), Primitive::Float(_))
             || matches!(s2.primitive(), Primitive::Float(_)))
     {
@@ -144,7 +145,7 @@ where
         // See: <https://github.com/llvm/llvm-project/blob/5e691a1c9b0ad22689d4a434ddf4fed940e58dec/clang/lib/CodeGen/TargetInfo.cpp#L5816-L5823>
         arg.layout.unadjusted_abi_align
     } else {
-        arg.layout.align.abi
+        arg.layout.align
     };
     if size.bits() <= 128 {
         if align.bits() == 128 {
@@ -157,20 +158,43 @@ where
     arg.make_indirect();
 }
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>, kind: AbiKind)
+pub(crate) struct AArch64CallConv {
+    kind: AbiKind,
+}
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for AArch64CallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout + HasTargetSpec,
 {
-    if !fn_abi.ret.is_ignore() {
-        classify_ret(cx, &mut fn_abi.ret, kind);
+    fn new(cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        let kind = if cx.target_spec().is_like_darwin {
+            AbiKind::DarwinPCS
+        } else if cx.target_spec().is_like_windows {
+            AbiKind::Win64
+        } else {
+            AbiKind::AAPCS
+        };
+        AArch64CallConv { kind }
     }
 
-    for arg in fn_abi.args.iter_mut() {
-        if arg.is_ignore() {
-            continue;
+    fn compute_ret_abi(&mut self, cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        classify_ret(cx, ret, self.kind);
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, is_vararg: bool) {
+        // On Arm64EC the variadic portion of a c-variadic call follows the MS x64 ABI:
+        // "Any argument that doesn't fit in 8 bytes, or is not 1, 2, 4, or 8 bytes, must
+        // be passed by reference".
+        if cx.target_spec().arch == Arch::Arm64EC && is_vararg {
+            let size = arg.layout.size.bytes();
+            if size > 8 || !size.is_power_of_two() {
+                arg.make_indirect();
+                return;
+            }
         }
-        classify_arg(cx, arg, kind);
+
+        classify_arg(cx, arg, self.kind);
     }
 }
 

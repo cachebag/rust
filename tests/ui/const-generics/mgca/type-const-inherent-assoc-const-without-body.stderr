@@ -1,5 +1,5 @@
 error: associated constant in `impl` without body
-  --> $DIR/type-const-inherent-assoc-const-without-body.rs:8:5
+  --> $DIR/type-const-inherent-assoc-const-without-body.rs:7:5
    |
 LL |     const SIZE: usize;
    |     ^^^^^^^^^^^^^^^^^-

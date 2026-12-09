@@ -1,8 +1,8 @@
 //@ run-rustfix
 
-#![allow(dead_code, path_statements)]
+#![allow(dead_code, path_statements, unused_features)]
 #![deny(unused_attributes, unused_must_use)]
-#![feature(asm_experimental_arch, stmt_expr_attributes, trait_alias)]
+#![feature(asm_experimental_arch, stmt_expr_attributes)]
 
 #[must_use] //~ ERROR attribute cannot be used on
 //~| WARN previously accepted
@@ -66,7 +66,7 @@ extern "Rust" {
 }
 
 #[must_use]
-//~^ ERROR `#[must_use]` attribute cannot be used on macro calls
+//~^ ERROR the `must_use` attribute cannot be used on macro calls
 //~| WARN this was previously accepted by the compiler but is being phased out
 global_asm!("");
 
@@ -104,9 +104,6 @@ impl Use for () {
     }
 }
 
-#[must_use] //~ ERROR attribute cannot be used on
-//~| WARN previously accepted
-trait Alias = Use;
 
 #[must_use] //~ ERROR attribute cannot be used on
 //~| WARN previously accepted

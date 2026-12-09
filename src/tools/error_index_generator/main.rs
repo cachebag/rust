@@ -1,10 +1,11 @@
 #![feature(rustc_private)]
 
 extern crate rustc_driver;
+extern crate rustc_error_codes;
+extern crate rustc_errors;
 extern crate rustc_log;
 extern crate rustc_session;
 
-extern crate rustc_errors;
 use std::env;
 use std::error::Error;
 use std::fs::{self, File};
@@ -16,7 +17,22 @@ use mdbook_driver::MDBook;
 use mdbook_driver::book::{BookItem, Chapter};
 use mdbook_driver::config::Config;
 use mdbook_summary::parse_summary;
-use rustc_errors::codes::DIAGNOSTICS;
+use rustc_errors::codes::ErrCode;
+
+macro_rules! define_error_codes_table {
+    ($($num:literal,)*) => (
+        static DIAGNOSTICS: &[(ErrCode, &str)] = &[
+            $( (
+                ErrCode::from_u32($num),
+                include_str!(
+                    concat!("../../../compiler/rustc_error_codes/src/error_codes/E", stringify!($num), ".md")
+                )
+            ), )*
+        ];
+    )
+}
+
+rustc_error_codes::error_codes!(define_error_codes_table);
 
 enum OutputFormat {
     HTML,
@@ -175,7 +191,7 @@ fn parse_args() -> (OutputFormat, PathBuf) {
 
 fn main() {
     let handler =
-        rustc_session::EarlyDiagCtxt::new(rustc_session::config::ErrorOutputType::default());
+        rustc_session::EarlyDiagCtxt::new(rustc_session::output::ErrorOutputType::default());
     rustc_driver::init_logger(&handler, rustc_log::LoggerConfig::from_env("RUST_LOG"));
     let (format, dst) = parse_args();
     let result = main_with_result(format, &dst);

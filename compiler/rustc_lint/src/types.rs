@@ -1,19 +1,22 @@
 use std::iter;
 
 use rustc_abi::{BackendRepr, TagEncoding, Variants, WrappingRange};
-use rustc_hir::{Expr, ExprKind, HirId, LangItem};
-use rustc_middle::bug;
+use rustc_ast as ast;
+use rustc_ast::util::parser::ExprPrecedence;
+use rustc_attr_ir::find_attr;
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_hir as hir;
+use rustc_hir::{Expr, ExprKind, HirId};
+use rustc_lint_defs::{declare_lint, declare_lint_pass, impl_lint_pass};
 use rustc_middle::ty::layout::{LayoutOf, SizeSkeleton};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
-use rustc_session::{declare_lint, declare_lint_pass, impl_lint_pass};
-use rustc_span::{Span, Symbol, sym};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Unnormalized};
+use rustc_span::{DUMMY_SP, Span, Symbol, bug, sym};
 use tracing::debug;
-use {rustc_ast as ast, rustc_hir as hir};
 
 mod improper_ctypes; // these files do the implementation for ImproperCTypesDefinitions,ImproperCTypesDeclarations
 pub(crate) use improper_ctypes::ImproperCTypesLint;
 
-use crate::lints::{
+use crate::diagnostics::{
     AmbiguousWidePointerComparisons, AmbiguousWidePointerComparisonsAddrMetadataSuggestion,
     AmbiguousWidePointerComparisonsAddrSuggestion, AmbiguousWidePointerComparisonsCastSuggestion,
     AmbiguousWidePointerComparisonsExpectSuggestion, AtomicOrderingFence, AtomicOrderingLoad,
@@ -22,6 +25,7 @@ use crate::lints::{
     UnpredictableFunctionPointerComparisonsSuggestion, UnusedComparisons,
     VariantSizeDifferencesDiag,
 };
+use crate::utils::std_or_core;
 use crate::{LateContext, LateLintPass, LintContext};
 
 mod literal;
@@ -47,7 +51,7 @@ declare_lint! {
     /// removed.
     UNUSED_COMPARISONS,
     Warn,
-    "comparisons made useless by limits of the types involved"
+    "comparisons made useless by limits of the types involved",
 }
 
 declare_lint! {
@@ -68,7 +72,7 @@ declare_lint! {
     /// within the range of its type.
     OVERFLOWING_LITERALS,
     Deny,
-    "literal out of range for its type"
+    "literal out of range for its type",
 }
 
 declare_lint! {
@@ -105,12 +109,12 @@ declare_lint! {
     /// [`Box`]: https://doc.rust-lang.org/std/boxed/index.html
     VARIANT_SIZE_DIFFERENCES,
     Allow,
-    "detects enums with widely varying variant sizes"
+    "detects enums with widely varying variant sizes",
 }
 
 declare_lint! {
-    /// The `invalid_nan_comparisons` lint checks comparison with `f32::NAN` or `f64::NAN`
-    /// as one of the operand.
+    /// The `invalid_nan_comparisons` lint checks comparisons with the `NAN` constants
+    /// of `f16`, `f32`, `f64`, and `f128`.
     ///
     /// ### Example
     ///
@@ -123,11 +127,11 @@ declare_lint! {
     ///
     /// ### Explanation
     ///
-    /// NaN does not compare meaningfully to anything – not
-    /// even itself – so those comparisons are always false.
+    /// NaN compares unequal to every floating-point value, including itself.
+    /// Use the `is_nan` method to check whether a value is NaN.
     INVALID_NAN_COMPARISONS,
     Warn,
-    "detects invalid floating point NaN comparisons"
+    "detects invalid floating point NaN comparisons",
 }
 
 declare_lint! {
@@ -158,7 +162,7 @@ declare_lint! {
     /// The comparison includes metadata which may not be expected.
     AMBIGUOUS_WIDE_POINTER_COMPARISONS,
     Warn,
-    "detects ambiguous wide pointer comparisons"
+    "detects ambiguous wide pointer comparisons",
 }
 
 declare_lint! {
@@ -188,15 +192,20 @@ declare_lint! {
     UNPREDICTABLE_FUNCTION_POINTER_COMPARISONS,
     Warn,
     "detects unpredictable function pointer comparisons",
-    report_in_external_macro
+    report_in_external_macro,
 }
 
 #[derive(Copy, Clone, Default)]
 pub(crate) struct TypeLimits {
-    /// Id of the last visited negated expression
-    negated_expr_id: Option<hir::HirId>,
-    /// Span of the last visited negated expression
-    negated_expr_span: Option<Span>,
+    last_visited_negation: Option<NegationInfo>,
+}
+
+#[derive(Copy, Clone)]
+struct NegationInfo {
+    /// A negation expression (a `rustc_hir::ExprKind::Unary`)
+    negation_span: Span,
+    /// The operand of the negation expression.
+    negated_id: hir::HirId,
 }
 
 impl_lint_pass!(TypeLimits => [
@@ -209,7 +218,7 @@ impl_lint_pass!(TypeLimits => [
 
 impl TypeLimits {
     pub(crate) fn new() -> TypeLimits {
-        TypeLimits { negated_expr_id: None, negated_expr_span: None }
+        TypeLimits { last_visited_negation: None }
     }
 }
 
@@ -220,59 +229,124 @@ fn lint_nan<'tcx>(
     l: &'tcx hir::Expr<'tcx>,
     r: &'tcx hir::Expr<'tcx>,
 ) {
-    fn is_nan(cx: &LateContext<'_>, expr: &hir::Expr<'_>) -> bool {
-        let expr = expr.peel_blocks().peel_borrows();
-        match expr.kind {
-            ExprKind::Path(qpath) => {
-                let Some(def_id) = cx.typeck_results().qpath_res(&qpath, expr.hir_id).opt_def_id()
-                else {
-                    return false;
-                };
-
-                matches!(
-                    cx.tcx.get_diagnostic_name(def_id),
-                    Some(sym::f16_nan | sym::f32_nan | sym::f64_nan | sym::f128_nan)
-                )
+    fn nan_ty(cx: &LateContext<'_>, mut expr: &hir::Expr<'_>) -> Option<ty::FloatTy> {
+        loop {
+            expr = expr.peel_blocks();
+            match expr.kind {
+                ExprKind::AddrOf(.., inner) => expr = inner,
+                _ => break,
             }
-            _ => false,
+        }
+        let ExprKind::Path(qpath) = expr.kind else { return None };
+        let def_id = cx.typeck_results().qpath_res(&qpath, expr.hir_id).opt_def_id()?;
+        Some(match cx.tcx.get_diagnostic_name(def_id)? {
+            sym::f16_nan => ty::FloatTy::F16,
+            sym::f32_nan => ty::FloatTy::F32,
+            sym::f64_nan => ty::FloatTy::F64,
+            sym::f128_nan => ty::FloatTy::F128,
+            _ => return None,
+        })
+    }
+
+    fn nan_method_path(
+        cx: &LateContext<'_>,
+        mut nan: &hir::Expr<'_>,
+        float_ty: ty::FloatTy,
+        cmp_span: Span,
+    ) -> Option<String> {
+        loop {
+            match nan.kind {
+                ExprKind::AddrOf(.., inner) => nan = inner,
+                ExprKind::Block(block, _) if block.stmts.is_empty() => nan = block.expr?,
+                _ => break,
+            }
+        }
+        let ExprKind::Path(hir::QPath::TypeRelative(ty, _)) = nan.kind else {
+            return None;
+        };
+        if !ty.span.from_expansion() && cmp_span.contains(ty.span) {
+            let ty = cx.sess().source_map().span_to_snippet(ty.span).ok()?;
+            Some(format!("<{ty}>::is_nan"))
+        } else if matches!(float_ty, ty::FloatTy::F32 | ty::FloatTy::F64) {
+            let krate = std_or_core(cx)?;
+            Some(format!("::{krate}::primitive::{}::is_nan", float_ty.name_str()))
+        } else {
+            None
         }
     }
 
-    fn eq_ne(
-        e: &hir::Expr<'_>,
-        l: &hir::Expr<'_>,
-        r: &hir::Expr<'_>,
-        f: impl FnOnce(Span, Span) -> InvalidNanComparisonsSuggestion,
-    ) -> InvalidNanComparisons {
-        let suggestion = if let Some(l_span) = l.span.find_ancestor_inside(e.span)
-            && let Some(r_span) = r.span.find_ancestor_inside(e.span)
-        {
-            f(l_span, r_span)
+    fn eq_ne_suggestion<'a>(
+        cx: &LateContext<'a>,
+        cmp: &'a hir::Expr<'a>,
+        value: &'a hir::Expr<'a>,
+        nan: &'a hir::Expr<'a>,
+        float_ty: ty::FloatTy,
+        is_ne: bool,
+    ) -> InvalidNanComparisonsSuggestion {
+        if cmp.span.from_expansion() {
+            return InvalidNanComparisonsSuggestion::Spanless;
+        }
+        let (Some(value_span), Some(nan_span)) = (
+            value.span.find_ancestor_inside_same_ctxt(cmp.span),
+            nan.span.find_ancestor_inside_same_ctxt(cmp.span),
+        ) else {
+            return InvalidNanComparisonsSuggestion::Spanless;
+        };
+        if value_span.overlaps(nan_span) {
+            return InvalidNanComparisonsSuggestion::Spanless;
+        }
+        let remove_nan = if nan_span.lo() < value_span.lo() {
+            nan_span.until(value_span)
         } else {
-            InvalidNanComparisonsSuggestion::Spanless
+            value_span.shrink_to_hi().to(nan_span)
         };
 
-        InvalidNanComparisons::EqNe { suggestion }
+        let Some(mut ty) = cx.typeck_results().expr_ty_opt(value) else {
+            return InvalidNanComparisonsSuggestion::Spanless;
+        };
+        let mut deref_count = 0;
+        while let ty::Ref(_, inner, _) = ty.kind() {
+            deref_count += 1;
+            ty = inner;
+        }
+        let neg = if is_ne { "!" } else { "" };
+        let Some(method_path) = nan_method_path(cx, nan, float_ty, cmp.span) else {
+            return InvalidNanComparisonsSuggestion::Spanless;
+        };
+        let (open, suffix) = if deref_count != 0 && cx.precedence(value) < ExprPrecedence::Prefix {
+            ("(", "))")
+        } else {
+            ("", ")")
+        };
+        InvalidNanComparisonsSuggestion::Ufcs {
+            prefix: format!("{neg}{method_path}({}{open}", "*".repeat(deref_count)),
+            prefix_span: value_span.shrink_to_lo(),
+            suffix,
+            close_span: value_span.shrink_to_hi(),
+            remove_nan,
+        }
     }
 
+    let Some((value, nan, float_ty)) = nan_ty(cx, l)
+        .map(|float_ty| (r, l, float_ty))
+        .or_else(|| nan_ty(cx, r).map(|float_ty| (l, r, float_ty)))
+    else {
+        return;
+    };
+    let typeck_results = cx.typeck_results();
+    // Custom comparison implementations need not follow primitive float NaN semantics.
+    if ![l, r].into_iter().all(|operand| {
+        typeck_results
+            .expr_ty_opt(operand)
+            .is_some_and(|ty| matches!(ty.peel_refs().kind(), ty::Float(fty) if fty == float_ty))
+    }) {
+        return;
+    }
     let lint = match binop {
-        hir::BinOpKind::Eq | hir::BinOpKind::Ne if is_nan(cx, l) => {
-            eq_ne(e, l, r, |l_span, r_span| InvalidNanComparisonsSuggestion::Spanful {
-                nan_plus_binop: l_span.until(r_span),
-                float: r_span.shrink_to_hi(),
-                neg: (binop == hir::BinOpKind::Ne).then(|| r_span.shrink_to_lo()),
-            })
-        }
-        hir::BinOpKind::Eq | hir::BinOpKind::Ne if is_nan(cx, r) => {
-            eq_ne(e, l, r, |l_span, r_span| InvalidNanComparisonsSuggestion::Spanful {
-                nan_plus_binop: l_span.shrink_to_hi().to(r_span),
-                float: l_span.shrink_to_hi(),
-                neg: (binop == hir::BinOpKind::Ne).then(|| l_span.shrink_to_lo()),
-            })
-        }
-        hir::BinOpKind::Lt | hir::BinOpKind::Le | hir::BinOpKind::Gt | hir::BinOpKind::Ge
-            if is_nan(cx, l) || is_nan(cx, r) =>
-        {
+        hir::BinOpKind::Eq | hir::BinOpKind::Ne => InvalidNanComparisons::EqNe {
+            suggestion: eq_ne_suggestion(cx, e, value, nan, float_ty, binop == hir::BinOpKind::Ne),
+        },
+        hir::BinOpKind::Lt | hir::BinOpKind::Le | hir::BinOpKind::Gt | hir::BinOpKind::Ge => {
             InvalidNanComparisons::LtLeGtGe
         }
         _ => return,
@@ -303,22 +377,23 @@ fn lint_wide_pointer<'tcx>(
         // here we remove any "implicit" references and count the number
         // of them to correctly suggest the right number of deref
         while let ty::Ref(_, inner_ty, _) = ty.kind() {
-            ty = *inner_ty;
+            ty = inner_ty;
             refs += 1;
         }
 
         // get the inner type of a pointer (or akin)
         let mut modifiers = String::new();
         ty = match ty.kind() {
-            ty::RawPtr(ty, _) => *ty,
-            ty::Adt(def, args) if cx.tcx.is_diagnostic_item(sym::NonNull, def.did()) => {
+            ty::RawPtr(ty, _) => ty,
+            ty::Adt(def, args) if cx.tcx.is_lang_item(def.did(), LangItem::NonNull) => {
                 modifiers.push_str(".as_ptr()");
                 args.type_at(0)
             }
             _ => return None,
         };
 
-        (!ty.is_sized(cx.tcx, cx.typing_env()))
+        // NB: pointers to `Code` are handled by `lint_fn_pointer`.
+        (!ty.is_sized(cx.tcx, cx.typing_env()) && !ty.is_lang_item(cx.tcx, LangItem::Code))
             .then(|| (refs, modifiers, matches!(ty.kind(), ty::Dynamic(_, _))))
     };
 
@@ -340,13 +415,21 @@ fn lint_wide_pointer<'tcx>(
         return;
     };
 
+    let Some(krate) = std_or_core(cx) else {
+        return cx.emit_span_lint(
+            AMBIGUOUS_WIDE_POINTER_COMPARISONS,
+            e.span,
+            AmbiguousWidePointerComparisons::Warn,
+        );
+    };
+
     let (Some(l_span), Some(r_span)) =
         (l.span.find_ancestor_inside(e.span), r.span.find_ancestor_inside(e.span))
     else {
         return cx.emit_span_lint(
             AMBIGUOUS_WIDE_POINTER_COMPARISONS,
             e.span,
-            AmbiguousWidePointerComparisons::Spanless,
+            AmbiguousWidePointerComparisons::Spanless { krate },
         );
     };
 
@@ -372,6 +455,7 @@ fn lint_wide_pointer<'tcx>(
             AmbiguousWidePointerComparisons::SpanfulEq {
                 addr_metadata_suggestion: (!is_dyn_comparison).then(|| {
                     AmbiguousWidePointerComparisonsAddrMetadataSuggestion {
+                        krate,
                         ne,
                         deref_left,
                         deref_right,
@@ -383,6 +467,7 @@ fn lint_wide_pointer<'tcx>(
                     }
                 }),
                 addr_suggestion: AmbiguousWidePointerComparisonsAddrSuggestion {
+                    krate,
                     ne,
                     deref_left,
                     deref_right,
@@ -429,12 +514,25 @@ fn lint_fn_pointer<'tcx>(
         let mut refs = 0;
 
         while let ty::Ref(_, inner_ty, _) = ty.kind() {
-            ty = *inner_ty;
+            ty = inner_ty;
             refs += 1;
         }
 
         (ty, refs)
     };
+
+    // *const/mut Code, NonNull<code>
+    let is_code_ptr = |ty: Ty<'tcx>| match ty.kind() {
+        ty::RawPtr(t, _) => t.is_lang_item(cx.tcx, LangItem::Code),
+        ty::Adt(def, args) if cx.tcx.is_lang_item(def.did(), LangItem::NonNull) => {
+            args.type_at(0).is_lang_item(cx.tcx, LangItem::Code)
+        }
+        _ => false,
+    };
+
+    let is_like_fn_ptr = |ty: Ty<'tcx>| ty.is_fn() || is_code_ptr(ty);
+
+    let is_option_of_like_fn_ptr = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Adt(def, args) if cx.tcx.is_lang_item(def.did(), LangItem::Option) && is_like_fn_ptr(args.type_at(0)));
 
     // Left and right operands can have borrows, remove them
     let l = l.peel_borrows();
@@ -448,69 +546,44 @@ fn lint_fn_pointer<'tcx>(
     let (l_ty, l_ty_refs) = peel_refs(l_ty);
     let (r_ty, r_ty_refs) = peel_refs(r_ty);
 
-    if l_ty.is_fn() && r_ty.is_fn() {
-        // both operands are function pointers, fallthrough
-    } else if let ty::Adt(l_def, l_args) = l_ty.kind()
-        && let ty::Adt(r_def, r_args) = r_ty.kind()
-        && cx.tcx.is_lang_item(l_def.did(), LangItem::Option)
-        && cx.tcx.is_lang_item(r_def.did(), LangItem::Option)
-        && let Some(l_some_arg) = l_args.get(0)
-        && let Some(r_some_arg) = r_args.get(0)
-        && l_some_arg.expect_ty().is_fn()
-        && r_some_arg.expect_ty().is_fn()
+    if (is_like_fn_ptr(l_ty) && is_like_fn_ptr(r_ty))
+        || (is_option_of_like_fn_ptr(l_ty) && is_option_of_like_fn_ptr(r_ty))
     {
-        // both operands are `Option<{function ptr}>`
-        return cx.emit_span_lint(
-            UNPREDICTABLE_FUNCTION_POINTER_COMPARISONS,
-            e.span,
-            UnpredictableFunctionPointerComparisons::Warn,
-        );
+        // both operands are vaguely function pointer shaped, fallthrough
     } else {
         // types are not function pointers, nothing to do
         return;
     }
 
-    // Let's try to suggest `ptr::fn_addr_eq` if/when possible.
+    // If the comparison is either == or !=, both types are functions (and not NonNull<Code>, etc),
+    // spans for left and right operators are available, and std/core crate can be found suggest
+    // using `fn_addr_eq`.
+    //
+    // Otherwise just show a warning.
+    let lint = if matches!(cmpop, ComparisonOp::BinOp(hir::BinOpKind::Eq | hir::BinOpKind::Ne))
+        && l_ty.is_fn()
+        && r_ty.is_fn()
+        && let Some(l_span) = l.span.find_ancestor_inside(e.span)
+        && let Some(r_span) = r.span.find_ancestor_inside(e.span)
+        && let Some(krate) = std_or_core(cx)
+    {
+        let ne = if cmpop == ComparisonOp::BinOp(hir::BinOpKind::Ne) { "!" } else { "" };
 
-    let is_eq_ne = matches!(cmpop, ComparisonOp::BinOp(hir::BinOpKind::Eq | hir::BinOpKind::Ne));
+        // `ptr::fn_addr_eq` only works with raw pointer, deref any references.
+        let deref_left = "*".repeat(l_ty_refs);
+        let deref_right = "*".repeat(r_ty_refs);
 
-    if !is_eq_ne {
-        // Neither `==` nor `!=`, we can't suggest `ptr::fn_addr_eq`, just show the warning.
-        return cx.emit_span_lint(
-            UNPREDICTABLE_FUNCTION_POINTER_COMPARISONS,
-            e.span,
-            UnpredictableFunctionPointerComparisons::Warn,
-        );
-    }
+        let left = e.span.shrink_to_lo().until(l_span.shrink_to_lo());
+        let middle = l_span.shrink_to_hi().until(r_span.shrink_to_lo());
+        let right = r_span.shrink_to_hi().until(e.span.shrink_to_hi());
 
-    let (Some(l_span), Some(r_span)) =
-        (l.span.find_ancestor_inside(e.span), r.span.find_ancestor_inside(e.span))
-    else {
-        // No appropriate spans for the left and right operands, just show the warning.
-        return cx.emit_span_lint(
-            UNPREDICTABLE_FUNCTION_POINTER_COMPARISONS,
-            e.span,
-            UnpredictableFunctionPointerComparisons::Warn,
-        );
-    };
-
-    let ne = if cmpop == ComparisonOp::BinOp(hir::BinOpKind::Ne) { "!" } else { "" };
-
-    // `ptr::fn_addr_eq` only works with raw pointer, deref any references.
-    let deref_left = &*"*".repeat(l_ty_refs);
-    let deref_right = &*"*".repeat(r_ty_refs);
-
-    let left = e.span.shrink_to_lo().until(l_span.shrink_to_lo());
-    let middle = l_span.shrink_to_hi().until(r_span.shrink_to_lo());
-    let right = r_span.shrink_to_hi().until(e.span.shrink_to_hi());
-
-    let sugg =
         // We only check for a right cast as `FnDef` == `FnPtr` is not possible,
         // only `FnPtr == FnDef` is possible.
-        if !r_ty.is_fn_ptr() {
+        let sugg = if !r_ty.is_fn_ptr() {
             let fn_sig = r_ty.fn_sig(cx.tcx);
 
             UnpredictableFunctionPointerComparisonsSuggestion::FnAddrEqWithCast {
+                krate,
                 ne,
                 fn_sig,
                 deref_left,
@@ -521,6 +594,7 @@ fn lint_fn_pointer<'tcx>(
             }
         } else {
             UnpredictableFunctionPointerComparisonsSuggestion::FnAddrEq {
+                krate,
                 ne,
                 deref_left,
                 deref_right,
@@ -530,30 +604,41 @@ fn lint_fn_pointer<'tcx>(
             }
         };
 
-    cx.emit_span_lint(
-        UNPREDICTABLE_FUNCTION_POINTER_COMPARISONS,
-        e.span,
-        UnpredictableFunctionPointerComparisons::Suggestion { sugg },
-    );
+        UnpredictableFunctionPointerComparisons::Suggestion { sugg }
+    } else {
+        UnpredictableFunctionPointerComparisons::Warn
+    };
+
+    cx.emit_span_lint(UNPREDICTABLE_FUNCTION_POINTER_COMPARISONS, e.span, lint);
 }
 
 impl<'tcx> LateLintPass<'tcx> for TypeLimits {
-    fn check_lit(&mut self, cx: &LateContext<'tcx>, hir_id: HirId, lit: hir::Lit, negated: bool) {
-        if negated {
-            self.negated_expr_id = Some(hir_id);
-            self.negated_expr_span = Some(lit.span);
-        }
-        lint_literal(cx, self, hir_id, lit.span, &lit, negated);
+    fn check_lit(
+        &mut self,
+        cx: &LateContext<'tcx>,
+        hir_id: HirId,
+        lit: hir::Lit,
+        is_negated_pat: bool,
+    ) {
+        let surrounding_negation = if is_negated_pat {
+            // In this case, lit.span refers to a `rustc_hir::hir::PatExprKind::Lit`,
+            // which includes the minus sign in front.
+            Some(lit.span)
+        } else if let Some(negation_info) = self.last_visited_negation
+            && negation_info.negated_id == hir_id
+        {
+            Some(negation_info.negation_span)
+        } else {
+            None
+        };
+        lint_literal(cx, hir_id, lit.span, &lit, surrounding_negation);
     }
 
     fn check_expr(&mut self, cx: &LateContext<'tcx>, e: &'tcx hir::Expr<'tcx>) {
         match e.kind {
             hir::ExprKind::Unary(hir::UnOp::Neg, expr) => {
-                // Propagate negation, if the negation itself isn't negated
-                if self.negated_expr_id != Some(e.hir_id) {
-                    self.negated_expr_id = Some(expr.hir_id);
-                    self.negated_expr_span = Some(e.span);
-                }
+                self.last_visited_negation =
+                    Some(NegationInfo { negation_span: e.span, negated_id: expr.hir_id });
             }
             hir::ExprKind::Binary(binop, ref l, ref r) => {
                 if is_comparison(binop.node) {
@@ -622,7 +707,7 @@ impl<'tcx> LateLintPass<'tcx> for TypeLimits {
             // Normalize the binop so that the literal is always on the RHS in
             // the comparison
             let norm_binop = if swap { rev_binop(binop) } else { binop };
-            match *cx.typeck_results().node_type(expr.hir_id).kind() {
+            match cx.typeck_results().node_type(expr.hir_id).kind() {
                 ty::Int(int_ty) => {
                     let (min, max) = int_ty_range(int_ty);
                     let lit_val: i128 = match lit.kind {
@@ -686,7 +771,7 @@ pub(crate) fn nonnull_optimization_guaranteed<'tcx>(
     tcx: TyCtxt<'tcx>,
     def: ty::AdtDef<'tcx>,
 ) -> bool {
-    tcx.has_attr(def.did(), sym::rustc_nonnull_optimization_guaranteed)
+    find_attr!(tcx, def.did(), RustcNonnullOptimizationGuaranteed)
 }
 
 /// `repr(transparent)` structs can have a single non-1-ZST field, this function returns that
@@ -697,7 +782,7 @@ pub(crate) fn transparent_newtype_field<'a, 'tcx>(
 ) -> Option<&'a ty::FieldDef> {
     let typing_env = ty::TypingEnv::non_body_analysis(tcx, variant.def_id);
     variant.fields.iter().find(|field| {
-        let field_ty = tcx.type_of(field.did).instantiate_identity();
+        let field_ty = tcx.type_of(field.did).instantiate_identity().skip_norm_wip();
         let is_1zst =
             tcx.layout_of(typing_env.as_query_input(field_ty)).is_ok_and(|layout| layout.is_1zst());
         !is_1zst
@@ -710,14 +795,14 @@ fn ty_is_known_nonnull<'tcx>(
     typing_env: ty::TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> bool {
-    let ty = tcx.try_normalize_erasing_regions(typing_env, ty).unwrap_or(ty);
+    let ty = tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new_wip(ty)).unwrap_or(ty);
 
     match ty.kind() {
         ty::FnPtr(..) => true,
         ty::Ref(..) => true,
         ty::Adt(def, _) if def.is_box() => true,
         ty::Adt(def, args) if def.repr().transparent() && !def.is_union() => {
-            let marked_non_null = nonnull_optimization_guaranteed(tcx, *def);
+            let marked_non_null = nonnull_optimization_guaranteed(tcx, def);
 
             if marked_non_null {
                 return true;
@@ -728,14 +813,13 @@ fn ty_is_known_nonnull<'tcx>(
                 return false;
             }
 
-            def.variants()
-                .iter()
-                .filter_map(|variant| transparent_newtype_field(tcx, variant))
-                .any(|field| ty_is_known_nonnull(tcx, typing_env, field.ty(tcx, args)))
+            def.variants().iter().filter_map(|variant| transparent_newtype_field(tcx, variant)).any(
+                |field| ty_is_known_nonnull(tcx, typing_env, field.ty(tcx, args).skip_norm_wip()),
+            )
         }
         ty::Pat(base, pat) => {
-            ty_is_known_nonnull(tcx, typing_env, *base)
-                || pat_ty_is_known_nonnull(tcx, typing_env, *pat)
+            ty_is_known_nonnull(tcx, typing_env, base)
+                || pat_ty_is_known_nonnull(tcx, typing_env, pat)
         }
         _ => false,
     }
@@ -746,24 +830,23 @@ fn pat_ty_is_known_nonnull<'tcx>(
     typing_env: ty::TypingEnv<'tcx>,
     pat: ty::Pattern<'tcx>,
 ) -> bool {
-    Option::unwrap_or_default(
-        try {
-            match *pat {
-                ty::PatternKind::Range { start, end } => {
-                    let start = start.try_to_value()?.try_to_bits(tcx, typing_env)?;
-                    let end = end.try_to_value()?.try_to_bits(tcx, typing_env)?;
+    try {
+        match *pat {
+            ty::PatternKind::Range { start, end } => {
+                let start = start.try_to_value()?.try_to_bits(tcx, typing_env)?;
+                let end = end.try_to_value()?.try_to_bits(tcx, typing_env)?;
 
-                    // This also works for negative numbers, as we just need
-                    // to ensure we aren't wrapping over zero.
-                    start > 0 && end >= start
-                }
-                ty::PatternKind::NotNull => true,
-                ty::PatternKind::Or(patterns) => {
-                    patterns.iter().all(|pat| pat_ty_is_known_nonnull(tcx, typing_env, pat))
-                }
+                // This also works for negative numbers, as we just need
+                // to ensure we aren't wrapping over zero.
+                start > 0 && end >= start
             }
-        },
-    )
+            ty::PatternKind::NotNull => true,
+            ty::PatternKind::Or(patterns) => {
+                patterns.iter().all(|pat| pat_ty_is_known_nonnull(tcx, typing_env, pat))
+            }
+        }
+    }
+    .unwrap_or_default()
 }
 
 /// Given a non-null scalar (or transparent) type `ty`, return the nullable version of that type.
@@ -773,9 +856,9 @@ fn get_nullable_type<'tcx>(
     typing_env: ty::TypingEnv<'tcx>,
     ty: Ty<'tcx>,
 ) -> Option<Ty<'tcx>> {
-    let ty = tcx.try_normalize_erasing_regions(typing_env, ty).unwrap_or(ty);
+    let ty = tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new_wip(ty)).unwrap_or(ty);
 
-    Some(match *ty.kind() {
+    Some(match ty.kind() {
         ty::Adt(field_def, field_args) => {
             let inner_field_ty = {
                 let mut first_non_zst_ty =
@@ -789,11 +872,12 @@ fn get_nullable_type<'tcx>(
                     .next_back()
                     .expect("No non-zst fields in transparent type.")
                     .ty(tcx, field_args)
+                    .skip_norm_wip()
             };
             return get_nullable_type(tcx, typing_env, inner_field_ty);
         }
         ty::Pat(base, ..) => return get_nullable_type(tcx, typing_env, base),
-        ty::Int(_) | ty::Uint(_) | ty::RawPtr(..) => ty,
+        ty::Int(_) | ty::Uint(_) | ty::Char | ty::RawPtr(..) => ty,
         // As these types are always non-null, the nullable equivalent of
         // `Option<T>` of these types are their raw pointer counterparts.
         ty::Ref(_region, ty, mutbl) => Ty::new_ptr(tcx, ty, mutbl),
@@ -852,10 +936,10 @@ pub(crate) fn repr_nullable_ptr<'tcx>(
         ty::Adt(ty_def, args) => {
             let field_ty = match &ty_def.variants().raw[..] {
                 [var_one, var_two] => match (&var_one.fields.raw[..], &var_two.fields.raw[..]) {
-                    ([], [field]) | ([field], []) => field.ty(tcx, args),
+                    ([], [field]) | ([field], []) => field.ty(tcx, args).skip_norm_wip(),
                     ([field1], [field2]) => {
-                        let ty1 = field1.ty(tcx, args);
-                        let ty2 = field2.ty(tcx, args);
+                        let ty1 = field1.ty(tcx, args).skip_norm_wip();
+                        let ty2 = field2.ty(tcx, args).skip_norm_wip();
 
                         if is_niche_optimization_candidate(tcx, typing_env, ty1) {
                             ty2
@@ -877,8 +961,9 @@ pub(crate) fn repr_nullable_ptr<'tcx>(
             // At this point, the field's type is known to be nonnull and the parent enum is Option-like.
             // If the computed size for the field and the enum are different, the nonnull optimization isn't
             // being applied (and we've got a problem somewhere).
-            let compute_size_skeleton = |t| SizeSkeleton::compute(t, tcx, typing_env).ok();
-            if !compute_size_skeleton(ty)?.same_size(compute_size_skeleton(field_ty)?) {
+            let compute_size_skeleton =
+                |t| SizeSkeleton::compute(t, tcx, typing_env, DUMMY_SP).ok();
+            if !compute_size_skeleton(ty)?.same_size(&compute_size_skeleton(field_ty)?) {
                 bug!("improper_ctypes: Option nonnull optimization not applied?");
             }
 
@@ -894,10 +979,14 @@ pub(crate) fn repr_nullable_ptr<'tcx>(
                     WrappingRange { start: 0, end }
                         if end == field_ty_scalar.size(&tcx).unsigned_int_max() - 1 =>
                     {
-                        return Some(get_nullable_type(tcx, typing_env, field_ty).unwrap());
+                        return Some(get_nullable_type(tcx, typing_env, field_ty).expect(
+                            "known non-null scalar type should have a nullable representation",
+                        ));
                     }
                     WrappingRange { start: 1, .. } => {
-                        return Some(get_nullable_type(tcx, typing_env, field_ty).unwrap());
+                        return Some(get_nullable_type(tcx, typing_env, field_ty).expect(
+                            "known non-null scalar type should have a nullable representation",
+                        ));
                     }
                     WrappingRange { start, end } => {
                         unreachable!("Unhandled start and end range: ({}, {})", start, end)
@@ -906,7 +995,7 @@ pub(crate) fn repr_nullable_ptr<'tcx>(
             }
             None
         }
-        ty::Pat(base, pat) => get_nullable_type_from_pat(tcx, typing_env, *base, *pat),
+        ty::Pat(base, pat) => get_nullable_type_from_pat(tcx, typing_env, base, pat),
         _ => None,
     }
 }
@@ -936,7 +1025,7 @@ declare_lint_pass!(VariantSizeDifferences => [VARIANT_SIZE_DIFFERENCES]);
 impl<'tcx> LateLintPass<'tcx> for VariantSizeDifferences {
     fn check_item(&mut self, cx: &LateContext<'_>, it: &hir::Item<'_>) {
         if let hir::ItemKind::Enum(_, _, ref enum_definition) = it.kind {
-            let t = cx.tcx.type_of(it.owner_id).instantiate_identity();
+            let t = cx.tcx.type_of(it.owner_id).instantiate_identity().skip_norm_wip();
             let ty = cx.tcx.erase_and_anonymize_regions(t);
             let Ok(layout) = cx.layout_of(ty) else { return };
             let Variants::Multiple { tag_encoding: TagEncoding::Direct, tag, variants, .. } =
@@ -1026,7 +1115,7 @@ declare_lint! {
     ///   `AtomicType::try_update`.
     INVALID_ATOMIC_ORDERING,
     Deny,
-    "usage of invalid atomic ordering in atomic operations and memory fences"
+    "usage of invalid atomic ordering in atomic operations and memory fences",
 }
 
 declare_lint_pass!(InvalidAtomicOrdering => [INVALID_ATOMIC_ORDERING]);
@@ -1037,31 +1126,13 @@ impl InvalidAtomicOrdering {
         expr: &Expr<'hir>,
         recognized_names: &[Symbol], // used for fast path calculation
     ) -> Option<(Symbol, &'hir [Expr<'hir>])> {
-        const ATOMIC_TYPES: &[Symbol] = &[
-            sym::AtomicBool,
-            sym::AtomicPtr,
-            sym::AtomicUsize,
-            sym::AtomicU8,
-            sym::AtomicU16,
-            sym::AtomicU32,
-            sym::AtomicU64,
-            sym::AtomicU128,
-            sym::AtomicIsize,
-            sym::AtomicI8,
-            sym::AtomicI16,
-            sym::AtomicI32,
-            sym::AtomicI64,
-            sym::AtomicI128,
-        ];
         if let ExprKind::MethodCall(method_path, _, args, _) = &expr.kind
             && recognized_names.contains(&method_path.ident.name)
             && let Some(m_def_id) = cx.typeck_results().type_dependent_def_id(expr.hir_id)
             // skip extension traits, only lint functions from the standard library
             && let Some(impl_did) = cx.tcx.inherent_impl_of_assoc(m_def_id)
-            && let Some(adt) = cx.tcx.type_of(impl_did).instantiate_identity().ty_adt_def()
-            && let parent = cx.tcx.parent(adt.did())
-            && cx.tcx.is_diagnostic_item(sym::atomic_mod, parent)
-            && ATOMIC_TYPES.contains(&cx.tcx.item_name(adt.did()))
+            && let Some(adt) = cx.tcx.type_of(impl_did).instantiate_identity().skip_norm_wip().ty_adt_def()
+            && cx.tcx.is_diagnostic_item(sym::Atomic, adt.did())
         {
             return Some((method_path.ident.name, args));
         }

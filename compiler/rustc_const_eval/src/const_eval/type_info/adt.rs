@@ -1,0 +1,152 @@
+use rustc_abi::FieldIdx;
+use rustc_infer::infer::TyCtxtInferExt;
+use rustc_infer::traits::{Obligation, ObligationCause};
+use rustc_middle::ty::layout::{HasTyCtxt, HasTypingEnv};
+use rustc_middle::ty::{
+    self, AssocItem, AssocTag, Const, ConstKind, GenericArgKind, GenericArgs, Region, Ty,
+    TypeVisitableExt,
+};
+use rustc_span::{DUMMY_SP, Ident, Symbol, bug, span_bug, sym};
+use rustc_trait_selection::traits::ObligationCtxt;
+
+use crate::const_eval::CompileTimeMachine;
+use crate::interpret::{
+    CtfeProvenance, InterpCx, InterpResult, MPlaceTy, Projectable, Writeable, interp_ok,
+};
+
+impl<'tcx> InterpCx<'tcx, CompileTimeMachine<'tcx>> {
+    pub(super) fn write_generics(
+        &mut self,
+        place: &impl Writeable<'tcx, CtfeProvenance>,
+        generics: GenericArgs<'tcx>,
+    ) -> InterpResult<'tcx> {
+        self.allocate_fill_and_write_slice_ptr(place, generics.len() as u64, |this, i, place| {
+            match generics[i as usize].kind() {
+                GenericArgKind::Lifetime(region) => this.write_generic_lifetime(region, place),
+                GenericArgKind::Type(ty) => this.write_generic_type(ty, place),
+                GenericArgKind::Const(c) => this.write_generic_const(c, place),
+            }
+        })
+    }
+
+    fn write_generic_lifetime(
+        &mut self,
+        _region: Region<'tcx>,
+        place: MPlaceTy<'tcx>,
+    ) -> InterpResult<'tcx> {
+        let (variant_idx, _) = self.project_downcast_named(&place, sym::Lifetime)?;
+        self.write_discriminant(variant_idx, &place)?;
+        interp_ok(())
+    }
+
+    fn write_generic_type(&mut self, ty: Ty<'tcx>, place: MPlaceTy<'tcx>) -> InterpResult<'tcx> {
+        let (variant_idx, variant_place) = self.project_downcast_named(&place, sym::Type)?;
+        let generic_type_place = self.project_field(&variant_place, FieldIdx::ZERO)?;
+
+        for (field_idx, field_def) in generic_type_place
+            .layout()
+            .ty
+            .ty_adt_def()
+            .unwrap()
+            .non_enum_variant()
+            .fields
+            .iter_enumerated()
+        {
+            let field_place = self.project_field(&generic_type_place, field_idx)?;
+            match field_def.name {
+                sym::ty => self.write_type_id(ty, &field_place)?,
+                other => span_bug!(self.tcx.def_span(field_def.did), "unimplemented field {other}"),
+            }
+        }
+
+        self.write_discriminant(variant_idx, &place)?;
+        interp_ok(())
+    }
+
+    fn write_generic_const(&mut self, c: Const<'tcx>, place: MPlaceTy<'tcx>) -> InterpResult<'tcx> {
+        let ConstKind::Value(c) = c.kind() else { bug!("expected a computed const, got {c:?}") };
+
+        let (variant_idx, variant_place) = self.project_downcast_named(&place, sym::Const)?;
+        let const_place = self.project_field(&variant_place, FieldIdx::ZERO)?;
+
+        for (field_idx, field_def) in const_place
+            .layout()
+            .ty
+            .ty_adt_def()
+            .unwrap()
+            .non_enum_variant()
+            .fields
+            .iter_enumerated()
+        {
+            let field_place = self.project_field(&const_place, field_idx)?;
+            match field_def.name {
+                sym::ty => self.write_type_id(c.ty, &field_place)?,
+                other => span_bug!(self.tcx.def_span(field_def.did), "unimplemented field {other}"),
+            }
+        }
+
+        self.write_discriminant(variant_idx, &place)?;
+        interp_ok(())
+    }
+
+    pub(crate) fn get_vis_impl_item(
+        &self,
+        ty: Ty<'tcx>,
+        tag: AssocTag,
+        name: Symbol,
+    ) -> Option<(AssocItem, ty::GenericArgs<'tcx>)> {
+        let const_id = self.stack()[0].instance().def_id();
+        let tcx = self.tcx();
+
+        // generic args are going to be used below by equating `ty`
+        // with the self-type of the found impls
+        let ty::Adt(def, _) = ty.kind() else {
+            return None;
+        };
+
+        tcx.inherent_impls(def.did()).iter().find_map(move |&impl_id| {
+            let item = tcx.associated_items(impl_id).find_by_ident_and_kind(
+                tcx,
+                Ident::with_dummy_span(name),
+                tag,
+                def.did(),
+            )?;
+
+            if !item.visibility(tcx).is_accessible_from(const_id, tcx) {
+                return None;
+            }
+
+            let (infcx, param_env) = tcx.infer_ctxt().build_with_typing_env(self.typing_env());
+            let ocx = ObligationCtxt::new(&infcx);
+            let cause = ObligationCause::dummy();
+
+            let impl_args = infcx.fresh_args_for_item(DUMMY_SP, impl_id);
+
+            let impl_self_ty = tcx.type_of(impl_id).instantiate(tcx, impl_args).skip_norm_wip();
+
+            ocx.eq(&cause, param_env, impl_self_ty, ty).ok()?;
+
+            for (clause, _) in tcx.clauses_of(impl_id).instantiate(tcx, impl_args) {
+                let obligation = Obligation::new(
+                    tcx,
+                    cause.clone(),
+                    param_env,
+                    ocx.normalize(&cause, param_env, clause),
+                );
+                ocx.register_obligation(obligation);
+            }
+
+            if !ocx.try_evaluate_obligations().no_errors() {
+                return None;
+            }
+
+            let impl_args = infcx.deeply_resolve_ignoring_regions(impl_args);
+
+            if impl_args.has_infer() {
+                return None;
+            }
+
+            Some((*item, impl_args))
+        })
+    }
+}

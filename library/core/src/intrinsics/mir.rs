@@ -4,7 +4,7 @@
 //! this feature, turn back. This is *exceptionally* unstable. There is no attempt at all to make
 //! anything work besides those things which the rustc test suite happened to need. If you make a
 //! typo you'll probably ICE. Really, this is not the solution to your problems. Consider instead
-//! supporting the [stable MIR project group](https://github.com/rust-lang/project-stable-mir).
+//! supporting the [rustc public project group](https://github.com/rust-lang/rustc_public).
 //!
 //! The documentation for this module describes how to use this feature. If you are interested in
 //! hacking on the implementation, most of that documentation lives at
@@ -62,7 +62,9 @@
 //!
 //! # Examples
 //!
-//! ```rust
+#![cfg_attr(panic = "unwind", doc = "```rust")]
+// This test can't support panic=abort because it generates an UnwindContinue MIR terminator.
+#![cfg_attr(panic = "abort", doc = "```ignore")]
 //! #![feature(core_intrinsics, custom_mir)]
 //! #![allow(internal_features)]
 //! #![allow(unused_assignments)]
@@ -227,7 +229,7 @@
 //!
 //! #### Statements
 //!  - Assign statements work via normal Rust assignment.
-//!  - [`Retag`], [`StorageLive`], [`StorageDead`] statements have an associated function.
+//!  - [`StorageLive`], [`StorageDead`], [`StorageAlloc`] statements have an associated function.
 //!
 //! #### Rvalues
 //!
@@ -399,13 +401,18 @@ define!("mir_unwind_resume",
 
 define!("mir_storage_live", fn StorageLive<T>(local: T));
 define!("mir_storage_dead", fn StorageDead<T>(local: T));
+define!(
+    "mir_storage_alloc",
+    /// If the local is live but unallocated, allocates backing storage containing uninitialized
+    /// bytes for it. This has no effect if the local already has an allocation.
+    fn StorageAlloc<T>(local: T)
+);
 define!("mir_assume", fn Assume(operand: bool));
 define!("mir_checked", fn Checked<T>(binop: T) -> (T, bool));
 define!(
     "mir_ptr_metadata",
     fn PtrMetadata<P: ?Sized>(place: *const P) -> <P as ::core::ptr::Pointee>::Metadata
 );
-define!("mir_retag", fn Retag<T>(place: T));
 define!("mir_move", fn Move<T>(place: T) -> T);
 define!("mir_static", fn Static<T>(s: T) -> &'static T);
 define!("mir_static_mut", fn StaticMut<T>(s: T) -> *mut T);
@@ -505,6 +512,41 @@ define!(
     "mir_debuginfo",
     #[doc(hidden)]
     fn __debuginfo<T>(name: &'static str, s: T)
+);
+
+#[rustc_diagnostic_item = "mir_cast_fn_ptr_safety"]
+pub enum Safety {
+    Safe,
+    Unsafe,
+}
+#[rustc_diagnostic_item = "mir_cast_ptr_coercion"]
+pub enum PointerCoercion {
+    ReifyFnPointer(Safety),
+    UnsafeFnPointer,
+    ClosureFnPointer(Safety),
+    MutToConstPointer,
+    ArrayToPointer,
+    UnsizePointee,
+}
+#[rustc_diagnostic_item = "mir_cast_kind"]
+pub enum CastKind {
+    PointerExposeProvenance,
+    PointerWithExposedProvenance,
+    IntToInt,
+    FloatToInt,
+    FloatToFloat,
+    IntToFloat,
+    PtrToPtr,
+    FnPtrToPtr,
+    Transmute,
+    BoxDerefTransmute,
+    Subtype,
+    PointerCoercion(PointerCoercion),
+}
+define!(
+    "mir_cast",
+    /// Emits a cast of the specified kind.
+    fn Cast<T, U>(operand: T, kind: CastKind) -> U
 );
 
 /// Macro for generating custom MIR.

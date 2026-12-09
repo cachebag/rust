@@ -1,7 +1,8 @@
+use std::assert_matches;
 use std::marker::PhantomData;
 
 use rustc_data_structures::undo_log::{Rollback, UndoLogs};
-use rustc_data_structures::{assert_matches, snapshot_vec as sv, unify as ut};
+use rustc_data_structures::{snapshot_vec as sv, unify as ut};
 use rustc_middle::ty::{self, OpaqueTypeKey, ProvisionalHiddenType};
 use tracing::debug;
 
@@ -77,8 +78,12 @@ impl<'tcx> Rollback<UndoLog<'tcx>> for InferCtxtInner<'tcx> {
             }
             UndoLog::ProjectionCache(undo) => self.projection_cache.reverse(undo),
             UndoLog::PushTypeOutlivesConstraint => {
-                let popped = self.region_obligations.pop();
-                assert_matches!(popped, Some(_), "pushed region constraint but could not pop it");
+                let popped = self.type_outlives_constraints.pop();
+                assert_matches!(
+                    popped,
+                    Some(_),
+                    "pushed type outlives constraints but could not pop it"
+                );
             }
             UndoLog::PushRegionAssumption => {
                 let popped = self.region_assumptions.pop();
@@ -125,7 +130,6 @@ where
 
     fn extend<J>(&mut self, undos: J)
     where
-        Self: Sized,
         J: IntoIterator<Item = T>,
     {
         if self.in_snapshot() {

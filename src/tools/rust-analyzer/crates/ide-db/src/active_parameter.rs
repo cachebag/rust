@@ -16,6 +16,7 @@ use crate::RootDatabase;
 pub struct ActiveParameter<'db> {
     pub ty: Type<'db>,
     pub src: Option<InFile<Either<ast::SelfParam, ast::Param>>>,
+    pub original: Option<hir::Param<'db>>,
 }
 
 impl<'db> ActiveParameter<'db> {
@@ -27,7 +28,7 @@ impl<'db> ActiveParameter<'db> {
 
     /// Returns information about the call argument this token is part of.
     pub fn at_arg(
-        sema: &'db Semantics<'db, RootDatabase>,
+        sema: &Semantics<'db, RootDatabase>,
         list: ast::ArgList,
         at: TextSize,
     ) -> Option<Self> {
@@ -41,13 +42,18 @@ impl<'db> ActiveParameter<'db> {
         active_parameter: Option<usize>,
     ) -> Option<Self> {
         let idx = active_parameter?;
-        let mut params = signature.params();
+        let mut params = signature.params(sema.db);
         if idx >= params.len() {
             cov_mark::hit!(too_many_arguments);
             return None;
         }
+        let original = signature.as_function().map(|func| {
+            let mut assoc_params = func.assoc_fn_params(sema.db);
+            let assoc_idx = assoc_params.len() - params.len() + idx;
+            assoc_params.swap_remove(assoc_idx)
+        });
         let param = params.swap_remove(idx);
-        Some(ActiveParameter { ty: param.ty().clone(), src: sema.source(param) })
+        Some(ActiveParameter { ty: param.ty().clone(), src: sema.source(param), original })
     }
 
     pub fn ident(&self) -> Option<ast::Name> {
@@ -113,7 +119,7 @@ pub fn generic_def_for_node(
     sema: &Semantics<'_, RootDatabase>,
     generic_arg_list: &ast::GenericArgList,
     token: &SyntaxToken,
-) -> Option<(hir::GenericDef, usize, bool, Option<hir::Variant>)> {
+) -> Option<(hir::GenericDef, usize, bool, Option<hir::EnumVariant>)> {
     let parent = generic_arg_list.syntax().parent()?;
     let mut variant = None;
     let def = match_ast! {
@@ -125,7 +131,7 @@ pub fn generic_def_for_node(
                     hir::PathResolution::Def(hir::ModuleDef::Function(it)) => it.into(),
                     hir::PathResolution::Def(hir::ModuleDef::Trait(it)) => it.into(),
                     hir::PathResolution::Def(hir::ModuleDef::TypeAlias(it)) => it.into(),
-                    hir::PathResolution::Def(hir::ModuleDef::Variant(it)) => {
+                    hir::PathResolution::Def(hir::ModuleDef::EnumVariant(it)) => {
                         variant = Some(it);
                         it.parent_enum(sema.db).into()
                     },

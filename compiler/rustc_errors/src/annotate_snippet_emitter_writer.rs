@@ -5,8 +5,6 @@
 //!
 //! [annotate_snippets]: https://docs.rs/crate/annotate-snippets/
 
-use std::borrow::Cow;
-use std::error::Report;
 use std::fmt::Debug;
 use std::io;
 use std::io::Write;
@@ -17,7 +15,7 @@ use annotate_snippets::{AnnotationKind, Group, Origin, Padding, Patch, Renderer,
 use anstream::ColorChoice;
 use derive_setters::Setters;
 use rustc_data_structures::sync::IntoDynSyncSend;
-use rustc_error_messages::{FluentArgs, SpanLabel};
+use rustc_error_messages::{DiagArgMap, SpanLabel};
 use rustc_lint_defs::pluralize;
 use rustc_span::source_map::SourceMap;
 use rustc_span::{BytePos, FileName, Pos, SourceFile, Span};
@@ -27,11 +25,10 @@ use crate::emitter::{
     ConfusionType, Destination, MAX_SUGGESTIONS, OutputTheme, detect_confusion_type, is_different,
     normalize_whitespace, should_show_source_code,
 };
-use crate::registry::Registry;
-use crate::translation::{Translator, to_fluent_args};
+use crate::formatting::{format_diag_message, format_diag_messages};
 use crate::{
     CodeSuggestion, DiagInner, DiagMessage, Emitter, ErrCode, Level, MultiSpan, Style, Subdiag,
-    SuggestionStyle, TerminalUrl,
+    Sublevel, SuggestionStyle, TerminalUrl,
 };
 
 /// Generates diagnostics using annotate-snippet
@@ -40,48 +37,58 @@ pub struct AnnotateSnippetEmitter {
     #[setters(skip)]
     dst: IntoDynSyncSend<Destination>,
     sm: Option<Arc<SourceMap>>,
-    #[setters(skip)]
-    translator: Translator,
     short_message: bool,
     ui_testing: bool,
     ignored_directories_in_source_blocks: Vec<String>,
     diagnostic_width: Option<usize>,
-
     macro_backtrace: bool,
     track_diagnostics: bool,
     terminal_url: TerminalUrl,
     theme: OutputTheme,
+    no_graphics: bool,
 }
 
 impl Debug for AnnotateSnippetEmitter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let AnnotateSnippetEmitter {
+            dst,
+            sm,
+            short_message,
+            ui_testing,
+            ignored_directories_in_source_blocks,
+            diagnostic_width,
+            macro_backtrace,
+            track_diagnostics,
+            terminal_url,
+            theme,
+            no_graphics,
+        } = self;
+
         f.debug_struct("AnnotateSnippetEmitter")
-            .field("short_message", &self.short_message)
-            .field("ui_testing", &self.ui_testing)
-            .field(
-                "ignored_directories_in_source_blocks",
-                &self.ignored_directories_in_source_blocks,
-            )
-            .field("diagnostic_width", &self.diagnostic_width)
-            .field("macro_backtrace", &self.macro_backtrace)
-            .field("track_diagnostics", &self.track_diagnostics)
-            .field("terminal_url", &self.terminal_url)
-            .field("theme", &self.theme)
+            .field("dst", &format_args!("<writer@{dst:p}>"))
+            .field("sm", sm)
+            .field("short_message", short_message)
+            .field("ui_testing", ui_testing)
+            .field("ignored_directories_in_source_blocks", ignored_directories_in_source_blocks)
+            .field("diagnostic_width", diagnostic_width)
+            .field("macro_backtrace", macro_backtrace)
+            .field("track_diagnostics", track_diagnostics)
+            .field("terminal_url", terminal_url)
+            .field("theme", theme)
+            .field("no_graphics", no_graphics)
             .finish()
     }
 }
 
 impl Emitter for AnnotateSnippetEmitter {
     /// The entry point for the diagnostics generation
-    fn emit_diagnostic(&mut self, mut diag: DiagInner, _registry: &Registry) {
-        let fluent_args = to_fluent_args(diag.args.iter());
-
+    fn emit_diagnostic(&mut self, mut diag: DiagInner) {
         if self.track_diagnostics && diag.span.has_primary_spans() && !diag.span.is_dummy() {
             diag.children.insert(0, diag.emitted_at_sub_diag());
         }
 
         let mut suggestions = diag.suggestions.unwrap_tag();
-        self.primary_span_formatted(&mut diag.span, &mut suggestions, &fluent_args);
+        self.primary_span_formatted(&mut diag.span, &mut suggestions, &diag.args);
 
         self.fix_multispans_in_extern_macros_and_render_macro_backtrace(
             &mut diag.span,
@@ -93,7 +100,7 @@ impl Emitter for AnnotateSnippetEmitter {
         self.emit_messages_default(
             &diag.level,
             &diag.messages,
-            &fluent_args,
+            &diag.args,
             &diag.code,
             &diag.span,
             &diag.children,
@@ -109,10 +116,6 @@ impl Emitter for AnnotateSnippetEmitter {
         !self.short_message
     }
 
-    fn translator(&self) -> &Translator {
-        &self.translator
-    }
-
     fn supports_color(&self) -> bool {
         false
     }
@@ -124,21 +127,27 @@ fn annotation_level_for_level(level: Level) -> annotate_snippets::level::Level<'
             annotate_snippets::Level::ERROR.with_name("error: internal compiler error")
         }
         Level::Fatal | Level::Error => annotate_snippets::level::ERROR,
-        Level::ForceWarning | Level::Warning => annotate_snippets::Level::WARNING,
-        Level::Note | Level::OnceNote => annotate_snippets::Level::NOTE,
-        Level::Help | Level::OnceHelp => annotate_snippets::Level::HELP,
+        Level::Warning(_) => annotate_snippets::Level::WARNING,
+        Level::Note => annotate_snippets::Level::NOTE,
+        Level::Help => annotate_snippets::Level::HELP,
         Level::FailureNote => annotate_snippets::Level::NOTE.no_name(),
-        Level::Allow => panic!("Should not call with Allow"),
-        Level::Expect => panic!("Should not call with Expect"),
+    }
+}
+
+fn annotation_level_for_sublevel(level: Sublevel) -> annotate_snippets::level::Level<'static> {
+    match level {
+        Sublevel::Error => annotate_snippets::Level::ERROR,
+        Sublevel::Warning => annotate_snippets::Level::WARNING,
+        Sublevel::Note | Sublevel::OnceNote => annotate_snippets::Level::NOTE,
+        Sublevel::Help | Sublevel::OnceHelp => annotate_snippets::Level::HELP,
     }
 }
 
 impl AnnotateSnippetEmitter {
-    pub fn new(dst: Destination, translator: Translator) -> Self {
+    pub fn new(dst: Destination) -> Self {
         Self {
             dst: IntoDynSyncSend(dst),
             sm: None,
-            translator,
             short_message: false,
             ui_testing: false,
             ignored_directories_in_source_blocks: Vec::new(),
@@ -147,6 +156,7 @@ impl AnnotateSnippetEmitter {
             track_diagnostics: false,
             terminal_url: TerminalUrl::No,
             theme: OutputTheme::Ascii,
+            no_graphics: false,
         }
     }
 
@@ -154,7 +164,7 @@ impl AnnotateSnippetEmitter {
         &mut self,
         level: &Level,
         msgs: &[(DiagMessage, Style)],
-        args: &FluentArgs<'_>,
+        args: &DiagArgMap,
         code: &Option<ErrCode>,
         msp: &MultiSpan,
         children: &[Subdiag],
@@ -166,11 +176,9 @@ impl AnnotateSnippetEmitter {
         // If at least one portion of the message is styled, we need to
         // "pre-style" the message
         let mut title = if msgs.iter().any(|(_, style)| style != &crate::Style::NoStyle) {
-            annotation_level
-                .clone()
-                .secondary_title(Cow::Owned(self.pre_style_msgs(msgs, *level, args)))
+            annotation_level.clone().secondary_title(self.pre_style_msgs(msgs, args))
         } else {
-            annotation_level.clone().primary_title(self.translator.translate_messages(msgs, args))
+            annotation_level.clone().primary_title(format_diag_messages(msgs, args))
         };
 
         if let Some(c) = code {
@@ -186,8 +194,8 @@ impl AnnotateSnippetEmitter {
         // If we don't have span information, emit and exit
         let Some(sm) = self.sm.as_ref() else {
             group = group.elements(children.iter().map(|c| {
-                let msg = self.translator.translate_messages(&c.messages, args).to_string();
-                let level = annotation_level_for_level(c.level);
+                let msg = format_diag_messages(&c.messages, args);
+                let level = annotation_level_for_sublevel(c.level);
                 level.message(msg)
             }));
 
@@ -203,7 +211,7 @@ impl AnnotateSnippetEmitter {
             return;
         };
 
-        let mut file_ann = collect_annotations(args, msp, sm, &self.translator);
+        let mut file_ann = collect_annotations(args, msp, sm);
 
         // Make sure our primary file comes first
         let primary_span = msp.primary_span().unwrap_or_default();
@@ -250,14 +258,14 @@ impl AnnotateSnippetEmitter {
         }
 
         for c in children {
-            let level = annotation_level_for_level(c.level);
+            let level = annotation_level_for_sublevel(c.level);
 
             // If at least one portion of the message is styled, we need to
             // "pre-style" the message
             let msg = if c.messages.iter().any(|(_, style)| style != &crate::Style::NoStyle) {
-                Cow::Owned(self.pre_style_msgs(&c.messages, c.level, args))
+                self.pre_style_msgs(&c.messages, args)
             } else {
-                self.translator.translate_messages(&c.messages, args)
+                format_diag_messages(&c.messages, args)
             };
 
             // This is a secondary message with no span info
@@ -271,7 +279,7 @@ impl AnnotateSnippetEmitter {
                 Group::with_title(level.clone().secondary_title(msg)),
             ));
 
-            let mut file_ann = collect_annotations(args, &c.span, sm, &self.translator);
+            let mut file_ann = collect_annotations(args, &c.span, sm);
             let primary_span = c.span.primary_span().unwrap_or_default();
             if !primary_span.is_dummy() {
                 let primary_lo = sm.lookup_char_pos(primary_span.lo());
@@ -309,9 +317,7 @@ impl AnnotateSnippetEmitter {
                     // do not display this suggestion, it is meant only for tools
                 }
                 SuggestionStyle::HideCodeAlways => {
-                    let msg = self
-                        .translator
-                        .translate_messages(&[(suggestion.msg.to_owned(), Style::HeaderMsg)], args);
+                    let msg = format_diag_message(&suggestion.msg, args).into_owned();
                     group = group.element(annotate_snippets::Level::HELP.message(msg));
                 }
                 SuggestionStyle::HideCodeInline
@@ -368,12 +374,7 @@ impl AnnotateSnippetEmitter {
                     if substitutions.is_empty() {
                         continue;
                     }
-                    let mut msg = self
-                        .translator
-                        .translate_message(&suggestion.msg, args)
-                        .map_err(Report::new)
-                        .unwrap()
-                        .to_string();
+                    let mut msg = format_diag_message(&suggestion.msg, args).to_string();
 
                     let lo = substitutions
                         .iter()
@@ -543,21 +544,17 @@ impl AnnotateSnippetEmitter {
             ColorChoice::Never => Renderer::plain(),
         }
         .term_width(width)
-        .anonymized_line_numbers(self.ui_testing)
+        .anonymized_snippet_line_numbers(self.ui_testing)
         .decor_style(decor_style)
         .short_message(self.short_message)
+        .no_graphics(self.no_graphics)
     }
 
-    fn pre_style_msgs(
-        &self,
-        msgs: &[(DiagMessage, Style)],
-        level: Level,
-        args: &FluentArgs<'_>,
-    ) -> String {
+    fn pre_style_msgs(&self, msgs: &[(DiagMessage, Style)], args: &DiagArgMap) -> String {
         msgs.iter()
             .filter_map(|(m, style)| {
-                let text = self.translator.translate_message(m, args).map_err(Report::new).unwrap();
-                let style = style.anstyle(level);
+                let text = format_diag_message(m, args);
+                let style = style.anstyle();
                 if text.is_empty() { None } else { Some(format!("{style}{text}{style:#}")) }
             })
             .collect()
@@ -598,7 +595,11 @@ impl AnnotateSnippetEmitter {
     ) -> Group<'a> {
         let filename = sm.filename_for_diagnostics(file_name).to_string_lossy().to_string();
         let mut line_tracker = vec![];
-        for (i, a) in annotations.into_iter().enumerate() {
+        for (i, a) in annotations
+            .into_iter()
+            .filter(|a| !matches!(a.kind, AnnotationKind::Visible))
+            .enumerate()
+        {
             let lo = sm.lookup_char_pos(a.span.lo());
             let hi = sm.lookup_char_pos(a.span.hi());
             if i == 0 || (a.label.is_some()) {
@@ -686,10 +687,9 @@ struct Annotation {
 }
 
 fn collect_annotations(
-    args: &FluentArgs<'_>,
+    args: &DiagArgMap,
     msp: &MultiSpan,
     sm: &Arc<SourceMap>,
-    translator: &Translator,
 ) -> Vec<(Arc<SourceFile>, Vec<Annotation>)> {
     let mut output: Vec<(Arc<SourceFile>, Vec<Annotation>)> = vec![];
 
@@ -704,11 +704,7 @@ fn collect_annotations(
 
         let kind = if is_primary { AnnotationKind::Primary } else { AnnotationKind::Context };
 
-        let label = label.as_ref().map(|m| {
-            normalize_whitespace(
-                &translator.translate_message(m, args).map_err(Report::new).unwrap(),
-            )
-        });
+        let label = label.as_ref().map(|m| normalize_whitespace(&format_diag_message(m, args)));
 
         let ann = Annotation { kind, span, label };
         if sm.is_valid_span(ann.span).is_ok() {
@@ -723,6 +719,18 @@ fn collect_annotations(
             } else {
                 output.push((file, vec![ann]));
             }
+        }
+    }
+
+    for span in msp.span_context() {
+        let file = sm.lookup_source_file(span.lo());
+        let ann = Annotation { kind: AnnotationKind::Visible, span: *span, label: None };
+        if let Some((_, annotations)) =
+            output.iter_mut().find(|(f, _)| f.stable_id == file.stable_id)
+        {
+            annotations.push(ann);
+        } else {
+            output.push((file, vec![ann]));
         }
     }
 

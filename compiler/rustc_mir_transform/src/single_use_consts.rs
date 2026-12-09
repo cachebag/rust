@@ -1,9 +1,12 @@
 use rustc_index::IndexVec;
 use rustc_index::bit_set::DenseBitSet;
-use rustc_middle::bug;
 use rustc_middle::mir::visit::{MutVisitor, PlaceContext, Visitor};
 use rustc_middle::mir::*;
 use rustc_middle::ty::TyCtxt;
+use rustc_span::bug;
+
+use crate::PassPolicy;
+use crate::strip_debuginfo::drop_invalid_debuginfos;
 
 /// Various parts of MIR building introduce temporaries that are commonly not needed.
 ///
@@ -22,8 +25,8 @@ use rustc_middle::ty::TyCtxt;
 pub(super) struct SingleUseConsts;
 
 impl<'tcx> crate::MirPass<'tcx> for SingleUseConsts {
-    fn is_enabled(&self, sess: &rustc_session::Session) -> bool {
-        sess.mir_opt_level() > 0
+    fn policy(&self, ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        PassPolicy::optional(ctx.mir_opt_level() >= 1)
     }
 
     fn run_pass(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
@@ -33,7 +36,7 @@ impl<'tcx> crate::MirPass<'tcx> for SingleUseConsts {
             locals_in_debug_info: DenseBitSet::new_empty(body.local_decls.len()),
         };
 
-        finder.ineligible_locals.insert_range(..=Local::from_usize(body.arg_count));
+        finder.ineligible_locals.insert_range(..Local::arg(body.arg_count));
 
         finder.visit_body(body);
 
@@ -57,7 +60,7 @@ impl<'tcx> crate::MirPass<'tcx> for SingleUseConsts {
             };
             let (place, rvalue) = *place_and_rvalue;
             assert_eq!(place.as_local(), Some(local));
-            let Rvalue::Use(operand) = rvalue else { bug!("No longer a use?") };
+            let Rvalue::Use(operand, _) = rvalue else { bug!("No longer a use?") };
 
             let mut replacer = LocalReplacer { tcx, local, operand: Some(operand) };
 
@@ -73,7 +76,7 @@ impl<'tcx> crate::MirPass<'tcx> for SingleUseConsts {
             if let Some(use_statement) = use_block.statements.get_mut(use_loc.statement_index) {
                 replacer.visit_statement(use_statement, use_loc);
             } else {
-                replacer.visit_terminator(use_block.terminator_mut(), use_loc);
+                replacer.visit_terminator(&mut use_block.terminator, use_loc);
             }
 
             if replacer.operand.is_some() {
@@ -82,10 +85,8 @@ impl<'tcx> crate::MirPass<'tcx> for SingleUseConsts {
                 );
             }
         }
-    }
 
-    fn is_required(&self) -> bool {
-        true
+        drop_invalid_debuginfos(body);
     }
 }
 
@@ -110,7 +111,7 @@ struct SingleUseConstsFinder {
 impl<'tcx> Visitor<'tcx> for SingleUseConstsFinder {
     fn visit_assign(&mut self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, location: Location) {
         if let Some(local) = place.as_local()
-            && let Rvalue::Use(operand) = rvalue
+            && let Rvalue::Use(operand, _) = rvalue
             && let Operand::Constant(_) = operand
         {
             let locations = &mut self.locations[local];
@@ -142,7 +143,9 @@ impl<'tcx> Visitor<'tcx> for SingleUseConstsFinder {
     fn visit_statement(&mut self, statement: &Statement<'tcx>, location: Location) {
         match &statement.kind {
             // Storage markers are irrelevant to this.
-            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => {}
+            StatementKind::StorageAlloc(_)
+            | StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_) => {}
             _ => self.super_statement(statement, location),
         }
     }

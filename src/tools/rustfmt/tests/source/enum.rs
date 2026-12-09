@@ -1,4 +1,4 @@
-// rustfmt-wrap_comments: true
+//@ rustfmt-wrap_comments: true
 // Enums test
 
 #[atrr]
@@ -13,7 +13,7 @@ pub enum Test {
 pub enum Foo<'a, Y: Baz> where X: Whatever
 { A, }
 
-enum EmtpyWithComment {
+enum EmptyWithComment {
     // Some comment
 }
 
@@ -74,7 +74,7 @@ where I: Iterator<Item = T> {
 }
 
 
-enum EmtpyWithComment {
+enum EmptyWithComment {
     // Some comment
 }
 
@@ -94,7 +94,7 @@ fn nested_enum_test() {
     }
 }
 
-   pub  struct  EmtpyWithComment {
+   pub  struct  EmptyWithComment {
     // FIXME: Implement this struct
 }
 

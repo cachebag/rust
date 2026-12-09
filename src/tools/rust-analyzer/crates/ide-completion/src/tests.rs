@@ -29,8 +29,9 @@ use expect_test::Expect;
 use hir::db::HirDatabase;
 use hir::{PrefixKind, setup_tracing};
 use ide_db::{
-    FilePosition, MiniCore, RootDatabase, SnippetCap,
+    FilePosition, RootDatabase, SnippetCap,
     imports::insert_use::{ImportGranularity, InsertUseConfig},
+    ra_fixture::RaFixtureConfig,
 };
 use itertools::Itertools;
 use stdx::{format_to, trim_indent};
@@ -68,9 +69,11 @@ pub(crate) const TEST_CONFIG: CompletionConfig<'_> = CompletionConfig {
     enable_self_on_the_fly: true,
     enable_private_editable: false,
     enable_term_search: true,
+    enable_turbofish: true,
     term_search_fuel: 200,
     full_function_signatures: false,
     callable: Some(CallableSnippets::FillArguments),
+    add_colons_to_module: true,
     add_semicolon_to_unit: true,
     snippet_cap: SnippetCap::new(true),
     insert_use: InsertUseConfig {
@@ -90,7 +93,8 @@ pub(crate) const TEST_CONFIG: CompletionConfig<'_> = CompletionConfig {
     exclude_traits: &[],
     enable_auto_await: true,
     enable_auto_iter: true,
-    minicore: MiniCore::default(),
+    enable_auto_dyn: true,
+    ra_fixture: RaFixtureConfig::default(),
 };
 
 pub(crate) fn completion_list(#[rust_analyzer::rust_fixture] ra_fixture: &str) -> String {
@@ -276,7 +280,7 @@ pub(crate) fn check_with_base_items(
     #[rust_analyzer::rust_fixture] ra_fixture: &str,
     expect: Expect,
 ) {
-    check(&format!("{BASE_ITEMS_FIXTURE}{ra_fixture}"), expect)
+    check(&concat_fixture(BASE_ITEMS_FIXTURE, ra_fixture), expect)
 }
 
 pub(crate) fn check_no_kw(#[rust_analyzer::rust_fixture] ra_fixture: &str, expect: Expect) {
@@ -322,6 +326,21 @@ pub(crate) fn get_all_items(
         );
     });
     res
+}
+
+fn concat_fixture(prefix: &str, #[rust_analyzer::rust_fixture] ra_fixture: &str) -> String {
+    let mut buf = String::with_capacity(prefix.len() + ra_fixture.len());
+    for line in ra_fixture.split_inclusive('\n') {
+        if line.trim().is_empty() || line.starts_with("//-") {
+            buf.push_str(line);
+            continue;
+        }
+        let rest = &ra_fixture[buf.len()..];
+        buf.push_str(prefix);
+        buf.push_str(rest);
+        break;
+    }
+    buf
 }
 
 #[test]

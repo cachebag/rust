@@ -1,9 +1,10 @@
 use std::fmt::Debug;
 use std::fs;
+use std::sync::{Arc, Mutex};
 
 use rustc_macros::{Decodable_NoContext, Encodable_NoContext};
 
-use crate::opaque::{FileEncoder, MemDecoder};
+use crate::opaque::{FileEncoder, MAGIC_END_BYTES, MemDecoder};
 use crate::{Decodable, Encodable};
 
 #[derive(PartialEq, Clone, Debug, Encodable_NoContext, Decodable_NoContext)]
@@ -292,4 +293,35 @@ fn test_cell() {
 
     let obj = B { foo: Cell::new(true), bar: RefCell::new(A { baz: 2 }) };
     check_round_trip(vec![obj]);
+}
+
+#[test]
+fn test_flush_strategy() {
+    let tmpfile = tempfile::NamedTempFile::new().unwrap();
+    let tmpfile = tmpfile.path();
+
+    // Small write that is explicitly flushed, and then a chunk larger than BUF_SIZE (64 KiB).
+    // to hit `write_all_cold_path`.
+    let small: Vec<u8> = (0..100u32).map(|i| i as u8).collect();
+    let big: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+
+    let mut expected: Vec<u8> = Vec::new();
+    expected.extend(&small);
+    expected.extend(&big);
+    expected.extend(MAGIC_END_BYTES);
+
+    let flushed: Arc<Mutex<Vec<u8>>> = Default::default();
+    let flushed_ = Arc::clone(&flushed);
+    let strategy = move |buf: &[u8]| flushed_.lock().unwrap().extend(buf);
+    let mut encoder = FileEncoder::with_flush_strategy(&tmpfile, Box::new(strategy)).unwrap();
+
+    encoder.write_all(&small);
+    encoder.flush();
+    encoder.write_all(&big);
+    encoder.finish().unwrap();
+
+    drop(encoder);
+
+    assert_eq!(*flushed.lock().unwrap(), expected);
+    assert_eq!(*flushed.lock().unwrap(), fs::read(&tmpfile).unwrap());
 }

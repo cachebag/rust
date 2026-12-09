@@ -1,8 +1,8 @@
 mod context;
 
 use rustc_ast::token::Delimiter;
-use rustc_ast::tokenstream::{DelimSpan, TokenStream};
-use rustc_ast::{DelimArgs, Expr, ExprKind, MacCall, Path, PathSegment, UnOp, token};
+use rustc_ast::tokenstream::TokenStream;
+use rustc_ast::{Expr, ExprKind, Path, UnOp, token};
 use rustc_ast_pretty::pprust;
 use rustc_errors::PResult;
 use rustc_expand::base::{DummyResult, ExpandResult, ExtCtxt, MacEager, MacroExpanderResult};
@@ -11,8 +11,8 @@ use rustc_parse::parser::Parser;
 use rustc_span::{DUMMY_SP, Ident, Span, Symbol, sym};
 use thin_vec::thin_vec;
 
+use crate::diagnostics;
 use crate::edition_panic::use_panic_2021;
-use crate::errors;
 
 pub(crate) fn expand_assert<'cx>(
     cx: &'cx mut ExtCtxt<'_>,
@@ -22,7 +22,7 @@ pub(crate) fn expand_assert<'cx>(
     let Assert { cond_expr, custom_message } = match parse_assert(cx, span, tts) {
         Ok(assert) => assert,
         Err(err) => {
-            let guar = err.emit();
+            let guar = err.emit_err();
             return ExpandResult::Ready(DummyResult::any(span, guar));
         }
     };
@@ -34,15 +34,7 @@ pub(crate) fn expand_assert<'cx>(
     let panic_path = || {
         if use_panic_2021(span) {
             // On edition 2021, we always call `$crate::panic::panic_2021!()`.
-            Path {
-                span: call_site_span,
-                segments: cx
-                    .std_path(&[sym::panic, sym::panic_2021])
-                    .into_iter()
-                    .map(|ident| PathSegment::from_ident(ident))
-                    .collect(),
-                tokens: None,
-            }
+            cx.std_path(call_site_span, &[sym::panic, sym::panic_2021])
         } else {
             // Before edition 2021, we call `panic!()` unqualified,
             // such that it calls either `std::panic!()` or `core::panic!()`.
@@ -52,16 +44,9 @@ pub(crate) fn expand_assert<'cx>(
 
     // Simply uses the user provided message instead of generating custom outputs
     let expr = if let Some(tokens) = custom_message {
-        let then = cx.expr(
+        let then = cx.expr_macro_call(
             call_site_span,
-            ExprKind::MacCall(Box::new(MacCall {
-                path: panic_path(),
-                args: Box::new(DelimArgs {
-                    dspan: DelimSpan::from_single(call_site_span),
-                    delim: Delimiter::Parenthesis,
-                    tokens,
-                }),
-            })),
+            cx.macro_call(call_site_span, panic_path(), Delimiter::Parenthesis, tokens),
         );
         expr_if_not(cx, call_site_span, cond_expr, then, None)
     }
@@ -79,7 +64,7 @@ pub(crate) fn expand_assert<'cx>(
         // passed literally.
         let then = cx.expr_call_global(
             call_site_span,
-            cx.std_path(&[sym::panicking, sym::panic]),
+            cx.std_path(call_site_span, &[sym::panicking, sym::panic]),
             thin_vec![cx.expr_str(
                 DUMMY_SP,
                 Symbol::intern(&format!(
@@ -114,7 +99,7 @@ fn parse_assert<'a>(cx: &ExtCtxt<'a>, sp: Span, stream: TokenStream) -> PResult<
     let mut parser = cx.new_parser_from_tts(stream);
 
     if parser.token == token::Eof {
-        return Err(cx.dcx().create_err(errors::AssertRequiresBoolean { span: sp }));
+        return Err(cx.dcx().create_err(diagnostics::AssertRequiresBoolean { span: sp }));
     }
 
     let cond_expr = parser.parse_expr()?;
@@ -127,7 +112,8 @@ fn parse_assert<'a>(cx: &ExtCtxt<'a>, sp: Span, stream: TokenStream) -> PResult<
     //
     // Emit an error about semicolon and suggest removing it.
     if parser.token == token::Semi {
-        cx.dcx().emit_err(errors::AssertRequiresExpression { span: sp, token: parser.token.span });
+        cx.dcx()
+            .emit_err(diagnostics::AssertRequiresExpression { span: sp, token: parser.token.span });
         parser.bump();
     }
 
@@ -140,7 +126,7 @@ fn parse_assert<'a>(cx: &ExtCtxt<'a>, sp: Span, stream: TokenStream) -> PResult<
     let custom_message =
         if let token::Literal(token::Lit { kind: token::Str, .. }) = parser.token.kind {
             let comma = parser.prev_token.span.shrink_to_hi();
-            cx.dcx().emit_err(errors::AssertMissingComma { span: parser.token.span, comma });
+            cx.dcx().emit_err(diagnostics::AssertMissingComma { span: parser.token.span, comma });
 
             parse_custom_message(&mut parser)
         } else if parser.eat(exp!(Comma)) {

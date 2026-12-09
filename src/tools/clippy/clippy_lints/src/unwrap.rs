@@ -4,7 +4,7 @@ use std::iter;
 use clippy_config::Conf;
 use clippy_utils::diagnostics::span_lint_hir_and_then;
 use clippy_utils::msrvs::Msrv;
-use clippy_utils::res::{MaybeDef, MaybeResPath};
+use clippy_utils::res::{MaybeDef as _, MaybeResPath as _};
 use clippy_utils::source::snippet;
 use clippy_utils::usage::is_potentially_local_place;
 use clippy_utils::{can_use_if_let_chains, higher, sym};
@@ -13,14 +13,40 @@ use rustc_errors::Applicability;
 use rustc_hir::intravisit::{FnKind, Visitor, walk_expr, walk_fn};
 use rustc_hir::{BinOpKind, Body, Expr, ExprKind, FnDecl, HirId, Node, UnOp};
 use rustc_hir_typeck::expr_use_visitor::{Delegate, ExprUseVisitor, Place, PlaceWithHirId};
-use rustc_lint::{LateContext, LateLintPass, LintContext};
+use rustc_lint::{LateContext, LateLintPass, LintContext as _, impl_lint_pass};
 use rustc_middle::hir::nested_filter;
 use rustc_middle::hir::place::ProjectionKind;
 use rustc_middle::mir::FakeReadCause;
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_session::impl_lint_pass;
 use rustc_span::def_id::LocalDefId;
 use rustc_span::{Span, Symbol};
+
+declare_clippy_lint! {
+    /// ### What it does
+    /// Checks for calls of `unwrap[_err]()` that will always fail.
+    ///
+    /// ### Why is this bad?
+    /// If panicking is desired, an explicit `panic!()` should be used.
+    ///
+    /// ### Known problems
+    /// This lint only checks `if` conditions not assignments.
+    /// So something like `let x: Option<()> = None; x.unwrap();` will not be recognized.
+    ///
+    /// ### Example
+    /// ```no_run
+    /// # let option = Some(0);
+    /// # fn do_something_with(_x: usize) {}
+    /// if option.is_none() {
+    ///     do_something_with(option.unwrap())
+    /// }
+    /// ```
+    ///
+    /// This code will always panic. The if condition should probably be inverted.
+    #[clippy::version = "pre 1.29.0"]
+    pub PANICKING_UNWRAP,
+    correctness,
+    "checks for calls of `unwrap[_err]()` that will always fail"
+}
 
 declare_clippy_lint! {
     /// ### What it does
@@ -53,32 +79,7 @@ declare_clippy_lint! {
     "checks for calls of `unwrap[_err]()` that cannot fail"
 }
 
-declare_clippy_lint! {
-    /// ### What it does
-    /// Checks for calls of `unwrap[_err]()` that will always fail.
-    ///
-    /// ### Why is this bad?
-    /// If panicking is desired, an explicit `panic!()` should be used.
-    ///
-    /// ### Known problems
-    /// This lint only checks `if` conditions not assignments.
-    /// So something like `let x: Option<()> = None; x.unwrap();` will not be recognized.
-    ///
-    /// ### Example
-    /// ```no_run
-    /// # let option = Some(0);
-    /// # fn do_something_with(_x: usize) {}
-    /// if option.is_none() {
-    ///     do_something_with(option.unwrap())
-    /// }
-    /// ```
-    ///
-    /// This code will always panic. The if condition should probably be inverted.
-    #[clippy::version = "pre 1.29.0"]
-    pub PANICKING_UNWRAP,
-    correctness,
-    "checks for calls of `unwrap[_err]()` that will always fail"
-}
+impl_lint_pass!(Unwrap => [PANICKING_UNWRAP, UNNECESSARY_UNWRAP]);
 
 pub(crate) struct Unwrap {
     msrv: Msrv,
@@ -86,7 +87,7 @@ pub(crate) struct Unwrap {
 
 impl Unwrap {
     pub fn new(conf: &'static Conf) -> Self {
-        Self { msrv: conf.msrv }
+        Self { msrv: conf.msrv.into() }
     }
 }
 
@@ -306,18 +307,15 @@ fn extract_local(cx: &LateContext<'_>, mut expr: &Expr<'_>) -> Option<Local> {
         field_indices.push(field_idx);
         expr = recv;
     }
-    if let Some(local_id) = expr.res_local_id() {
-        if field_indices.is_empty() {
-            Some(Local::Pure { local_id })
-        } else {
-            Some(Local::WithFieldAccess {
-                local_id,
-                field_indices,
-                span,
-            })
-        }
+    let local_id = expr.res_local_id()?;
+    if field_indices.is_empty() {
+        Some(Local::Pure { local_id })
     } else {
-        None
+        Some(Local::WithFieldAccess {
+            local_id,
+            field_indices,
+            span,
+        })
     }
 }
 
@@ -429,11 +427,6 @@ impl<'tcx> Visitor<'tcx> for UnwrappableVariablesVisitor<'_, 'tcx> {
     type NestedFilter = nested_filter::OnlyBodies;
 
     fn visit_expr(&mut self, expr: &'tcx Expr<'_>) {
-        // Shouldn't lint when `expr` is in macro.
-        if expr.span.in_external_macro(self.cx.tcx.sess.source_map()) {
-            walk_expr(self, expr);
-            return;
-        }
         // Skip checking inside closures since they are visited through `Unwrap::check_fn()` already.
         if matches!(expr.kind, ExprKind::Closure(_)) {
             return;
@@ -456,6 +449,7 @@ impl<'tcx> Visitor<'tcx> for UnwrappableVariablesVisitor<'_, 'tcx> {
                 && let span_ctxt = expr.span.ctxt()
                 && unwrappable.branch.span.ctxt() == span_ctxt
                 && unwrappable.check.span.ctxt() == span_ctxt
+                && !expr.span.in_external_macro(self.cx.tcx.sess.source_map())
             {
                 if call_to_unwrap == unwrappable.safe_to_unwrap {
                     let unwrappable_variable_str = unwrappable.local.snippet(self.cx);
@@ -523,8 +517,6 @@ impl<'tcx> Visitor<'tcx> for UnwrappableVariablesVisitor<'_, 'tcx> {
         self.cx.tcx
     }
 }
-
-impl_lint_pass!(Unwrap => [PANICKING_UNWRAP, UNNECESSARY_UNWRAP]);
 
 impl<'tcx> LateLintPass<'tcx> for Unwrap {
     fn check_fn(

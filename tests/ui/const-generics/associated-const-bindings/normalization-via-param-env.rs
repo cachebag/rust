@@ -1,12 +1,12 @@
 //@ check-pass
-#![feature(min_generic_const_args)]
+#![feature(gca_min_const_items, gca_macroless_args)]
 #![allow(incomplete_features)]
 
 // Regression test for normalizing const projections
 // with associated const equality bounds.
 
 trait Trait {
-    #[type_const]
+    #[rustc_always_gca]
     const C: usize;
 }
 

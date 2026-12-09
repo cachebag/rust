@@ -1,4 +1,4 @@
-error[E0369]: binary operation `==` cannot be applied to type `(std::io::Error, T1, {integer})`
+error[E0369]: cannot compare `(std::io::Error, T1, {integer})`
   --> $DIR/binary-op-not-allowed-issue-125631.rs:8:48
    |
 LL |     (Error::new(ErrorKind::Other, "1"), T1, 1) == (Error::new(ErrorKind::Other, "1"), T1, 2);
@@ -12,7 +12,7 @@ note: an implementation of `PartialEq` might be missing for `T1`
 LL | struct T1;
    | ^^^^^^^^^ must implement `PartialEq`
 note: `std::io::Error` does not implement `PartialEq`
-  --> $SRC_DIR/std/src/io/error.rs:LL:COL
+  --> $SRC_DIR/core/src/io/error.rs:LL:COL
    |
    = note: `std::io::Error` is defined in another crate
 help: consider annotating `T1` with `#[derive(PartialEq)]`
@@ -21,7 +21,7 @@ LL + #[derive(PartialEq)]
 LL | struct T1;
    |
 
-error[E0369]: binary operation `==` cannot be applied to type `(std::io::Error, Thread)`
+error[E0369]: cannot compare `(std::io::Error, Thread)`
   --> $DIR/binary-op-not-allowed-issue-125631.rs:11:9
    |
 LL |     (Error::new(ErrorKind::Other, "2"), thread::current())
@@ -34,11 +34,11 @@ note: `Thread` does not implement `PartialEq`
    |
    = note: `Thread` is defined in another crate
 note: `std::io::Error` does not implement `PartialEq`
-  --> $SRC_DIR/std/src/io/error.rs:LL:COL
+  --> $SRC_DIR/core/src/io/error.rs:LL:COL
    |
    = note: `std::io::Error` is defined in another crate
 
-error[E0369]: binary operation `==` cannot be applied to type `(std::io::Error, Thread, T1, T2)`
+error[E0369]: cannot compare `(std::io::Error, Thread, T1, T2)`
   --> $DIR/binary-op-not-allowed-issue-125631.rs:14:9
    |
 LL |     (Error::new(ErrorKind::Other, "4"), thread::current(), T1, T2)
@@ -58,7 +58,7 @@ note: `Thread` does not implement `PartialEq`
    |
    = note: `Thread` is defined in another crate
 note: `std::io::Error` does not implement `PartialEq`
-  --> $SRC_DIR/std/src/io/error.rs:LL:COL
+  --> $SRC_DIR/core/src/io/error.rs:LL:COL
    |
    = note: `std::io::Error` is defined in another crate
 help: consider annotating `T1` with `#[derive(PartialEq)]`

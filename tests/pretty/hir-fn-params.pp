@@ -1,5 +1,5 @@
 extern crate std;
-#[prelude_import]
+#[attr = PreludeImport]
 use ::std::prelude::rust_2015::*;
 //@ pretty-compare-only
 //@ pretty-mode:hir
@@ -33,5 +33,5 @@ extern "C" {
 }
 
 trait T {
-    fn trait_fn(u32, _: u32, a: u32);
+    fn trait_fn(_: u32, _: u32, a: u32);
 }

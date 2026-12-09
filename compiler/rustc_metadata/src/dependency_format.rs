@@ -51,25 +51,23 @@
 //! Additionally, the algorithm is geared towards finding *any* solution rather
 //! than finding a number of solutions (there are normally quite a few).
 
+use rustc_crate_store::LinkagePreference::{self, RequireDynamic, RequireStatic};
+use rustc_crate_store::{CrateDepKind, CrateSourceFlags};
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_index::IndexVec;
-use rustc_middle::bug;
 use rustc_middle::middle::dependency_format::{Dependencies, DependencyList, Linkage};
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::CrateType;
-use rustc_session::cstore::CrateDepKind;
-use rustc_session::cstore::LinkagePreference::{self, RequireDynamic, RequireStatic};
-use rustc_span::sym;
+use rustc_span::{bug, sym};
+use rustc_structures::CrateType;
 use rustc_target::spec::PanicStrategy;
 use tracing::info;
 
 use crate::creader::CStore;
-use crate::errors::{
+use crate::diagnostics::{
     BadPanicStrategy, CrateDepMultiple, IncompatiblePanicInDropStrategy,
     IncompatibleWithImmediateAbort, IncompatibleWithImmediateAbortCore, LibRequired,
-    NonStaticCrateDep, RequiredPanicStrategy, RlibRequired, RustcDriverHelp, RustcLibRequired,
-    TwoPanicRuntimes,
+    NonStaticCrateDep, RequiredPanicStrategy, RlibRequired, RustcLibRequired, TwoPanicRuntimes,
 };
 
 pub(crate) fn calculate(tcx: TyCtxt<'_>) -> Dependencies {
@@ -147,11 +145,11 @@ fn calculate_type(tcx: TyCtxt<'_>, ty: CrateType) -> DependencyList {
                     && !sess.target.crt_static_allows_dylibs)
             {
                 for &cnum in tcx.crates(()).iter() {
-                    if tcx.dep_kind(cnum).macros_only() {
+                    if tcx.crate_dep_kind(cnum).macros_only() {
                         continue;
                     }
-                    let src = tcx.used_crate_source(cnum);
-                    if src.rlib.is_some() {
+
+                    if tcx.used_crate_source_flags(cnum).contains(CrateSourceFlags::RLIB) {
                         continue;
                     }
                     sess.dcx().emit_err(RlibRequired { crate_name: tcx.crate_name(cnum) });
@@ -164,9 +162,10 @@ fn calculate_type(tcx: TyCtxt<'_>, ty: CrateType) -> DependencyList {
 
     let all_dylibs = || {
         tcx.crates(()).iter().filter(|&&cnum| {
-            !tcx.dep_kind(cnum).macros_only()
-                && (tcx.used_crate_source(cnum).dylib.is_some()
-                    || tcx.used_crate_source(cnum).sdylib_interface.is_some())
+            !tcx.crate_dep_kind(cnum).macros_only()
+                && (tcx
+                    .used_crate_source_flags(cnum)
+                    .intersects(CrateSourceFlags::DYLIB | CrateSourceFlags::SDYLIB_INTERFACE))
         })
     };
 
@@ -239,12 +238,12 @@ fn calculate_type(tcx: TyCtxt<'_>, ty: CrateType) -> DependencyList {
     // If the crate hasn't been included yet and it's not actually required
     // (e.g., it's a panic runtime) then we skip it here as well.
     for &cnum in tcx.crates(()).iter() {
-        let src = tcx.used_crate_source(cnum);
-        if src.dylib.is_none()
+        let src_flags = tcx.used_crate_source_flags(cnum);
+        if !src_flags.contains(CrateSourceFlags::DYLIB)
             && !formats.contains_key(&cnum)
-            && tcx.dep_kind(cnum) == CrateDepKind::Unconditional
+            && tcx.crate_dep_kind(cnum) == CrateDepKind::Unconditional
         {
-            assert!(src.rlib.is_some() || src.rmeta.is_some());
+            assert!(src_flags.intersects(CrateSourceFlags::RLIB | CrateSourceFlags::RMETA));
             info!("adding staticlib: {}", tcx.crate_name(cnum));
             add_library(tcx, cnum, RequireStatic, &mut formats, &mut unavailable_as_static);
             ret[cnum] = Linkage::Static;
@@ -270,11 +269,16 @@ fn calculate_type(tcx: TyCtxt<'_>, ty: CrateType) -> DependencyList {
         if cnum == LOCAL_CRATE {
             continue;
         }
-        let src = tcx.used_crate_source(cnum);
+        let src_flags = tcx.used_crate_source_flags(cnum);
         match *kind {
             Linkage::NotLinked | Linkage::IncludedFromDylib => {}
-            Linkage::Static if src.rlib.is_some() => continue,
-            Linkage::Dynamic if src.dylib.is_some() || src.sdylib_interface.is_some() => continue,
+            Linkage::Static if src_flags.contains(CrateSourceFlags::RLIB) => continue,
+            Linkage::Dynamic
+                if src_flags
+                    .intersects(CrateSourceFlags::DYLIB | CrateSourceFlags::SDYLIB_INTERFACE) =>
+            {
+                continue;
+            }
             kind => {
                 let kind = match kind {
                     Linkage::Static => "rlib",
@@ -310,15 +314,15 @@ fn add_library(
             // This error is probably a little obscure, but I imagine that it
             // can be refined over time.
             if link2 != link || link == RequireStatic {
-                let linking_to_rustc_driver = tcx.sess.psess.unstable_features.is_nightly_build()
+                let linking_to_rustc_driver = tcx.sess.unstable_features.is_nightly_build()
                     && tcx.crates(()).iter().any(|&cnum| tcx.crate_name(cnum) == sym::rustc_driver);
                 tcx.dcx().emit_err(CrateDepMultiple {
                     crate_name: tcx.crate_name(cnum),
                     non_static_deps: unavailable_as_static
                         .drain(..)
-                        .map(|cnum| NonStaticCrateDep { crate_name_: tcx.crate_name(cnum) })
+                        .map(|cnum| NonStaticCrateDep { sub_crate_name: tcx.crate_name(cnum) })
                         .collect(),
-                    rustc_driver_help: linking_to_rustc_driver.then_some(RustcDriverHelp),
+                    rustc_driver_help: linking_to_rustc_driver,
                 });
             }
         }
@@ -334,10 +338,10 @@ fn attempt_static(tcx: TyCtxt<'_>, unavailable: &mut Vec<CrateNum>) -> Option<De
         .iter()
         .copied()
         .filter_map(|cnum| {
-            if tcx.dep_kind(cnum).macros_only() {
+            if tcx.crate_dep_kind(cnum).macros_only() {
                 return None;
             }
-            let is_rlib = tcx.used_crate_source(cnum).rlib.is_some();
+            let is_rlib = tcx.used_crate_source_flags(cnum).contains(CrateSourceFlags::RLIB);
             if !is_rlib {
                 unavailable.push(cnum);
             }
@@ -354,7 +358,7 @@ fn attempt_static(tcx: TyCtxt<'_>, unavailable: &mut Vec<CrateNum>) -> Option<De
     assert_eq!(ret.push(Linkage::Static), LOCAL_CRATE);
     for &cnum in tcx.crates(()) {
         assert_eq!(
-            ret.push(match tcx.dep_kind(cnum) {
+            ret.push(match tcx.crate_dep_kind(cnum) {
                 CrateDepKind::Unconditional => Linkage::Static,
                 CrateDepKind::MacrosOnly | CrateDepKind::Conditional => Linkage::NotLinked,
             }),

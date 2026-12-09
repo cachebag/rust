@@ -1,13 +1,14 @@
-#![feature(min_generic_const_args)]
+#![feature(gca_min_const_items)]
 #![expect(incomplete_features)]
 
+use std::gca;
+
 pub trait IsVoid {
-    #[type_const]
+    #[rustc_always_gca]
     const IS_VOID: bool;
 }
 impl IsVoid for () {
-    #[type_const]
-    const IS_VOID: bool = true;
+    const IS_VOID: bool = gca!(true);
 }
 
 pub trait Maybe {}

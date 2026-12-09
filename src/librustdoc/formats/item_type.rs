@@ -8,7 +8,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_span::hygiene::MacroKind;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
-use crate::clean;
+use crate::clean::{self, ItemKind};
 
 macro_rules! item_type {
     ($($variant:ident = $number:literal,)+) => {
@@ -84,8 +84,8 @@ item_type! {
     Static = 9,
     Trait = 10,
     Impl = 11,
-    TyMethod = 12,
-    Method = 13,
+    AssocFnWithoutBody = 12, // "tymethod" in search.js & URLs
+    AssocFnWithBody = 13, // "method" in search.js & URLs
     StructField = 14,
     Variant = 15,
     Macro = 16,
@@ -101,50 +101,51 @@ item_type! {
     // This number is reserved for use in JavaScript
     // Generic = 26,
     Attribute = 27,
+    // The two next ones represent an attr/derive macro declared as a `macro_rules!`. We need this
+    // distinction because they will point to a `macro.[name].html` file and not
+    // `[attr|derive].[name].html` file, so the link generation needs to take it into account while
+    // still having the filtering working as expected.
+    DeclMacroAttribute = 28,
+    DeclMacroDerive = 29,
 }
 
 impl<'a> From<&'a clean::Item> for ItemType {
     fn from(item: &'a clean::Item) -> ItemType {
-        let kind = match &item.kind {
-            clean::StrippedItem(box item) => item,
-            kind => kind,
-        };
-
-        match kind {
-            clean::ModuleItem(..) => ItemType::Module,
-            clean::ExternCrateItem { .. } => ItemType::ExternCrate,
-            clean::ImportItem(..) => ItemType::Import,
-            clean::StructItem(..) => ItemType::Struct,
-            clean::UnionItem(..) => ItemType::Union,
-            clean::EnumItem(..) => ItemType::Enum,
-            clean::FunctionItem(..) => ItemType::Function,
-            clean::TypeAliasItem(..) => ItemType::TypeAlias,
-            clean::StaticItem(..) => ItemType::Static,
-            clean::ConstantItem(..) => ItemType::Constant,
-            clean::TraitItem(..) => ItemType::Trait,
-            clean::ImplItem(..) => ItemType::Impl,
-            clean::RequiredMethodItem(..) => ItemType::TyMethod,
-            clean::MethodItem(..) => ItemType::Method,
-            clean::StructFieldItem(..) => ItemType::StructField,
-            clean::VariantItem(..) => ItemType::Variant,
-            clean::ForeignFunctionItem(..) => ItemType::Function, // no ForeignFunction
-            clean::ForeignStaticItem(..) => ItemType::Static,     // no ForeignStatic
-            clean::MacroItem(..) => ItemType::Macro,
-            clean::PrimitiveItem(..) => ItemType::Primitive,
-            clean::RequiredAssocConstItem(..)
-            | clean::ProvidedAssocConstItem(..)
-            | clean::ImplAssocConstItem(..) => ItemType::AssocConst,
-            clean::RequiredAssocTypeItem(..) | clean::AssocTypeItem(..) => ItemType::AssocType,
-            clean::ForeignTypeItem => ItemType::ForeignType,
-            clean::KeywordItem => ItemType::Keyword,
-            clean::AttributeItem => ItemType::Attribute,
-            clean::TraitAliasItem(..) => ItemType::TraitAlias,
-            clean::ProcMacroItem(mac) => match mac.kind {
+        match item.kind.unstripped() {
+            ItemKind::Module(..) => ItemType::Module,
+            ItemKind::ExternCrate { .. } => ItemType::ExternCrate,
+            ItemKind::Import(..) => ItemType::Import,
+            ItemKind::Struct(..) => ItemType::Struct,
+            ItemKind::Union(..) => ItemType::Union,
+            ItemKind::Enum(..) => ItemType::Enum,
+            ItemKind::Function(..) => ItemType::Function,
+            ItemKind::TypeAlias(..) => ItemType::TypeAlias,
+            ItemKind::Static(..) => ItemType::Static,
+            ItemKind::Constant(..) => ItemType::Constant,
+            ItemKind::Trait(..) => ItemType::Trait,
+            ItemKind::Impl(..) | ItemKind::PlaceholderImpl => ItemType::Impl,
+            ItemKind::AssocFunction(f) => match f.body {
+                Some(_) => ItemType::AssocFnWithBody,
+                None => ItemType::AssocFnWithoutBody,
+            },
+            ItemKind::StructField(..) => ItemType::StructField,
+            ItemKind::Variant(..) => ItemType::Variant,
+            ItemKind::ForeignFunction(..) => ItemType::Function, // no ForeignFunction
+            ItemKind::ForeignStatic(..) => ItemType::Static,     // no ForeignStatic
+            ItemKind::DeclMacro(..) => ItemType::Macro,
+            ItemKind::PrimitiveType(..) => ItemType::Primitive,
+            ItemKind::AssocConstant(..) => ItemType::AssocConst,
+            ItemKind::AssocType(..) => ItemType::AssocType,
+            ItemKind::ForeignType => ItemType::ForeignType,
+            ItemKind::Keyword => ItemType::Keyword,
+            ItemKind::Attribute => ItemType::Attribute,
+            ItemKind::TraitAlias(..) => ItemType::TraitAlias,
+            ItemKind::ProcMacro(mac) => match mac.kind {
                 MacroKind::Bang => ItemType::Macro,
                 MacroKind::Attr => ItemType::ProcAttribute,
                 MacroKind::Derive => ItemType::ProcDerive,
             },
-            clean::StrippedItem(..) => unreachable!(),
+            ItemKind::Stripped(..) => unreachable!(),
         }
     }
 }
@@ -163,19 +164,18 @@ impl ItemType {
             DefKind::Trait => Self::Trait,
             DefKind::TyAlias => Self::TypeAlias,
             DefKind::TraitAlias => Self::TraitAlias,
-            DefKind::Macro(MacroKinds::BANG) => ItemType::Macro,
             DefKind::Macro(MacroKinds::ATTR) => ItemType::ProcAttribute,
             DefKind::Macro(MacroKinds::DERIVE) => ItemType::ProcDerive,
-            DefKind::Macro(_) => todo!("Handle macros with multiple kinds"),
+            DefKind::Macro(_) => ItemType::Macro,
             DefKind::ForeignTy => Self::ForeignType,
             DefKind::Variant => Self::Variant,
             DefKind::Field => Self::StructField,
             DefKind::AssocTy => Self::AssocType,
             DefKind::AssocFn => {
                 if tcx.associated_item(def_id).defaultness(tcx).has_value() {
-                    Self::Method
+                    Self::AssocFnWithBody
                 } else {
-                    Self::TyMethod
+                    Self::AssocFnWithoutBody
                 }
             }
             DefKind::Ctor(CtorOf::Struct, _) => Self::Struct,
@@ -187,13 +187,13 @@ impl ItemType {
             | DefKind::Use
             | DefKind::ForeignMod
             | DefKind::AnonConst
-            | DefKind::InlineConst
             | DefKind::OpaqueTy
             | DefKind::LifetimeParam
             | DefKind::GlobalAsm
             | DefKind::Impl { .. }
             | DefKind::Closure
-            | DefKind::SyntheticCoroutineBody => Self::ForeignType,
+            | DefKind::SyntheticCoroutineBody
+            | DefKind::TestBinderConstraints => Self::ForeignType,
         }
     }
 
@@ -210,8 +210,8 @@ impl ItemType {
             ItemType::Static => "static",
             ItemType::Trait => "trait",
             ItemType::Impl => "impl",
-            ItemType::TyMethod => "tymethod",
-            ItemType::Method => "method",
+            ItemType::AssocFnWithoutBody => "tymethod",
+            ItemType::AssocFnWithBody => "method",
             ItemType::StructField => "structfield",
             ItemType::Variant => "variant",
             ItemType::Macro => "macro",
@@ -221,21 +221,24 @@ impl ItemType {
             ItemType::AssocConst => "associatedconstant",
             ItemType::ForeignType => "foreigntype",
             ItemType::Keyword => "keyword",
-            ItemType::ProcAttribute => "attr",
-            ItemType::ProcDerive => "derive",
+            ItemType::ProcAttribute | ItemType::DeclMacroAttribute => "attr",
+            ItemType::ProcDerive | ItemType::DeclMacroDerive => "derive",
             ItemType::TraitAlias => "traitalias",
             ItemType::Attribute => "attribute",
         }
     }
-    pub(crate) fn is_method(&self) -> bool {
-        matches!(self, ItemType::Method | ItemType::TyMethod)
+    pub(crate) fn is_assoc_fn(&self) -> bool {
+        matches!(self, ItemType::AssocFnWithBody | ItemType::AssocFnWithoutBody)
     }
     pub(crate) fn is_adt(&self) -> bool {
         matches!(self, ItemType::Struct | ItemType::Union | ItemType::Enum)
     }
     /// Keep this the same as isFnLikeTy in search.js
     pub(crate) fn is_fn_like(&self) -> bool {
-        matches!(self, ItemType::Function | ItemType::Method | ItemType::TyMethod)
+        matches!(
+            self,
+            ItemType::Function | ItemType::AssocFnWithBody | ItemType::AssocFnWithoutBody
+        )
     }
 }
 

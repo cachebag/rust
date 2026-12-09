@@ -14,13 +14,12 @@
 
 // tidy-alphabetical-start
 #![allow(rustc::direct_use_of_rustc_type_ir)]
-#![feature(assert_matches)]
 #![feature(extend_one)]
+#![feature(register_tool)]
 #![recursion_limit = "512"] // For rustdoc
+#![register_tool(lint)]
 // tidy-alphabetical-end
 
-mod errors;
+mod diagnostics;
 pub mod infer;
 pub mod traits;
-
-rustc_fluent_macro::fluent_messages! { "../messages.ftl" }

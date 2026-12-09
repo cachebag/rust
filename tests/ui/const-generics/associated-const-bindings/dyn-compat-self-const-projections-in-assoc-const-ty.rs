@@ -4,17 +4,26 @@
 //              to the rest of the compiler and by extension the user via diagnostics.
 //@ known-bug: unknown
 
-#![feature(min_generic_const_args, unsized_const_params, generic_const_parameter_types)]
+#![feature(
+    adt_const_params,
+    gca_min_const_items,
+    gca_macroless_args,
+    const_param_ty_trait,
+    generic_const_parameter_types
+)]
 #![expect(incomplete_features)]
+
+use std::gca;
 
 trait A {
     type Ty: std::marker::ConstParamTy_;
-    #[type_const] const CT: Self::Ty;
+    #[rustc_always_gca]
+    const CT: Self::Ty;
 }
 
 impl A for () {
     type Ty = i32;
-    #[type_const] const CT: i32 = 0;
+    const CT: i32 = gca!(0);
 }
 
 fn main() {

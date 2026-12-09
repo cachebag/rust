@@ -1,13 +1,12 @@
-#![feature(
-    core_intrinsics,
-    coroutines,
-    stmt_expr_attributes,
-    coroutine_trait,
-    repr_simd,
-    tuple_trait,
-    unboxed_closures
-)]
 #![allow(internal_features)]
+#![cfg_attr(target_has_reliable_f128, feature(f128))]
+#![feature(cfg_target_has_reliable_f16_f128)]
+#![feature(core_intrinsics)]
+#![feature(coroutine_trait)]
+#![feature(coroutines)]
+#![feature(repr_simd)]
+#![feature(tuple_trait)]
+#![feature(unboxed_closures)]
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -99,6 +98,8 @@ fn main() {
     assert_eq!(houndred_f32 as i128, 100);
     assert_eq!(houndred_f64 as i128, 100);
     assert_eq!(1u128.rotate_left(2), 4);
+    #[cfg(target_has_reliable_f128)]
+    assert_eq!(std::hint::black_box(300.0f128) as u8, 255);
 
     assert_eq!(black_box(f32::NAN) as i128, 0);
     assert_eq!(black_box(f32::NAN) as u128, 0);
@@ -172,6 +173,9 @@ fn main() {
     transmute_wide_pointer();
 
     rust_call_abi();
+
+    // #[cfg(target_arch = "x86_64")]
+    // inline_asm_call_custom_abi();
 
     const fn no_str() -> Option<Box<str>> {
         None
@@ -279,6 +283,30 @@ unsafe fn test_simd() {
 
         #[cfg(not(jit))]
         test_crc32();
+
+        #[cfg(not(jit))]
+        test_xmm_roundtrip();
+        #[cfg(not(jit))]
+        if is_x86_feature_detected!("avx") {
+            test_ymm_roundtrip();
+        }
+        #[cfg(not(jit))]
+        if is_x86_feature_detected!("avx512f") {
+            test_zmm_roundtrip();
+        }
+
+        #[cfg(not(jit))]
+        {
+            if is_x86_feature_detected!("pclmulqdq") {
+                test_mm_clmulepi64_si128();
+            }
+            if is_x86_feature_detected!("vpclmulqdq") {
+                test_mm256_clmulepi64_epi128();
+            }
+            if is_x86_feature_detected!("vpclmulqdq") && is_x86_feature_detected!("avx512f") {
+                test_mm512_clmulepi64_epi128();
+            }
+        }
     }
 }
 
@@ -377,6 +405,14 @@ pub fn assert_eq_m128d(a: __m128d, b: __m128d) {
 pub fn assert_eq_m256i(a: __m256i, b: __m256i) {
     unsafe {
         assert_eq!(std::mem::transmute::<_, [u64; 4]>(a), std::mem::transmute::<_, [u64; 4]>(b))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+pub fn assert_eq_m512i(a: __m512i, b: __m512i) {
+    unsafe {
+        assert_eq!(std::mem::transmute::<_, [u64; 8]>(a), std::mem::transmute::<_, [u64; 8]>(b))
     }
 }
 
@@ -523,6 +559,62 @@ unsafe fn test_mm256_permutevar8x32_epi32() {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "pclmulqdq")]
+#[cfg(not(jit))]
+unsafe fn test_mm_clmulepi64_si128() {
+    // Constants taken from https://software.intel.com/sites/default/files/managed/72/cc/clmul-wp-rev-2.02-2014-04-20.pdf
+    let a = _mm_set_epi64x(0x7b5b546573745665, 0x63746f725d53475d);
+    let b = _mm_set_epi64x(0x4869285368617929, 0x5b477565726f6e5d);
+    let r00 = _mm_set_epi64x(0x1d4d84c85c3440c0, 0x929633d5d36f0451u64.cast_signed());
+    let r01 = _mm_set_epi64x(0x1bd17c8d556ab5a1, 0x7fa540ac2a281315);
+    let r10 = _mm_set_epi64x(0x1a2bf6db3a30862f, 0xbabf262df4b7d5c9u64.cast_signed());
+    let r11 = _mm_set_epi64x(0x1d1e1f2c592e7c45, 0xd66ee03e410fd4edu64.cast_signed());
+
+    assert_eq_m128i(_mm_clmulepi64_si128::<0x00>(a, b), r00);
+    assert_eq_m128i(_mm_clmulepi64_si128::<0x10>(a, b), r01);
+    assert_eq_m128i(_mm_clmulepi64_si128::<0x01>(a, b), r10);
+    assert_eq_m128i(_mm_clmulepi64_si128::<0x11>(a, b), r11);
+
+    let a0 = _mm_set_epi64x(0x0000000000000000, 0x8000000000000000u64.cast_signed());
+    let r = _mm_set_epi64x(0x4000000000000000, 0x0000000000000000);
+    assert_eq_m128i(_mm_clmulepi64_si128::<0x00>(a0, a0), r);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "vpclmulqdq")]
+#[cfg(not(jit))]
+unsafe fn test_mm256_clmulepi64_epi128() {
+    let a = _mm256_setr_epi64x(1, 2, 3, 4);
+    let b = _mm256_setr_epi64x(5, 6, 7, 8);
+
+    assert_eq_m256i(_mm256_clmulepi64_epi128::<0x00>(a, b), _mm256_setr_epi64x(5, 0, 9, 0));
+    assert_eq_m256i(_mm256_clmulepi64_epi128::<0x01>(a, b), _mm256_setr_epi64x(10, 0, 28, 0));
+    assert_eq_m256i(_mm256_clmulepi64_epi128::<0x10>(a, b), _mm256_setr_epi64x(6, 0, 24, 0));
+    assert_eq_m256i(_mm256_clmulepi64_epi128::<0x11>(a, b), _mm256_setr_epi64x(12, 0, 32, 0));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "vpclmulqdq,avx512f")]
+#[cfg(not(jit))]
+unsafe fn test_mm512_clmulepi64_epi128() {
+    let a = _mm512_setr_epi64(1, 2, 3, 4, 5, 6, 7, 8);
+    let b = _mm512_setr_epi64(9, 10, 11, 12, 13, 14, 15, 16);
+
+    assert_eq_m512i(
+        _mm512_clmulepi64_epi128::<0x00>(a, b),
+        _mm512_setr_epi64(9, 0, 29, 0, 57, 0, 45, 0),
+    );
+    assert_eq_m512i(
+        _mm512_clmulepi64_epi128::<0x10>(a, b),
+        _mm512_setr_epi64(10, 0, 20, 0, 54, 0, 112, 0),
+    );
+    assert_eq_m512i(
+        _mm512_clmulepi64_epi128::<0x11>(a, b),
+        _mm512_setr_epi64(20, 0, 48, 0, 36, 0, 128, 0),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[cfg(not(jit))]
 unsafe fn test_mm_cvtps_epi32() {
@@ -576,6 +668,65 @@ unsafe fn test_mm_cvtps_ph() {
     assert_eq_m128i(r, e);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[cfg(not(jit))]
+unsafe fn test_xmm_roundtrip() {
+    unsafe {
+        let input = [1u8; 16];
+        let mut output = [0u8; 16];
+
+        std::arch::asm!(
+            "movups {xmm}, [{input}]",
+            "movups [{output}], {xmm}",
+            input = in(reg) input.as_ptr(),
+            output = in(reg) output.as_mut_ptr(),
+            xmm = out(xmm_reg) _,
+        );
+
+        assert_eq!(input, output);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[cfg(not(jit))]
+unsafe fn test_ymm_roundtrip() {
+    unsafe {
+        let input = [1u8; 32];
+        let mut output = [0u8; 32];
+
+        std::arch::asm!(
+            "vmovups {ymm}, [{input}]",
+            "vmovups [{output}], {ymm}",
+            input = in(reg) input.as_ptr(),
+            output = in(reg) output.as_mut_ptr(),
+            ymm = out(ymm_reg) _,
+        );
+
+        assert_eq!(input, output);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[cfg(not(jit))]
+unsafe fn test_zmm_roundtrip() {
+    unsafe {
+        let input = [1u8; 64];
+        let mut output = [0u8; 64];
+
+        std::arch::asm!(
+            "vmovups {zmm}, [{input}]",
+            "vmovups [{output}], {zmm}",
+            input = in(reg) input.as_ptr(),
+            output = in(reg) output.as_mut_ptr(),
+            zmm = out(zmm_reg) _,
+        );
+
+        assert_eq!(input, output);
+    }
+}
+
 fn test_checked_mul() {
     let u: Option<u8> = u8::from_str_radix("1000", 10).ok();
     assert_eq!(u, None);
@@ -614,3 +765,18 @@ fn map(a: Option<(u8, Box<Instruction>)>) -> Option<Box<Instruction>> {
         Some((_, instr)) => Some(instr),
     }
 }
+
+// FIXME enable once inline asm sym references are stabilized in cg_clif
+// #[cfg(target_arch = "x86_64")]
+// fn inline_asm_call_custom_abi() {
+//     use std::arch::{asm, naked_asm};
+//
+//     #[unsafe(naked)]
+//     unsafe extern "custom" fn double() {
+//         naked_asm!("add rax, rax", "ret");
+//     }
+//
+//     let mut x: u64 = 21;
+//     unsafe { asm!("call {}", sym double, inout("rax") x) };
+//     assert_eq!(x, 42);
+// }

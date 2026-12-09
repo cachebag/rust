@@ -1,17 +1,16 @@
 use clippy_utils::diagnostics::span_lint_and_then;
 use clippy_utils::get_expr_use_or_unification_node;
-use clippy_utils::res::{MaybeQPath, MaybeResPath};
+use clippy_utils::res::{MaybeQPath as _, MaybeResPath as _};
 use core::cell::Cell;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_errors::Applicability;
 use rustc_hir::def_id::DefId;
-use rustc_hir::hir_id::HirIdMap;
 use rustc_hir::{
-    Body, Expr, ExprKind, HirId, ImplItem, ImplItemImplKind, ImplItemKind, Node, PatKind, TraitItem, TraitItemKind,
+    Body, Expr, ExprKind, HirId, HirIdMap, ImplItem, ImplItemImplKind, ImplItemKind, Node, PatKind, TraitItem,
+    TraitItemKind,
 };
-use rustc_lint::{LateContext, LateLintPass};
-use rustc_middle::ty::{self, ConstKind, GenericArgKind, GenericArgsRef};
-use rustc_session::impl_lint_pass;
+use rustc_lint::{LateContext, LateLintPass, impl_lint_pass};
+use rustc_middle::ty::{self, ConstKind, GenericArgKind, GenericArgs};
 use rustc_span::Span;
 use rustc_span::symbol::{Ident, kw};
 use std::iter;
@@ -164,7 +163,11 @@ declare_clippy_lint! {
     pedantic,
     "self receiver only used to recursively call method can be removed"
 }
-impl_lint_pass!(OnlyUsedInRecursion => [ONLY_USED_IN_RECURSION, SELF_ONLY_USED_IN_RECURSION]);
+
+impl_lint_pass!(OnlyUsedInRecursion => [
+    ONLY_USED_IN_RECURSION,
+    SELF_ONLY_USED_IN_RECURSION,
+]);
 
 #[derive(Clone, Copy)]
 enum FnKind {
@@ -317,7 +320,7 @@ impl<'tcx> LateLintPass<'tcx> for OnlyUsedInRecursion {
             }) => (
                 owner_id.to_def_id(),
                 FnKind::TraitFn,
-                usize::from(sig.decl.implicit_self.has_implicit_self()),
+                usize::from(sig.decl.implicit_self().has_implicit_self()),
             ),
             Node::ImplItem(&ImplItem {
                 kind: ImplItemKind::Fn(ref sig, _),
@@ -328,14 +331,16 @@ impl<'tcx> LateLintPass<'tcx> for OnlyUsedInRecursion {
                 if let ImplItemImplKind::Trait { trait_item_def_id, .. } = impl_kind
                     && let Ok(trait_item_id) = trait_item_def_id
                 {
-                    let impl_id = cx.tcx.parent(owner_id.into());
-                    let trait_ref = cx.tcx.impl_trait_ref(impl_id).instantiate_identity();
+                    let impl_id = cx.tcx.local_parent(owner_id.def_id);
+                    let trait_ref = cx.tcx.impl_trait_ref(impl_id).instantiate_identity().skip_norm_wip();
                     (
                         trait_item_id,
                         FnKind::ImplTraitFn(
-                            std::ptr::from_ref(cx.tcx.erase_and_anonymize_regions(trait_ref.args)) as usize
+                            #[allow(deprecated)]
+                            cx.tcx.erase_and_anonymize_regions(trait_ref.args).as_ptr()
+                                as usize,
                         ),
-                        usize::from(sig.decl.implicit_self.has_implicit_self()),
+                        usize::from(sig.decl.implicit_self().has_implicit_self()),
                     )
                 } else {
                     (owner_id.to_def_id(), FnKind::Fn, 0)
@@ -477,14 +482,15 @@ impl<'tcx> LateLintPass<'tcx> for OnlyUsedInRecursion {
     }
 }
 
-fn has_matching_args(kind: FnKind, args: GenericArgsRef<'_>) -> bool {
+fn has_matching_args(kind: FnKind, args: GenericArgs<'_>) -> bool {
     match kind {
         FnKind::Fn => true,
         FnKind::TraitFn => args.iter().enumerate().all(|(idx, subst)| match subst.kind() {
             GenericArgKind::Lifetime(_) => true,
-            GenericArgKind::Type(ty) => matches!(*ty.kind(), ty::Param(ty) if ty.index as usize == idx),
+            GenericArgKind::Type(ty) => matches!(ty.kind(), ty::Param(ty) if ty.index as usize == idx),
             GenericArgKind::Const(c) => matches!(c.kind(), ConstKind::Param(c) if c.index as usize == idx),
         }),
-        FnKind::ImplTraitFn(expected_args) => std::ptr::from_ref(args) as usize == expected_args,
+        #[allow(deprecated)]
+        FnKind::ImplTraitFn(expected_args) => args.as_ptr() as usize == expected_args,
     }
 }

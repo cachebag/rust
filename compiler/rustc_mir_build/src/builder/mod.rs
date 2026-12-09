@@ -20,18 +20,18 @@
 //! `let this = self;` or similar, allowing subsequent code to uniformly refer
 //! to the builder as `this` (and never `self`), even when not nested.
 
-use itertools::Itertools;
+use itertools::{Either, Itertools};
 use rustc_abi::{ExternAbi, FieldIdx};
 use rustc_apfloat::Float;
 use rustc_apfloat::ieee::{Double, Half, Quad, Single};
-use rustc_ast::attr;
+use rustc_attr_ir::find_attr;
 use rustc_data_structures::fx::FxHashMap;
 use rustc_data_structures::sorted_map::SortedIndexMultiMap;
+use rustc_data_structures::thin_vec::{ThinVec, thin_vec};
 use rustc_errors::ErrorGuaranteed;
-use rustc_hir::attrs::AttributeKind;
 use rustc_hir::def::DefKind;
-use rustc_hir::def_id::{DefId, LocalDefId};
-use rustc_hir::{self as hir, BindingMode, ByRef, HirId, ItemLocalId, Node, find_attr};
+use rustc_hir::def_id::LocalDefId;
+use rustc_hir::{self as hir, BindingMode, ByRef, HirId, ItemLocalId, Node};
 use rustc_index::bit_set::GrowableBitSet;
 use rustc_index::{Idx, IndexSlice, IndexVec};
 use rustc_infer::infer::{InferCtxt, TyCtxtInferExt};
@@ -40,13 +40,10 @@ use rustc_middle::middle::region;
 use rustc_middle::mir::*;
 use rustc_middle::thir::{self, ExprId, LocalVarId, Param, ParamId, PatKind, Thir};
 use rustc_middle::ty::{self, ScalarInt, Ty, TyCtxt, TypeVisitableExt, TypingMode};
-use rustc_middle::{bug, span_bug};
-use rustc_session::lint;
-use rustc_span::{Span, Symbol, sym};
+use rustc_span::{Span, Symbol, bug, span_bug};
 
 use crate::builder::expr::as_place::PlaceBuilder;
-use crate::builder::scope::{DropKind, LintLevel};
-use crate::errors;
+use crate::builder::scope::LintLevel;
 
 pub(crate) fn closure_saved_names_of_captured_variables<'tcx>(
     tcx: TyCtxt<'tcx>,
@@ -69,12 +66,18 @@ pub(crate) fn closure_saved_names_of_captured_variables<'tcx>(
 /// This is the implementation of hook `build_mir_inner_impl`, which should only
 /// be called by the query `mir_built`.
 pub(crate) fn build_mir_inner_impl<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId) -> Body<'tcx> {
+    if matches!(tcx.def_kind(def), DefKind::Const | DefKind::AssocConst)
+        && tcx.const_of_item(def).is_some()
+    {
+        return mir_for_direct_const(tcx, def);
+    }
+
     tcx.ensure_done().thir_abstract_const(def);
-    if let Err(e) = tcx.ensure_ok().check_match(def) {
+    if let Err(e) = tcx.ensure_result().check_match(def) {
         return construct_error(tcx, def, e);
     }
 
-    if let Err(err) = tcx.ensure_ok().check_tail_calls(def) {
+    if let Err(err) = tcx.ensure_result().check_tail_calls(def) {
         return construct_error(tcx, def, err);
     }
 
@@ -174,7 +177,6 @@ struct Builder<'a, 'tcx> {
 
     def_id: LocalDefId,
     hir_id: HirId,
-    parent_module: DefId,
     check_overflow: bool,
     fn_span: Span,
     arg_count: usize,
@@ -391,12 +393,35 @@ impl LocalsForNode {
     }
 }
 
-struct CFG<'tcx> {
-    basic_blocks: IndexVec<BasicBlock, BasicBlockData<'tcx>>,
+#[derive(Debug, Clone)]
+pub(crate) struct UnterminatedBlockData<'tcx> {
+    statements: ThinVec<Statement<'tcx>>,
+    is_cleanup: bool,
+}
+impl<'tcx> UnterminatedBlockData<'tcx> {
+    fn new(statements: ThinVec<Statement<'tcx>>, is_cleanup: bool) -> Self {
+        UnterminatedBlockData { statements, is_cleanup }
+    }
 }
 
-rustc_index::newtype_index! {
-    struct ScopeId {}
+pub(crate) type CFGBlock<'tcx> = Either<BasicBlockData<'tcx>, UnterminatedBlockData<'tcx>>;
+
+#[cfg(target_pointer_width = "64")]
+mod size_asserts {
+    use rustc_data_structures::static_assert_size;
+
+    use super::*;
+    // Note: It's important that `CFGBlock` has the same layout as `BasicBlockData`.
+    // because it makes the final transition to `IndexVec<BasicBlock, BasicBlockData<'tcx>>`
+    // cheaper. If those type layouts differ, we get a perf regression.
+    // See benchmarks in https://github.com/rust-lang/rust/pull/165611 for more info.
+    static_assert_size!(BasicBlockData<'_>, 120);
+    static_assert_size!(CFGBlock<'_>, 120);
+}
+
+#[derive(Debug, Clone)]
+struct CFG<'tcx> {
+    basic_blocks: IndexVec<BasicBlock, CFGBlock<'tcx>>,
 }
 
 #[derive(Debug)]
@@ -472,7 +497,7 @@ fn construct_fn<'tcx>(
         .output
         .span();
 
-    let mut abi = fn_sig.abi;
+    let mut abi = fn_sig.abi();
     if let DefKind::Closure = tcx.def_kind(fn_def) {
         // HACK(eddyb) Avoid having RustCall on closures,
         // as it adds unnecessary (and wrong) auto-tupling.
@@ -482,17 +507,9 @@ fn construct_fn<'tcx>(
     let arguments = &thir.params;
 
     let return_ty = fn_sig.output();
-    let coroutine = match tcx.type_of(fn_def).instantiate_identity().kind() {
-        ty::Coroutine(_, args) => Some(Box::new(CoroutineInfo::initial(
-            tcx.coroutine_kind(fn_def).unwrap(),
-            args.as_coroutine().yield_ty(),
-            args.as_coroutine().resume_ty(),
-        ))),
-        ty::Closure(..) | ty::CoroutineClosure(..) | ty::FnDef(..) => None,
-        ty => span_bug!(span_with_body, "unexpected type of body: {ty:?}"),
-    };
 
-    if let Some((dialect, phase)) = find_attr!(tcx.hir_attrs(fn_id), AttributeKind::CustomMir(dialect, phase, _) => (dialect, phase))
+    if let Some((dialect, phase)) =
+        find_attr!(tcx, fn_id, CustomMir(dialect, phase) => (dialect, phase))
     {
         return custom::build_custom_mir(
             tcx,
@@ -509,9 +526,36 @@ fn construct_fn<'tcx>(
         );
     }
 
-    // FIXME(#132279): This should be able to reveal opaque
-    // types defined during HIR typeck.
-    let infcx = tcx.infer_ctxt().build(TypingMode::non_body_analysis());
+    let typing_mode = if tcx.use_typing_mode_post_typeck_through_borrowck() {
+        TypingMode::borrowck(tcx, fn_def)
+    } else {
+        // FIXME(#132279): This should be able to reveal opaque
+        // types defined during HIR typeck.
+        TypingMode::non_body_analysis()
+    };
+
+    let infcx = tcx.infer_ctxt().build(typing_mode);
+
+    let defining_ty = tcx.type_of(fn_def).instantiate_identity().skip_normalization();
+    let defining_ty = if infcx.next_trait_solver() {
+        // Closure types come from HIR typeck results, where they were already
+        // normalized during writeback. Wrapping them in an `EarlyBinder`
+        // conservatively makes aliases non-rigid, so restore their rigidness
+        // instead of normalizing them again during MIR build.
+        ty::set_aliases_to_rigid(tcx, defining_ty)
+    } else {
+        defining_ty
+    };
+    let coroutine = match defining_ty.kind() {
+        ty::Coroutine(_, args) => Some(Box::new(CoroutineInfo::initial(
+            tcx.coroutine_kind(fn_def).unwrap(),
+            args.as_coroutine().yield_ty(),
+            args.as_coroutine().resume_ty(),
+        ))),
+        ty::Closure(..) | ty::CoroutineClosure(..) | ty::FnDef(..) => None,
+        ty => span_bug!(span_with_body, "unexpected type of body: {ty:?}"),
+    };
+
     let mut builder = Builder::new(
         thir,
         infcx,
@@ -542,16 +586,17 @@ fn construct_fn<'tcx>(
             })
             .into_block();
         let source_info = builder.source_info(fn_end);
+        builder.push_coverage_point_for_fn_end(return_block, source_info, fn_id);
         builder.cfg.terminate(return_block, source_info, TerminatorKind::Return);
         builder.build_drop_trees();
         return_block.unit()
     });
 
-    builder.lint_and_remove_uninhabited();
     let mut body = builder.finish();
 
     body.spread_arg = if abi == ExternAbi::RustCall {
         // RustCall pseudo-ABI untuples the last argument.
+        // FIXME(splat): splat can untuple any argument, set spread_arg here
         Some(Local::new(arguments.len()))
     } else {
         None
@@ -591,9 +636,15 @@ fn construct_const<'a, 'tcx>(
         _ => span_bug!(tcx.def_span(def), "can't build MIR for {:?}", def),
     };
 
-    // FIXME(#132279): We likely want to be able to use the hidden types of
-    // opaques used by this function here.
-    let infcx = tcx.infer_ctxt().build(TypingMode::non_body_analysis());
+    let typing_mode = if tcx.use_typing_mode_post_typeck_through_borrowck() {
+        TypingMode::borrowck(tcx, def)
+    } else {
+        // FIXME(#132279): This should be able to reveal opaque
+        // types defined during HIR typeck.
+        TypingMode::non_body_analysis()
+    };
+
+    let infcx = tcx.infer_ctxt().build(typing_mode);
     let mut builder =
         Builder::new(thir, infcx, def, hir_id, span, 0, const_ty, const_ty_span, None);
 
@@ -604,8 +655,6 @@ fn construct_const<'a, 'tcx>(
     builder.cfg.terminate(block, source_info, TerminatorKind::Return);
 
     builder.build_drop_trees();
-
-    builder.lint_and_remove_uninhabited();
     builder.finish()
 }
 
@@ -621,18 +670,27 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
         DefKind::Const
         | DefKind::AssocConst
         | DefKind::AnonConst
-        | DefKind::InlineConst
         | DefKind::Static { .. }
-        | DefKind::GlobalAsm => (vec![], tcx.type_of(def_id).instantiate_identity(), None),
+        | DefKind::GlobalAsm => {
+            (vec![], tcx.type_of(def_id).instantiate_identity().skip_norm_wip(), None)
+        }
         DefKind::Ctor(..) | DefKind::Fn | DefKind::AssocFn => {
             let sig = tcx.liberate_late_bound_regions(
                 def_id.to_def_id(),
-                tcx.fn_sig(def_id).instantiate_identity(),
+                tcx.fn_sig(def_id).instantiate_identity().skip_norm_wip(),
             );
             (sig.inputs().to_vec(), sig.output(), None)
         }
         DefKind::Closure => {
-            let closure_ty = tcx.type_of(def_id).instantiate_identity();
+            let closure_ty = tcx.type_of(def_id).instantiate_identity().skip_normalization();
+            let closure_ty = if tcx.next_trait_solver_globally() {
+                // Like `construct_fn`, closure tys were already normalized during writeback and
+                // wrapping them in an `EarlyBinder` makes them non-rigid, so we just need to
+                // restore their rigidness again.
+                ty::set_aliases_to_rigid(tcx, closure_ty)
+            } else {
+                closure_ty
+            };
             match closure_ty.kind() {
                 ty::Closure(_, args) => {
                     let args = args.as_closure();
@@ -688,7 +746,7 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
                             tcx,
                             args.parent_args(),
                             args.kind_ty(),
-                            tcx.coroutine_for_closure(*did),
+                            tcx.coroutine_for_closure(did),
                             Ty::new_error(tcx, guar),
                         ),
                         None,
@@ -726,7 +784,7 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
 
     Body::new(
         MirSource::item(def_id.to_def_id()),
-        cfg.basic_blocks,
+        cfg.into_basic_blocks(),
         source_scopes,
         local_decls,
         IndexVec::new(),
@@ -735,6 +793,96 @@ fn construct_error(tcx: TyCtxt<'_>, def_id: LocalDefId, guar: ErrorGuaranteed) -
         span,
         coroutine,
         Some(guar),
+    )
+}
+
+/// A Const::Unevaluated/mir::UnevaluatedConst to a `gca!` const refers to synthesized MIR that
+/// simply returns a Const::Ty of itself. Evaluation of the Const::Ty then calls typesystem
+/// normalization, which eventually calls const_of_item (among other checks) which is the "actual"
+/// value of the const. It then performs a valtree to const val conversion.
+///
+/// This function produces that synthesized MIR.
+fn mir_for_direct_const<'tcx>(tcx: TyCtxt<'tcx>, def_id: LocalDefId) -> Body<'tcx> {
+    let span = tcx.def_span(def_id);
+    let hir_id = tcx.local_def_id_to_hir_id(def_id);
+    let source_scope = SourceScopeData {
+        span,
+        parent_scope: None,
+        inlined: None,
+        inlined_parent_scope: None,
+        local_data: ClearCrossCrate::Set(SourceScopeLocalData { lint_root: hir_id }),
+    };
+    let source_scopes = IndexVec::from_elem_n(source_scope, 1);
+    let output = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+    let source_info = SourceInfo { span, scope: OUTERMOST_SOURCE_SCOPE };
+    let local_decls = IndexVec::from_elem_n(LocalDecl::with_source_info(output, source_info), 1);
+    let user_type_annotations = IndexVec::new();
+    let arg_count = 0;
+    let var_debug_info = vec![];
+    let coroutine = None;
+    let tainted_by_errors = None;
+
+    // It's possible to fetch const_of_item(def_id) here, and put that in the mir::Const::Ty.
+    // However, doing so would skip things like the ConstArgHasType check on the result of
+    // const_of_item that the trait solver does. So, instead, put an AliasConst to ourselves in the
+    // mir::Const::Ty, so that we don't need to duplicate those checks here, and we have a more
+    // maintainable consistent entry point to typesystem norm const eval.
+    let alias_const = match tcx.def_kind(def_id) {
+        DefKind::Const => {
+            let args = ty::GenericArgs::identity_for_item(tcx, def_id);
+            let kind = ty::AliasConstKind::Free { def_id: def_id.into() };
+            ty::AliasConst::new(tcx, kind, args)
+        }
+        DefKind::AssocConst => match tcx.associated_item(def_id).container {
+            ty::AssocContainer::Trait => {
+                let args = ty::GenericArgs::identity_for_item(tcx, def_id);
+                let kind = ty::AliasConstKind::Projection { def_id: def_id.into() };
+                ty::AliasConst::new(tcx, kind, args)
+            }
+            ty::AssocContainer::TraitImpl(Ok(trait_item_def_id)) => {
+                // HACK(khyperia): The trait solver does not support Projection aliases to impl item
+                // def_ids. So, instead, unresolve the impl back to the trait item's def_id, and
+                // construct a Self arg that will resolve us back to the same impl.
+                //
+                // (Adding support to the trait solver for this would not be overly difficult, it's
+                // merely that this is the lesser hack and is more maintainable)
+                let impl_args = ty::GenericArgs::identity_for_item(tcx, def_id);
+                let parent = tcx.parent(def_id.into());
+                let trait_ref = tcx.impl_trait_ref(parent).instantiate_identity().skip_norm_wip();
+                let args = impl_args.rebase_onto(tcx, parent, trait_ref.args);
+                let kind = ty::AliasConstKind::Projection { def_id: trait_item_def_id };
+                ty::AliasConst::new(tcx, kind, args)
+            }
+            ty::AssocContainer::TraitImpl(Err(guar)) => return construct_error(tcx, def_id, guar),
+            ty::AssocContainer::InherentImpl => {
+                let args = ty::GenericArgs::identity_for_item(tcx, def_id);
+                let kind = ty::AliasConstKind::InherentImpl { def_id: def_id.into() };
+                ty::AliasConst::new(tcx, kind, args)
+            }
+        },
+        def_kind => span_bug!(tcx.def_span(def_id), "unexpected def_kind {def_kind:?}"),
+    };
+    let ty_const = ty::Const::new_alias(tcx, ty::IsRigid::No, alias_const);
+    let const_ = Const::Ty(output, ty_const);
+    let value = ConstOperand { span, user_ty: None, const_ };
+    let rvalue = Rvalue::Use(Operand::Constant(Box::new(value)), WithRetag::Yes);
+    let statement_kind = StatementKind::Assign(Box::new((Place::return_place(), rvalue)));
+    let statement = Statement::new(source_info, statement_kind);
+    let terminator = Terminator { source_info, kind: TerminatorKind::Return };
+    let block = BasicBlockData::new_stmts(thin_vec![statement], terminator, false);
+    let basic_blocks = IndexVec::from_elem_n(block, 1);
+
+    Body::new(
+        MirSource::item(def_id.to_def_id()),
+        basic_blocks,
+        source_scopes,
+        local_decls,
+        user_type_annotations,
+        arg_count,
+        var_debug_info,
+        span,
+        coroutine,
+        tainted_by_errors,
     )
 }
 
@@ -751,11 +899,10 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         coroutine: Option<Box<CoroutineInfo<'tcx>>>,
     ) -> Builder<'a, 'tcx> {
         let tcx = infcx.tcx;
-        let attrs = tcx.hir_attrs(hir_id);
         // Some functions always have overflow checks enabled,
         // however, they may not get codegen'd, depending on
         // the settings for the crate they are codegened in.
-        let mut check_overflow = attr::contains_name(attrs, sym::rustc_inherit_overflow_checks);
+        let mut check_overflow = find_attr!(tcx.hir_attrs(hir_id), RustcInheritOverflowChecks);
         // Respect -C overflow-checks.
         check_overflow |= tcx.sess.overflow_checks();
         // Constants always need overflow checks.
@@ -774,7 +921,6 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             param_env,
             def_id: def,
             hir_id,
-            parent_module: tcx.parent_module(hir_id).to_def_id(),
             check_overflow,
             cfg: CFG { basic_blocks: IndexVec::new() },
             fn_span: span,
@@ -808,7 +954,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
     fn dump_for_debugging(&self) {
         let mut body = Body::new(
             MirSource::item(self.def_id.to_def_id()),
-            self.cfg.basic_blocks.clone(),
+            self.cfg.clone().into_basic_blocks(),
             self.source_scopes.clone(),
             self.local_decls.clone(),
             self.canonical_user_type_annotations.clone(),
@@ -818,129 +964,16 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             self.coroutine.clone(),
             None,
         );
-        body.coverage_info_hi = self.coverage_info.as_ref().map(|b| b.as_done());
+        body.coverage_early_info = self.coverage_info.as_ref().map(|b| b.as_done());
 
         let writer = pretty::MirWriter::new(self.tcx);
         writer.write_mir_fn(&body, &mut std::io::stdout()).unwrap();
     }
 
-    fn lint_and_remove_uninhabited(&mut self) {
-        let mut lints = vec![];
-
-        for bbdata in self.cfg.basic_blocks.iter_mut() {
-            let term = bbdata.terminator_mut();
-            let TerminatorKind::Call { ref mut target, destination, .. } = term.kind else {
-                continue;
-            };
-            let Some(target_bb) = *target else { continue };
-
-            let ty = destination.ty(&self.local_decls, self.tcx).ty;
-            let ty_is_inhabited = ty.is_inhabited_from(
-                self.tcx,
-                self.parent_module,
-                self.infcx.typing_env(self.param_env),
-            );
-            if !ty_is_inhabited {
-                // Unreachable code warnings are already emitted during type checking.
-                // However, during type checking, full type information is being
-                // calculated but not yet available, so the check for diverging
-                // expressions due to uninhabited result types is pretty crude and
-                // only checks whether ty.is_never(). Here, we have full type
-                // information available and can issue warnings for less obviously
-                // uninhabited types (e.g. empty enums). The check above is used so
-                // that we do not emit the same warning twice if the uninhabited type
-                // is indeed `!`.
-                if !ty.is_never()
-                    && matches!(self.tcx.def_kind(self.def_id), DefKind::Fn | DefKind::AssocFn)
-                // check if the function's return type is inhabited
-                // this was added here because of this regression
-                // https://github.com/rust-lang/rust/issues/149571
-                    && self
-                        .tcx
-                        .fn_sig(self.def_id)
-                        .instantiate_identity()
-                        .skip_binder()
-                        .output()
-                        .is_inhabited_from(
-                            self.tcx,
-                            self.parent_module,
-                            self.infcx.typing_env(self.param_env),
-                        )
-                {
-                    lints.push((target_bb, ty, term.source_info.span));
-                }
-
-                // The presence or absence of a return edge affects control-flow sensitive
-                // MIR checks and ultimately whether code is accepted or not. We can only
-                // omit the return edge if a return type is visibly uninhabited to a module
-                // that makes the call.
-                *target = None;
-            }
-        }
-
-        /// Starting at a target unreachable block, find some user code to lint as unreachable
-        fn find_unreachable_code_from(
-            bb: BasicBlock,
-            bbs: &IndexVec<BasicBlock, BasicBlockData<'_>>,
-        ) -> Option<(SourceInfo, &'static str)> {
-            let bb = &bbs[bb];
-            for stmt in &bb.statements {
-                match &stmt.kind {
-                    // Ignore the implicit `()` return place assignment for unit functions/blocks
-                    StatementKind::Assign(box (_, Rvalue::Use(Operand::Constant(const_))))
-                        if const_.ty().is_unit() =>
-                    {
-                        continue;
-                    }
-                    StatementKind::StorageLive(_) | StatementKind::StorageDead(_) => {
-                        continue;
-                    }
-                    StatementKind::FakeRead(..) => return Some((stmt.source_info, "definition")),
-                    _ => return Some((stmt.source_info, "expression")),
-                }
-            }
-
-            let term = bb.terminator();
-            match term.kind {
-                // No user code in this bb, and our goto target may be reachable via other paths
-                TerminatorKind::Goto { .. } | TerminatorKind::Return => None,
-                _ => Some((term.source_info, "expression")),
-            }
-        }
-
-        for (target_bb, orig_ty, orig_span) in lints {
-            if orig_span.in_external_macro(self.tcx.sess.source_map()) {
-                continue;
-            }
-
-            let Some((target_loc, descr)) =
-                find_unreachable_code_from(target_bb, &self.cfg.basic_blocks)
-            else {
-                continue;
-            };
-            let lint_root = self.source_scopes[target_loc.scope]
-                .local_data
-                .as_ref()
-                .unwrap_crate_local()
-                .lint_root;
-            self.tcx.emit_node_span_lint(
-                lint::builtin::UNREACHABLE_CODE,
-                lint_root,
-                target_loc.span,
-                errors::UnreachableDueToUninhabited {
-                    expr: target_loc.span,
-                    orig: orig_span,
-                    descr,
-                    ty: orig_ty,
-                },
-            );
-        }
-    }
-
     fn finish(self) -> Body<'tcx> {
         let mut body = Body::new(
             MirSource::item(self.def_id.to_def_id()),
-            self.cfg.basic_blocks,
+            self.cfg.into_basic_blocks(),
             self.source_scopes,
             self.local_decls,
             self.canonical_user_type_annotations,
@@ -950,15 +983,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             self.coroutine,
             None,
         );
-        body.coverage_info_hi = self.coverage_info.map(|b| b.into_done());
-
-        let writer = pretty::MirWriter::new(self.tcx);
-        for (index, block) in body.basic_blocks.iter().enumerate() {
-            if block.terminator.is_none() {
-                writer.write_mir_fn(&body, &mut std::io::stdout()).unwrap();
-                span_bug!(self.fn_span, "no terminator on block {:?}", index);
-            }
-        }
+        body.coverage_early_info = self.coverage_info.map(|b| b.into_done());
 
         body
     }
@@ -970,7 +995,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         let mut closure_env_projs = vec![];
         if let ty::Ref(_, ty, _) = closure_ty.kind() {
             closure_env_projs.push(ProjectionElem::Deref);
-            closure_ty = *ty;
+            closure_ty = ty;
         }
 
         let upvar_args = match closure_ty.kind() {
@@ -1070,15 +1095,14 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
         // Bind the argument patterns
         for (index, param) in arguments.iter().enumerate() {
             // Function arguments always get the first Local indices after the return place
-            let local = Local::new(index + 1);
+            let local = Local::arg(index);
             let place = Place::from(local);
 
             // Make sure we drop (parts of) the argument even when not matched on.
-            self.schedule_drop(
+            self.schedule_drop_value(
                 param.pat.as_ref().map_or(expr_span, |pat| pat.span),
                 argument_scope,
                 local,
-                DropKind::Value,
             );
 
             let Some(ref pat) = param.pat else {
@@ -1137,9 +1161,7 @@ impl<'a, 'tcx> Builder<'a, 'tcx> {
             self.source_scope = source_scope;
         }
 
-        if self.tcx.intrinsic(self.def_id).is_some_and(|i| i.must_be_overridden)
-            || self.tcx.is_sdylib_interface_build()
-        {
+        if self.tcx.is_sdylib_interface_build() {
             let source_info = self.source_info(rustc_span::DUMMY_SP);
             self.cfg.terminate(block, source_info, TerminatorKind::Unreachable);
             self.cfg.start_new_block().unit()
@@ -1278,5 +1300,3 @@ mod expr;
 mod matches;
 mod misc;
 mod scope;
-
-pub(crate) use expr::category::Category as ExprCategory;

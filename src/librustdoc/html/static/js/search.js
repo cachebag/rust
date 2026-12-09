@@ -1,4 +1,4 @@
-// ignore-tidy-filelength
+// ignore-tidy-file-filelength
 /* global addClass, getNakedUrl, getVar, getSettingValue, hasClass, nonnull */
 /* global onEachLazy, removeClass, searchState, browserSupportsHistoryApi */
 
@@ -120,6 +120,8 @@ const itemTypes = Object.freeze({
     traitalias: 25,
     generic: 26,
     attribute: 27,
+    decl_macro_attribute: 28,
+    decl_macro_derive: 29,
 });
 const itemTypesName = Array.from(Object.keys(itemTypes));
 
@@ -157,7 +159,8 @@ const REGEX_IDENT = /\p{ID_Continue}+/uy;
 const REGEX_INVALID_TYPE_FILTER = /[^a-z]/ui;
 
 const MAX_RESULTS = 200;
-const NO_TYPE_FILTER = -1;
+const NO_TYPE_FILTER = 0;
+const DEPRECATED_COUNT_SELECTOR = "deprecated-count";
 
 /**
  * The [edit distance] is a metric for measuring the difference between two strings.
@@ -499,6 +502,8 @@ function getItemsBefore(query, parserState, elems, endChar) {
             continue;
         } else if (c === ":" && isPathStart(parserState)) {
             throw ["Unexpected ", "::", ": paths cannot start with ", "::"];
+        } else if (c === ".") {
+            throw ["Unexpected ", ".", ": paths cannot start with ", "."];
         } else if (isEndCharacter(c)) {
             throw ["Unexpected ", c, " after ", extra];
         }
@@ -692,6 +697,9 @@ function getNextElem(query, parserState, elems, isInGenerics) {
             end = parserState.pos - 1;
         } else {
             end = getIdentEndPosition(parserState);
+            if (isInGenerics && parserState.userQuery.slice(start, end).includes(".")) {
+                throw ["Unexpected ", ".", " in generics (", "<>", ")"];
+            }
         }
         if (parserState.pos < parserState.length &&
             parserState.userQuery[parserState.pos] === "<"
@@ -744,15 +752,14 @@ function getNextElem(query, parserState, elems, isInGenerics) {
             const name = parserState.userQuery.slice(start, end).trim();
             if (name === "!") {
                 throw ["Type parameter ", "=", " key cannot be ", "!", " never type"];
-            }
-            if (name.includes("!")) {
+            } else if (name.includes("!")) {
                 throw ["Type parameter ", "=", " key cannot be ", "!", " macro"];
-            }
-            if (name.includes("::")) {
+            } else if (name.includes("::")) {
                 throw ["Type parameter ", "=", " key cannot contain ", "::", " path"];
-            }
-            if (name.includes(":")) {
+            } else if (name.includes(":")) {
                 throw ["Type parameter ", "=", " key cannot contain ", ":", " type"];
+            } else if (name.includes(".")) {
+                throw ["Type parameter ", "=", " key cannot contain ", ".", " type"];
             }
             parserState.isInBinding = { name, generics };
         } else {
@@ -831,13 +838,17 @@ function createQueryElement(query, parserState, name, generics, isInGenerics) {
         parserState.isInBinding = null;
         return makePrimitiveElement("never", { bindingName });
     }
-    const quadcolon = /::\s*::/.exec(path);
-    if (path.startsWith("::")) {
-        throw ["Paths cannot start with ", "::"];
-    } else if (quadcolon !== null) {
-        throw ["Unexpected ", quadcolon[0]];
+
+    const doubleSep = /(?:::|\.)\s*(?:::|\.)/.exec(path);
+    const leadingSep = /^(?:::|\.)/.exec(path);
+    if (leadingSep !== null) {
+        throw ["Paths cannot start with ", leadingSep[0]];
+    } else if (doubleSep !== null) {
+        throw ["Unexpected ", doubleSep[0]];
     }
-    const pathSegments = path.split(/(?:::\s*)|(?:\s+(?:::\s*)?)/).map(x => x.toLowerCase());
+    // We split for both `::` and `.`
+    const pathSegments = path.split(/(?:(?:::|\.)\s*)|(?:\s+(?:(?:::|\.)\s*)?)/)
+        .map(x => x.toLowerCase());
     // In case we only have something like `<p>`, there is no name.
     if (pathSegments.length === 0
         || (pathSegments.length === 1 && pathSegments[0] === "")) {
@@ -985,6 +996,12 @@ function getIdentEndPosition(parserState) {
                 // Skip current ":".
                 parserState.pos += 1;
             } else {
+                if (c === "." &&
+                    parserState.pos + 1 < parserState.length &&
+                    parserState.userQuery[parserState.pos + 1] === "."
+                ) {
+                    throw ["Unexpected ", ".."];
+                }
                 while (parserState.pos + 1 < parserState.length) {
                     const next_c = parserState.userQuery[parserState.pos + 1];
                     if (next_c !== " ") {
@@ -1077,7 +1094,7 @@ function consumeIdent(parserState) {
  * @return {boolean}
  */
 function isPathSeparator(c) {
-    return c === ":" || c === " ";
+    return c === ":" || c === " " || c === ".";
 }
 
 /**
@@ -1202,7 +1219,7 @@ const EMPTY_BINDINGS_MAP = new Map();
  * @param {string|null} typename
  * @returns {number}
  */
-function itemTypeFromName(typename) {
+function typeFilterFromName(typename) {
     if (typename === null) {
         return NO_TYPE_FILTER;
     }
@@ -1211,7 +1228,16 @@ function itemTypeFromName(typename) {
     if (index === undefined) {
         throw ["Unknown type filter ", typename];
     }
-    return index;
+    return 1 << index;
+}
+
+/**
+ * @param {number} typeFilter
+ * @param {number} type
+ * @returns {boolean}
+ */
+function typeFilterMatchesType(typeFilter, type) {
+    return (typeFilter & (1 << type)) !== 0;
 }
 
 class DocSearch {
@@ -1517,32 +1543,43 @@ class DocSearch {
         try {
             parseInput(query, parserState);
 
+            const needDotCheck = parserState.totalElems > 1 || query.hasReturnArrow;
+
             // Scan for invalid type filters, so that we can report the error
             // outside the search loop.
             /** @param {rustdoc.ParserQueryElement} elem */
-            const checkTypeFilter = elem => {
-                const ty = itemTypeFromName(elem.typeFilter);
-                if (ty === itemTypes.generic && elem.generics.length !== 0) {
+            const checkTypeFilterAndDot = elem => {
+                const typeFilter = typeFilterFromName(elem.typeFilter);
+                if (typeFilterMatchesType(typeFilter, itemTypes.generic) &&
+                    elem.generics.length !== 0
+                ) {
                     throw [
                         "Generic type parameter ",
                         elem.name,
                         " does not accept generic parameters",
                     ];
                 }
+                if (needDotCheck && elem.name.includes(".")) {
+                    if (parserState.totalElems > 1) {
+                        throw ["The ", ".", " can only be used in queries with one element"];
+                    } else {
+                        throw ["The ", ".", " cannot be used in returned position"];
+                    }
+                }
                 for (const generic of elem.generics) {
-                    checkTypeFilter(generic);
+                    checkTypeFilterAndDot(generic);
                 }
                 for (const constraints of elem.bindings.values()) {
                     for (const constraint of constraints) {
-                        checkTypeFilter(constraint);
+                        checkTypeFilterAndDot(constraint);
                     }
                 }
             };
             for (const elem of query.elems) {
-                checkTypeFilter(elem);
+                checkTypeFilterAndDot(elem);
             }
             for (const elem of query.returned) {
-                checkTypeFilter(elem);
+                checkTypeFilterAndDot(elem);
             }
         } catch (err) {
             query = newParsedQuery(userQuery);
@@ -1633,6 +1670,7 @@ class DocSearch {
          * parent,
          * trait_parent,
          * deprecated,
+         * unstable,
          * associated_item_disambiguator
          * @type {rustdoc.ArrayWithOptionals<[
          *     number,
@@ -1642,10 +1680,11 @@ class DocSearch {
          *     number,
          *     number,
          *     number,
+         *     number,
          * ], [string]>}
          */
         const raw = JSON.parse(encoded);
-        return {
+        const item = {
             krate: raw[0],
             ty: raw[1],
             modulePath: raw[2] === 0 ? null : raw[2] - 1,
@@ -1653,8 +1692,17 @@ class DocSearch {
             parent: raw[4] === 0 ? null : raw[4] - 1,
             traitParent: raw[5] === 0 ? null : raw[5] - 1,
             deprecated: raw[6] === 1 ? true : false,
-            associatedItemDisambiguator: raw.length === 7 ? null : raw[7],
+            unstable: raw[7] === 1 ? true : false,
+            associatedItemDisambiguatorOrExternCrateUrl: raw.length === 8 ? null : raw[8],
+            forceMacroHref: false,
         };
+        if (item.ty === itemTypes.decl_macro_attribute || item.ty === itemTypes.decl_macro_derive) {
+            // "proc attribute" is 23, "proc derive" is 24 whereas "decl macro attribute" is 28 and
+            // "decl macro derive" is 29, so 5 of difference to go from the latter to the former.
+            item.ty -= 5;
+            item.forceMacroHref = true;
+        }
+        return item;
     }
 
     /**
@@ -1946,6 +1994,7 @@ class DocSearch {
             path,
             functionData,
             deprecated: entry ? entry.deprecated : false,
+            unstable: entry ? entry.unstable : false,
             parent,
             traitParent,
         };
@@ -2151,7 +2200,7 @@ class DocSearch {
             let displayPath;
             let href;
             let traitPath = null;
-            const type = itemTypesName[item.ty];
+            const type = item.entry && item.entry.forceMacroHref ? "macro" : itemTypesName[item.ty];
             const name = item.name;
             let path = item.modulePath;
             let exactPath = item.exactModulePath;
@@ -2171,7 +2220,12 @@ class DocSearch {
                     "/" + type + "." + name + ".html";
             } else if (type === "externcrate") {
                 displayPath = "";
-                href = this.rootPath + name + "/index.html";
+                let base = this.rootPath + name;
+                if (item.entry && item.entry.associatedItemDisambiguatorOrExternCrateUrl) {
+                    base = item.entry.associatedItemDisambiguatorOrExternCrateUrl;
+                }
+
+                href = base + "/index.html";
             } else if (item.parent) {
                 const myparent = item.parent;
                 let anchor = type + "." + name;
@@ -2196,8 +2250,8 @@ class DocSearch {
                 } else {
                     displayPath = path + "::" + myparent.name + "::";
                 }
-                if (item.entry && item.entry.associatedItemDisambiguator !== null) {
-                    anchor = item.entry.associatedItemDisambiguator + "/" + anchor;
+                if (item.entry && item.entry.associatedItemDisambiguatorOrExternCrateUrl !== null) {
+                    anchor = item.entry.associatedItemDisambiguatorOrExternCrateUrl + "/" + anchor;
                 }
                 href = this.rootPath + path.replace(/::/g, "/") +
                     "/" + pageType +
@@ -2789,6 +2843,8 @@ class DocSearch {
                 result_list.sort((aaa, bbb) => {
                     const aai = aaa.item;
                     const bbi = bbb.item;
+                    const ap = aai.modulePath !== undefined ? aai.modulePath : "";
+                    const bp = bbi.modulePath !== undefined ? bbi.modulePath : "";
                     /** @type {number} */
                     let a;
                     /** @type {number} */
@@ -2819,14 +2875,25 @@ class DocSearch {
                         if (a !== b) {
                             return a - b;
                         }
-                    }
 
-                    // Sort by distance in the path part, if specified
-                    // (less changes required to match means higher rankings)
-                    a = Number(aaa.path_dist);
-                    b = Number(bbb.path_dist);
-                    if (a !== b) {
-                        return a - b;
+                        if (parsedQuery.elems[0] &&
+                            parsedQuery.elems[0].pathWithoutLast.length !== 0
+                        ) {
+                            // Sort by distance in the path part, if specified
+                            // (less changes required to match means higher rankings)
+                            a = Number(aaa.path_dist);
+                            b = Number(bbb.path_dist);
+                            if (a !== b) {
+                                return a - b;
+                            }
+
+                            // sort by path (longer goes later)
+                            a = ap.length + (aai.parent ? aai.parent.name.length + 2 : 0);
+                            b = bp.length + (bbi.parent ? bbi.parent.name.length + 2 : 0);
+                            if (a !== b) {
+                                return a - b;
+                            }
+                        }
                     }
 
                     // (later literal occurrence, if any, goes later)
@@ -2851,9 +2918,23 @@ class DocSearch {
                         return a - b;
                     }
 
+                    // sort re-exports lower
+                    a = Number(aai.ty === itemTypes.import);
+                    b = Number(bbi.ty === itemTypes.import);
+                    if (a !== b) {
+                        return a - b;
+                    }
+
                     // sort deprecated items later
                     a = Number(aai.deprecated);
                     b = Number(bbi.deprecated);
+                    if (a !== b) {
+                        return a - b;
+                    }
+
+                    // sort unstable items later
+                    a = Number(aai.unstable);
+                    b = Number(bbi.unstable);
                     if (a !== b) {
                         return a - b;
                     }
@@ -2873,8 +2954,8 @@ class DocSearch {
                     }
 
                     // sort by item name (lexicographically larger goes later)
-                    let aw = aai.normalizedName;
-                    let bw = bbi.normalizedName;
+                    const aw = aai.normalizedName;
+                    const bw = bbi.normalizedName;
                     if (aw !== bw) {
                         return (aw > bw ? +1 : -1);
                     }
@@ -2897,12 +2978,8 @@ class DocSearch {
                     }
 
                     // sort by path (lexicographically larger goes later)
-                    const ap = aai.modulePath;
-                    const bp = bbi.modulePath;
-                    aw = ap === undefined ? "" : ap;
-                    bw = bp === undefined ? "" : bp;
-                    if (aw !== bw) {
-                        return (aw > bw ? +1 : -1);
+                    if (ap !== bp) {
+                        return (ap > bp ? +1 : -1);
                     }
 
                     // que sera, sera
@@ -3542,7 +3619,7 @@ class DocSearch {
                 const queryElemPathLength = queryElem.pathWithoutLast.length;
                 if (queryElemPathLength > 0) {
                     const fnTypePath = fnType.path !== undefined && fnType.path !== null ?
-                        fnType.path.split("::") : [];
+                        fnType.path.split(/::|\./) : [];
                     // If the path provided in the query element is longer than this type,
                     // no need to check it since it won't match in any case.
                     if (queryElemPathLength > fnTypePath.length) {
@@ -3831,13 +3908,19 @@ class DocSearch {
                 let dist_total = 0;
                 for (let x = 0; x < clength; ++x) {
                     const [p, c] = [path[i + x], contains[x]];
+                    const indexOf = p.indexOf(c);
                     if (parsedQuery.literalSearch && p !== c) {
                         continue pathiter;
-                    } else if (Math.floor((p.length - c.length) / 3) <= maxPathEditDistance &&
-                        p.indexOf(c) !== -1
-                    ) {
+                    } else if (indexOf !== -1) {
                         // discount distance on substring match
-                        dist_total += Math.floor((p.length - c.length) / 3);
+                        // if component is surrounded by underscores or edges,
+                        // count the distance as zero
+                        if (
+                            (indexOf !== 0 && p[indexOf - 1] !== "_") ||
+                            (indexOf + c.length !== p.length && p[indexOf + c.length] !== "_")
+                        ) {
+                            dist_total += Math.floor((p.length - c.length) / 3);
+                        }
                     } else {
                         const dist = editDistance(p, c, maxPathEditDistance);
                         if (dist > maxPathEditDistance) {
@@ -3865,7 +3948,7 @@ class DocSearch {
                 return 0;
             }
 
-            const path = row.modulePath.split("::");
+            const path = row.modulePath.split(/::|\./);
 
             if (row.parent && row.parent.name) {
                 path.push(row.parent.name.toLowerCase());
@@ -3882,11 +3965,12 @@ class DocSearch {
          */
         function typePassesFilter(filter, type) {
             // No filter or Exact mach
-            if (filter <= NO_TYPE_FILTER || filter === type) return true;
+            if (filter === NO_TYPE_FILTER || typeFilterMatchesType(filter, type)) return true;
 
             // Match related items
             // @ts-expect-error
-            return filter === itemParents.get(type);
+            const parent = itemParents.get(type);
+            return parent !== undefined && typeFilterMatchesType(filter, parent);
         }
 
         const innerRunNameQuery =
@@ -3940,7 +4024,7 @@ class DocSearch {
                  * @param {Promise<rustdoc.PlainResultObject|null>[]} data
                  * @returns {AsyncGenerator<rustdoc.ResultObject, boolean>}
                  */
-                const flush = async function* (data) {
+                const flush = async function*(data) {
                     const satr = sortAndTransformResults(
                         await Promise.all(data),
                         null,
@@ -3982,7 +4066,11 @@ class DocSearch {
                     return;
                 }
                 const elem = parsedQuery.elems[0];
-                const typeFilter = itemTypeFromName(elem.typeFilter);
+                let typeFilter = typeFilterFromName(elem.typeFilter);
+                if (elem.name.includes(".")) {
+                    typeFilter |= (1 << itemTypes.method) | (1 << itemTypes.tymethod) |
+                        (1 << itemTypes.structfield);
+                }
                 /**
                  * @param {number} id
                  * @returns {Promise<rustdoc.PlainResultObject?>}
@@ -4215,7 +4303,8 @@ class DocSearch {
                     if (!elem) {
                         return empty_postings_list;
                     }
-                    const typeFilter = itemTypeFromName(elem.typeFilter);
+                    const typeFilter = typeFilterFromName(elem.typeFilter);
+                    const isGenericFilter = typeFilterMatchesType(typeFilter, itemTypes.generic);
                     const [searchResults, upla, uplb] = await Promise.all([
                         index.search(elem.normalizedPathLast),
                         unpackPostingsListAll(elem.generics, polarity),
@@ -4230,7 +4319,7 @@ class DocSearch {
                      * ]>[]}
                      * */
                     const typePromises = [];
-                    if (typeFilter !== itemTypes.generic && searchResults) {
+                    if (!isGenericFilter && searchResults) {
                         for (const id of searchResults.matches().entries()) {
                             typePromises.push(Promise.all([
                                 this.getName(id),
@@ -4250,18 +4339,18 @@ class DocSearch {
                             (elem.pathWithoutLast.length === 0 ||
                                 checkPath(
                                     elem.pathWithoutLast,
-                                    path.modulePath.split("::"),
+                                    path.modulePath.split(/::|\./),
                                 ) === 0),
                             );
                     if (types.length === 0) {
-                        const areGenericsAllowed = typeFilter === itemTypes.generic || (
-                            typeFilter === -1 &&
+                        const areGenericsAllowed = isGenericFilter || (
+                            typeFilter === NO_TYPE_FILTER &&
                             (parsedQuery.totalElems > 1 || parsedQuery.hasReturnArrow) &&
                             elem.pathWithoutLast.length === 0 &&
                             elem.generics.length === 0 &&
                             elem.bindings.size === 0
                         );
-                        if (typeFilter !== itemTypes.generic &&
+                        if (!isGenericFilter &&
                             (elem.name.length >= 3 || !areGenericsAllowed)
                         ) {
                             /** @type {string|null} */
@@ -4295,7 +4384,7 @@ class DocSearch {
                                         if (elem.pathWithoutLast.length !== 0) {
                                             const pathDist = checkPath(
                                                 elem.pathWithoutLast,
-                                                path.modulePath.split("::"),
+                                                path.modulePath.split(/::|\./),
                                             );
                                             // guaranteed to be higher than the path limit
                                             dist += pathDist === null ?
@@ -4347,7 +4436,7 @@ class DocSearch {
                                 queryElem: {
                                     name: elem.name,
                                     id: (-genericId) - 1,
-                                    typeFilter: itemTypes.generic,
+                                    typeFilter: 1 << itemTypes.generic,
                                     generics: [],
                                     bindings: EMPTY_BINDINGS_MAP,
                                     fullPath: elem.fullPath,
@@ -4717,11 +4806,16 @@ class DocSearch {
                 })(),
                 "query": parsedQuery,
             };
-        } else if (parsedQuery.error !== null) {
+        } else if (parsedQuery.error !== null || parsedQuery.foundElems === 0) {
+            // Symbol-only queries like `==` do not parse into type elements,
+            // but can still match exact item names or doc aliases.
+            const others = parsedQuery.userQuery.length === 0 ?
+                (async function*() {})() :
+                innerRunNameQuery(currentCrate);
             return {
                 "in_args": (async function*() {})(),
                 "returned": (async function*() {})(),
-                "others": innerRunNameQuery(currentCrate),
+                "others": others,
                 "query": parsedQuery,
             };
         } else {
@@ -4732,14 +4826,12 @@ class DocSearch {
             return {
                 "in_args": (async function*() {})(),
                 "returned": (async function*() {})(),
-                "others": parsedQuery.foundElems === 0 ?
-                    (async function*() {})() :
-                    innerRunTypeQuery(
-                        parsedQuery.elems,
-                        parsedQuery.returned,
-                        typeInfo,
-                        currentCrate,
-                    ),
+                "others": innerRunTypeQuery(
+                    parsedQuery.elems,
+                    parsedQuery.returned,
+                    typeInfo,
+                    currentCrate,
+                ),
                 "query": parsedQuery,
             };
         }
@@ -4780,6 +4872,8 @@ const longItemTypes = [
     "trait alias",
     "",
     "attribute",
+    "", // decl macro attribute, never used as is
+    "", // decl macro derive, never used as is
 ];
 // @ts-expect-error
 let currentResults;
@@ -4904,7 +4998,12 @@ async function addTab(results, query, display, finishedCallback, isTypeSearch) {
     let output = document.createElement("ul");
     output.className = "search-results " + extraClass;
 
+    const deprecatedCountElem = document.createElement("span");
+    deprecatedCountElem.className = DEPRECATED_COUNT_SELECTOR;
+    output.appendChild(deprecatedCountElem);
+
     let count = 0;
+    let deprecatedCount = 0;
 
     /** @type {Promise<string|null>[]} */
     const descList = [];
@@ -4922,6 +5021,10 @@ async function addTab(results, query, display, finishedCallback, isTypeSearch) {
         link.className = "result-" + type;
         if (obj.item.deprecated) {
             link.className += " deprecated";
+            deprecatedCount += 1;
+            const plural = deprecatedCount > 1 ? "s" : "";
+            deprecatedCountElem.innerText =
+                `${deprecatedCount} deprecated item${plural} hidden by setting`;
         }
         link.href = obj.href;
 
@@ -4938,6 +5041,16 @@ async function addTab(results, query, display, finishedCallback, isTypeSearch) {
             alias = ` <div class="alias">\
 <b>${obj.alias}</b><i class="grey">&nbsp;- see&nbsp;</i>\
 </div>`;
+        }
+        if (obj.item.deprecated) {
+            resultName.insertAdjacentHTML(
+                "beforeend",
+                "<span class=emoji title=\"this item is deprecated\">👎</span>");
+        }
+        if (obj.item.unstable) {
+            resultName.insertAdjacentHTML(
+                "beforeend",
+                "<span class=emoji title=\"this item is unstable\">🔬</span>");
         }
         resultName.insertAdjacentHTML(
             "beforeend",
@@ -5129,9 +5242,9 @@ function makeTab(tabNb, text, results, query, isTypeSearch, goToFirst) {
                 errorReport.className = "error";
                 errorReport.innerHTML = `Query parser error: "${error.join("")}".`;
                 search.insertBefore(errorReport, search.firstElementChild);
-            } else if (goToFirst ||
+            } else if (tabNb === 0 && (goToFirst ||
                 (count === 1 && getSettingValue("go-to-only-result") === "true")
-            ) {
+            )) {
                 // Needed to force re-execution of JS when coming back to a page. Let's take this
                 // scenario as example:
                 //
@@ -5245,7 +5358,7 @@ async function showResults(docSearch, results, goToFirst, filterCrates) {
     }
     const crateSearch = document.getElementById("crate-search");
     if (crateSearch) {
-        // #crate-search is an input element
+        // #crate-search is a `<select>` element.
         // @ts-expect-error
         crateSearch.addEventListener("input", updateCrate);
     }
@@ -5411,7 +5524,7 @@ function registerSearchEvents() {
             const active = document.activeElement;
             if (active) {
                 const previous = active.previousElementSibling;
-                if (previous) {
+                if (previous && previous.className !== DEPRECATED_COUNT_SELECTOR) {
                     // @ts-expect-error
                     previous.focus();
                 } else {

@@ -51,7 +51,7 @@ const LINKCHECK_EXCEPTIONS: &[(&str, &[&str])] = &[
     ("alloc/slice/trait.Concat.html", &["#method.concat"]),
     ("alloc/slice/index.html", &["#method.concat", "#method.join"]),
     ("alloc/vec/struct.Vec.html", &["#method.sort_by_key", "#method.sort_by_cached_key"]),
-    ("alloc/bstr/struct.ByteStr.html", &[
+    ("alloc/byte_str/struct.ByteStr.html", &[
         "#method.to_ascii_uppercase",
         "#method.to_ascii_lowercase",
         "core/slice::sort_by_key",
@@ -59,7 +59,7 @@ const LINKCHECK_EXCEPTIONS: &[(&str, &[&str])] = &[
         "#method.sort_by_cached_key",
         "#method.sort_by_key"
     ]),
-    ("alloc/bstr/struct.ByteString.html", &[
+    ("alloc/byte_str/struct.ByteString.html", &[
         "#method.to_ascii_uppercase",
         "#method.to_ascii_lowercase",
         "core/slice::sort_by_key",
@@ -67,17 +67,47 @@ const LINKCHECK_EXCEPTIONS: &[(&str, &[&str])] = &[
         "#method.sort_by_cached_key",
         "#method.sort_by_key"
     ]),
-    ("core/bstr/struct.ByteStr.html", &[
+    ("core/byte_str/struct.ByteStr.html", &[
         "#method.to_ascii_uppercase",
         "#method.to_ascii_lowercase",
-        "core/bstr/slice::sort_by_key",
-        "core\\bstr\\slice::sort_by_key",
+        "core/byte_str/slice::sort_by_key",
+        "core\\byte_str\\slice::sort_by_key",
         "#method.sort_by_cached_key"
     ]),
     ("core/primitive.str.html", &["#method.to_ascii_uppercase", "#method.to_ascii_lowercase"]),
     ("core/primitive.slice.html", &["#method.to_ascii_uppercase", "#method.to_ascii_lowercase",
                                     "core/slice::sort_by_key", "core\\slice::sort_by_key",
                                     "#method.sort_by_cached_key"]),
+    ("core/io/struct.IoSlice.html", &[
+        "#method.to_ascii_uppercase",
+        "#method.to_ascii_lowercase",
+        "core/io/slice::sort_by_key",
+        "core\\io\\slice::sort_by_key",
+        "#method.sort_by_cached_key"
+    ]),
+    ("core/io/struct.IoSliceMut.html", &[
+        "#method.to_ascii_uppercase",
+        "#method.to_ascii_lowercase",
+        "core/io/slice::sort_by_key",
+        "core\\io\\slice::sort_by_key",
+        "#method.sort_by_cached_key"
+    ]),
+    ("alloc/io/struct.IoSlice.html", &[
+        "#method.to_ascii_uppercase",
+        "#method.to_ascii_lowercase",
+        "alloc/io/slice::sort_by_key",
+        "alloc\\io\\slice::sort_by_key",
+        "#method.sort_by_key",
+        "#method.sort_by_cached_key"
+    ]),
+    ("alloc/io/struct.IoSliceMut.html", &[
+        "#method.to_ascii_uppercase",
+        "#method.to_ascii_lowercase",
+        "alloc/io/slice::sort_by_key",
+        "alloc\\io\\slice::sort_by_key",
+        "#method.sort_by_key",
+        "#method.sort_by_cached_key"
+    ]),
 ];
 
 #[rustfmt::skip]

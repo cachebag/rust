@@ -1,12 +1,15 @@
+#![attr = Feature([pin_ergonomics#0])]
+#![attr = LintCheck([LintCheck {lint_name_normalized: LintName { tool: None, name: "dead_code" },
+kind: Allow},
+LintCheck {lint_name_normalized: LintName { tool: None, name: "incomplete_features" },
+kind: Allow}])]
+extern crate std;
+#[attr = PreludeImport]
+use ::std::prelude::rust_2015::*;
 //@ pretty-compare-only
 //@ pretty-mode:hir
 //@ pp-exact:pin-ergonomics-hir.pp
 
-#![feature(pin_ergonomics)]
-#![allow(dead_code, incomplete_features)]
-extern crate std;
-#[prelude_import]
-use ::std::prelude::rust_2015::*;
 
 use std::pin::Pin;
 

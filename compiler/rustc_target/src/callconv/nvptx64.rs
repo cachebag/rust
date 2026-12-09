@@ -1,7 +1,8 @@
-use rustc_abi::{HasDataLayout, Reg, Size, TyAbiInterface};
+use arrayvec::ArrayVec;
+use rustc_abi::{CanonAbi, HasDataLayout, Reg, Size, TyAbiInterface};
 
 use super::CastTarget;
-use crate::callconv::{ArgAbi, FnAbi, Uniform};
+use crate::callconv::{ArgAbi, ComputeCallConv, Uniform};
 
 fn classify_ret<Ty>(ret: &mut ArgAbi<'_, Ty>) {
     if ret.layout.is_aggregate() && ret.layout.is_sized() {
@@ -41,10 +42,9 @@ fn classify_aggregate<Ty>(arg: &mut ArgAbi<'_, Ty>) {
     };
 
     if align_bytes == size.bytes() {
-        arg.cast_to(CastTarget::prefixed(
-            [Some(reg), None, None, None, None, None, None, None],
-            Uniform::new(Reg::i8(), Size::ZERO),
-        ));
+        let mut prefix = ArrayVec::new();
+        prefix.push(reg);
+        arg.cast_to(CastTarget::prefixed(prefix, Uniform::new(Reg::i8(), Size::ZERO)));
     } else {
         arg.cast_to(Uniform::new(reg, size));
     }
@@ -58,7 +58,7 @@ where
     match arg.mode {
         super::PassMode::Ignore | super::PassMode::Direct(_) => return,
         super::PassMode::Pair(_, _) => {}
-        super::PassMode::Cast { .. } => unreachable!(),
+        super::PassMode::Cast { .. } | super::PassMode::IndirectUnsized { .. } => unreachable!(),
         super::PassMode::Indirect { .. } => {}
     }
 
@@ -79,43 +79,59 @@ where
     };
     if arg.layout.size.bytes() / align_bytes == 1 {
         // Make sure we pass the struct as array at the LLVM IR level and not as a single integer.
-        arg.cast_to(CastTarget::prefixed(
-            [Some(unit), None, None, None, None, None, None, None],
-            Uniform::new(unit, Size::ZERO),
-        ));
+        let mut prefix = ArrayVec::new();
+        prefix.push(unit);
+        arg.cast_to(CastTarget::prefixed(prefix, Uniform::new(unit, Size::ZERO)));
     } else {
         arg.cast_to(Uniform::new(unit, arg.layout.size));
     }
 }
 
-pub(crate) fn compute_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct Nvptx64CallConv;
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for Nvptx64CallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
+    C: HasDataLayout,
 {
-    if !fn_abi.ret.is_ignore() {
-        classify_ret(&mut fn_abi.ret);
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self
     }
 
-    for arg in fn_abi.args.iter_mut() {
+    fn compute_ret_abi(&mut self, _cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        if !ret.is_ignore() {
+            classify_ret(ret);
+        }
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
         if arg.is_ignore() {
-            continue;
+            return;
         }
         classify_arg(cx, arg);
     }
 }
 
-pub(crate) fn compute_ptx_kernel_abi_info<'a, Ty, C>(cx: &C, fn_abi: &mut FnAbi<'a, Ty>)
+pub(crate) struct Nvptx64KernelCallConv;
+
+impl<'a, Ty, C> ComputeCallConv<'a, Ty, C> for Nvptx64KernelCallConv
 where
     Ty: TyAbiInterface<'a, C> + Copy,
     C: HasDataLayout,
 {
-    if !fn_abi.ret.layout.is_unit() && !fn_abi.ret.layout.is_never() {
-        panic!("Kernels should not return anything other than () or !");
+    fn new(_cx: &C, _conv: CanonAbi, _c_variadic: bool) -> Self {
+        Self
     }
 
-    for arg in fn_abi.args.iter_mut() {
+    fn compute_ret_abi(&mut self, _cx: &C, ret: &mut ArgAbi<'a, Ty>) {
+        if !ret.layout.is_unit() && !ret.layout.is_never() {
+            panic!("Kernels should not return anything other than () or !");
+        }
+    }
+
+    fn compute_arg_abi(&mut self, cx: &C, arg: &mut ArgAbi<'a, Ty>, _is_vararg: bool) {
         if arg.is_ignore() {
-            continue;
+            return;
         }
         classify_arg_kernel(cx, arg);
     }

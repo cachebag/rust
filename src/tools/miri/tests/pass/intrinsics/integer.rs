@@ -1,7 +1,5 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
-// SPDX-FileCopyrightText: The Rust Project Developers (see https://thanks.rust-lang.org)
-
-#![feature(core_intrinsics, funnel_shifts)]
+//@run-native
+#![feature(core_intrinsics)]
 use std::intrinsics::*;
 
 fn main() {

@@ -10,14 +10,16 @@
 //!   build target, which is is stored in the main `Config` structure.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use serde::de::Error;
 use serde::{Deserialize, Deserializer};
 
+use crate::core::backend::CodegenBackendKind;
+use crate::core::config::macros::define_config;
 use crate::core::config::{
-    CompilerBuiltins, LlvmLibunwind, Merge, ReplaceOpt, SplitDebuginfo, StringOrBool,
+    Allocator, CompilerBuiltins, CompressDebuginfo, LlvmLibunwind, SplitDebuginfo, StringOrBool,
 };
-use crate::{CodegenBackendKind, HashSet, PathBuf, define_config, exit};
 
 define_config! {
     /// TOML representation of how each build target is configured.
@@ -42,11 +44,13 @@ define_config! {
         musl_root: Option<String> = "musl-root",
         musl_libdir: Option<String> = "musl-libdir",
         wasi_root: Option<String> = "wasi-root",
+        qtee_libdir: Option<String> = "qtee-libdir",
         qemu_rootfs: Option<String> = "qemu-rootfs",
         no_std: Option<bool> = "no-std",
         codegen_backends: Option<Vec<String>> = "codegen-backends",
         runner: Option<String> = "runner",
         optimized_compiler_builtins: Option<CompilerBuiltins> = "optimized-compiler-builtins",
+        allocator: Option<Allocator> = "allocator",
         jemalloc: Option<bool> = "jemalloc",
     }
 }
@@ -68,6 +72,7 @@ pub struct Target {
     pub default_linker_linux_override: DefaultLinuxLinkerOverride,
     pub linker: Option<PathBuf>,
     pub split_debuginfo: Option<SplitDebuginfo>,
+    pub compress_debuginfo: Option<CompressDebuginfo>,
     pub sanitizers: Option<bool>,
     pub profiler: Option<StringOrBool>,
     pub rpath: Option<bool>,
@@ -76,12 +81,13 @@ pub struct Target {
     pub musl_root: Option<PathBuf>,
     pub musl_libdir: Option<PathBuf>,
     pub wasi_root: Option<PathBuf>,
+    pub qtee_libdir: Option<PathBuf>,
     pub qemu_rootfs: Option<PathBuf>,
     pub runner: Option<String>,
     pub no_std: bool,
     pub codegen_backends: Option<Vec<CodegenBackendKind>>,
     pub optimized_compiler_builtins: Option<CompilerBuiltins>,
-    pub jemalloc: Option<bool>,
+    pub allocator: Option<Allocator>,
 }
 
 impl Target {
@@ -127,8 +133,14 @@ impl<'de> Deserialize<'de> for DefaultLinuxLinkerOverride {
 /// Set of linker overrides for selected Linux targets.
 #[cfg(not(test))]
 pub fn default_linux_linker_overrides() -> HashMap<String, DefaultLinuxLinkerOverride> {
-    [("x86_64-unknown-linux-gnu".to_string(), DefaultLinuxLinkerOverride::SelfContainedLldCc)]
-        .into()
+    [
+        ("x86_64-unknown-linux-gnu".to_string(), DefaultLinuxLinkerOverride::SelfContainedLldCc),
+        (
+            "loongarch64-unknown-linux-gnu".to_string(),
+            DefaultLinuxLinkerOverride::SelfContainedLldCc,
+        ),
+    ]
+    .into()
 }
 
 #[cfg(test)]

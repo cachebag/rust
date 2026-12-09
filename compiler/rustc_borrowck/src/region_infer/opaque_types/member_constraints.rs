@@ -1,10 +1,10 @@
 use rustc_data_structures::fx::FxHashMap;
 use rustc_hir::def_id::DefId;
-use rustc_middle::bug;
 use rustc_middle::ty::{
-    self, GenericArgsRef, Region, RegionVid, Ty, TyCtxt, TypeSuperVisitable, TypeVisitable,
+    self, Flags, GenericArgs, Region, RegionVid, Ty, TyCtxt, TypeSuperVisitable, TypeVisitable,
     TypeVisitor,
 };
+use rustc_span::bug;
 use tracing::{debug, instrument};
 
 use super::DefiningUse;
@@ -49,7 +49,7 @@ pub(super) fn apply_member_constraints<'tcx>(
             rcx.scc_values.add_region(scc_a, scc_b);
         }
 
-        for defining_use in member_constraints.get(&scc_a).into_iter().flatten() {
+        for defining_use in member_constraints.get(&scc_a).into_flat_iter() {
             apply_member_constraint(rcx, scc_a, &defining_use.arg_regions);
         }
     }
@@ -147,7 +147,7 @@ impl<'tcx> CollectMemberConstraintsVisitor<'_, '_, 'tcx> {
     fn cx(&self) -> TyCtxt<'tcx> {
         self.rcx.infcx.tcx
     }
-    fn visit_closure_args(&mut self, def_id: DefId, args: GenericArgsRef<'tcx>) {
+    fn visit_closure_args(&mut self, def_id: DefId, args: GenericArgs<'tcx>) {
         let generics = self.cx().generics_of(def_id);
         for arg in args.iter().skip(generics.parent_count) {
             arg.visit_with(self);
@@ -157,7 +157,7 @@ impl<'tcx> CollectMemberConstraintsVisitor<'_, '_, 'tcx> {
 impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for CollectMemberConstraintsVisitor<'_, '_, 'tcx> {
     fn visit_region(&mut self, r: Region<'tcx>) {
         match r.kind() {
-            ty::ReBound(..) => return,
+            ty::ReBound(..) => {}
             ty::ReVar(vid) => {
                 let scc = self.rcx.constraint_sccs.scc(vid);
                 self.member_constraints.entry(scc).or_default().push(self.defining_use);
@@ -171,13 +171,13 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for CollectMemberConstraintsVisitor<'_, '_,
             return;
         }
 
-        match *ty.kind() {
+        match ty.kind() {
             ty::Closure(def_id, args)
             | ty::CoroutineClosure(def_id, args)
             | ty::Coroutine(def_id, args) => self.visit_closure_args(def_id, args),
 
-            ty::Alias(kind, ty::AliasTy { def_id, args, .. })
-                if let Some(variances) = self.cx().opt_alias_variances(kind, def_id) =>
+            ty::Alias(_, ty::AliasTy { kind, args, .. })
+                if let Some(variances) = self.cx().opt_alias_variances(kind) =>
             {
                 // Skip lifetime parameters that are not captured, since they do
                 // not need member constraints registered for them; we'll erase

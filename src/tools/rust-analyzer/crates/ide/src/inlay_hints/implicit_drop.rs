@@ -6,9 +6,10 @@
 //! }
 //! ```
 use hir::{
-    DefWithBody,
-    db::{DefDatabase as _, HirDatabase as _},
+    DefWithBody, DropGlue,
+    db::HirDatabase as _,
     mir::{MirSpan, TerminatorKind},
+    name,
 };
 use ide_db::{FileRange, famous_defs::FamousDefs};
 
@@ -18,7 +19,10 @@ use syntax::{
     match_ast,
 };
 
-use crate::{InlayHint, InlayHintLabel, InlayHintPosition, InlayHintsConfig, InlayKind};
+use crate::{
+    InlayHint, InlayHintLabel, InlayHintPosition, InlayHintsConfig, InlayKind,
+    inlay_hints::ImplicitDropHints,
+};
 
 pub(super) fn hints(
     acc: &mut Vec<InlayHint>,
@@ -27,7 +31,7 @@ pub(super) fn hints(
     display_target: hir::DisplayTarget,
     node: &ast::Fn,
 ) -> Option<()> {
-    if !config.implicit_drop_hints {
+    if let ImplicitDropHints::Never = config.implicit_drop_hints {
         return None;
     }
 
@@ -35,15 +39,15 @@ pub(super) fn hints(
     let def: DefWithBody = def.into();
 
     let def = def.try_into().ok()?;
-    let (hir, source_map) = sema.db.body_with_source_map(def);
+    let (hir, source_map) = hir::Body::with_source_map(sema.db, def);
 
-    let mir = sema.db.mir_body(def).ok()?;
+    let mir = sema.db.mir_body(def.into()).ok()?;
 
     let local_to_binding = mir.local_to_binding_map();
 
     for (_, bb) in mir.basic_blocks.iter() {
         let terminator = bb.terminator.as_ref()?;
-        if let TerminatorKind::Drop { place, .. } = terminator.kind {
+        if let TerminatorKind::Drop { place, .. } = &terminator.kind {
             if !place.projection.is_empty() {
                 continue; // Ignore complex cases for now
             }
@@ -53,6 +57,18 @@ pub(super) fn hints(
             let Some(&binding_idx) = local_to_binding.get(place.local) else {
                 continue; // Ignore temporary values
             };
+
+            if let ImplicitDropHints::WithDropGlue = config.implicit_drop_hints {
+                let local = hir::Local::from((def, binding_idx));
+                let ty = local.ty(sema.db);
+
+                // ignore values whose type does not have any drop glue
+                let glue = ty.drop_glue(sema.db);
+                if let DropGlue::None = glue {
+                    continue;
+                }
+            }
+
             let range = match terminator.span {
                 MirSpan::ExprId(e) => match source_map.expr_syntax(e) {
                     // don't show inlay hint for macro
@@ -95,7 +111,7 @@ pub(super) fn hints(
             };
             let binding = &hir[binding_idx];
             let name = binding.name.display_no_db(display_target.edition).to_smolstr();
-            if name.starts_with("<ra@") {
+            if name::is_generated(&name) {
                 continue; // Ignore desugared variables
             }
             let mut label = InlayHintLabel::simple(
@@ -145,11 +161,19 @@ fn nearest_token_after_node(
 mod tests {
     use crate::{
         InlayHintsConfig,
-        inlay_hints::tests::{DISABLED_CONFIG, check_with_config},
+        inlay_hints::{
+            ImplicitDropHints,
+            tests::{DISABLED_CONFIG, check_with_config},
+        },
     };
 
     const ONLY_DROP_CONFIG: InlayHintsConfig<'_> =
-        InlayHintsConfig { implicit_drop_hints: true, ..DISABLED_CONFIG };
+        InlayHintsConfig { implicit_drop_hints: ImplicitDropHints::Always, ..DISABLED_CONFIG };
+
+    const ONLY_DROP_GLUE_CONFIG: InlayHintsConfig<'_> = InlayHintsConfig {
+        implicit_drop_hints: ImplicitDropHints::WithDropGlue,
+        ..DISABLED_CONFIG
+    };
 
     #[test]
     fn basic() {
@@ -252,6 +276,26 @@ mod tests {
         my_macro!()
     }
 "#,
+        );
+    }
+
+    #[test]
+    fn display_hint_only_for_drop_glue() {
+        check_with_config(
+            ONLY_DROP_GLUE_CONFIG,
+            r#"
+//- minicore: drop
+        struct X;
+        struct Y;
+        impl Drop for Y {
+            fn drop(&mut self) {}
+        }
+        fn f() {
+            let x = X;
+            let y = Y;
+        }
+      //^ drop(y)
+        "#,
         );
     }
 }

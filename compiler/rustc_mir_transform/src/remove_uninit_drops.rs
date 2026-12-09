@@ -1,10 +1,12 @@
 use rustc_abi::FieldIdx;
 use rustc_index::bit_set::MixedBitSet;
 use rustc_middle::mir::{Body, TerminatorKind};
-use rustc_middle::ty::{self, GenericArgsRef, Ty, TyCtxt, VariantDef};
+use rustc_middle::ty::{self, GenericArgs, Ty, TyCtxt, VariantDef};
 use rustc_mir_dataflow::impls::MaybeInitializedPlaces;
 use rustc_mir_dataflow::move_paths::{LookupResult, MoveData, MovePathIndex};
 use rustc_mir_dataflow::{Analysis, MaybeReachable, move_path_children_matching};
+
+use crate::PassPolicy;
 
 /// Removes `Drop` terminators whose target is known to be uninitialized at
 /// that point.
@@ -28,7 +30,7 @@ impl<'tcx> crate::MirPass<'tcx> for RemoveUninitDrops {
 
         let mut to_remove = vec![];
         for (bb, block) in body.basic_blocks.iter_enumerated() {
-            let terminator = block.terminator();
+            let terminator = &block.terminator;
             let TerminatorKind::Drop { place, .. } = &terminator.kind else { continue };
 
             maybe_inits.seek_before_primary_effect(body.terminator_loc(bb));
@@ -55,17 +57,18 @@ impl<'tcx> crate::MirPass<'tcx> for RemoveUninitDrops {
         for bb in to_remove {
             let block = &mut body.basic_blocks_mut()[bb];
 
-            let TerminatorKind::Drop { target, .. } = &block.terminator().kind else {
+            let TerminatorKind::Drop { target, .. } = &block.terminator.kind else {
                 unreachable!()
             };
 
             // Replace block terminator with `Goto`.
-            block.terminator_mut().kind = TerminatorKind::Goto { target: *target };
+            block.terminator.kind = TerminatorKind::goto(*target);
         }
     }
 
-    fn is_required(&self) -> bool {
-        true
+    fn policy(&self, _ctx: &crate::PassCtx<'_>) -> PassPolicy {
+        // Const checking relies on uninitialized drops being removed before drop elaboration.
+        PassPolicy::Required
     }
 }
 
@@ -127,7 +130,9 @@ fn is_needs_drop_and_init<'tcx>(
                     .fields
                     .iter()
                     .enumerate()
-                    .map(|(f, field)| (FieldIdx::from_usize(f), field.ty(tcx, args), mpi))
+                    .map(|(f, field)| {
+                        (FieldIdx::from_usize(f), field.ty(tcx, args).skip_norm_wip(), mpi)
+                    })
                     .any(field_needs_drop_and_init)
             })
         }
@@ -145,11 +150,11 @@ fn is_needs_drop_and_init<'tcx>(
 fn variant_needs_drop<'tcx>(
     tcx: TyCtxt<'tcx>,
     typing_env: ty::TypingEnv<'tcx>,
-    args: GenericArgsRef<'tcx>,
+    args: GenericArgs<'tcx>,
     variant: &VariantDef,
 ) -> bool {
     variant.fields.iter().any(|field| {
-        let f_ty = field.ty(tcx, args);
+        let f_ty = field.ty(tcx, args).skip_norm_wip();
         f_ty.needs_drop(tcx, typing_env)
     })
 }

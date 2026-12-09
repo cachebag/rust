@@ -90,10 +90,7 @@ pub struct FooFloat3 {
 }
 
 pub mod tests {
-    use {
-        Foo, Foo1, Foo2, Foo3, Foo4, Foo5, FooFloat1, FooFloat2, FooFloat3, FooOversize1,
-        FooOversize2,
-    };
+    use super::*;
 
     // ENABLED: i64 @f1()
     // DISABLED: void @f1(ptr {{.*}}sret
@@ -190,14 +187,14 @@ pub mod tests {
         FooFloat1 { x: 1.0, y: 1.0 }
     }
 
-    // ENABLED: double @f15()
+    // ENABLED: x86_fp80 @f15()
     // DISABLED: void @f15(ptr {{.*}}sret
     #[no_mangle]
     pub extern "C" fn f15() -> FooFloat2 {
         FooFloat2 { x: 1.0 }
     }
 
-    // ENABLED: float @f16()
+    // ENABLED: x86_fp80 @f16()
     // DISABLED: void @f16(ptr {{.*}}sret
     #[no_mangle]
     pub extern "C" fn f16() -> FooFloat3 {

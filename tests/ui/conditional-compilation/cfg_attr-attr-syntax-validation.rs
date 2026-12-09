@@ -16,7 +16,7 @@ struct S5;
 #[cfg_attr(a::b)] //~ ERROR malformed `cfg_attr` attribute input
 struct S6;
 
-#[cfg_attr(a())] //~ ERROR invalid predicate `a`
+#[cfg_attr(a())] //~ ERROR malformed `cfg_attr` attribute input [E0539]
 struct S7;
 
 #[cfg_attr(a = 10)] //~ ERROR malformed `cfg_attr` attribute input
@@ -45,6 +45,9 @@ struct S12;
 //~^ WARN attribute cannot be used on
 //~| WARN previously accepted
 struct S13;
+
+#[cfg_attr(true, cfg_attr(true, 3))] //~ ERROR expected identifier, found `3`
+struct S14;
 
 #[cfg_attr(true, inline())] //~ ERROR malformed `inline` attribute input
 fn f1() {}

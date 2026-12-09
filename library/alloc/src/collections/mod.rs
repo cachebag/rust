@@ -11,6 +11,7 @@ pub mod binary_heap;
 mod btree;
 #[cfg(not(no_global_oom_handling))]
 pub mod linked_list;
+pub(crate) mod retain;
 #[cfg(not(no_global_oom_handling))]
 pub mod vec_deque;
 
@@ -19,6 +20,7 @@ pub mod vec_deque;
 pub mod btree_map {
     //! An ordered map based on a B-Tree.
     #[stable(feature = "rust1", since = "1.0.0")]
+    #[cfg(not(test))]
     pub use super::btree::map::*;
 }
 
@@ -128,7 +130,7 @@ pub enum TryReserveErrorKind {
 )]
 #[rustc_const_unstable(feature = "const_heap", issue = "79597")]
 #[cfg(not(test))]
-impl const Clone for TryReserveErrorKind {
+const impl Clone for TryReserveErrorKind {
     fn clone(&self) -> Self {
         match self {
             TryReserveErrorKind::CapacityOverflow => TryReserveErrorKind::CapacityOverflow,
@@ -149,7 +151,7 @@ pub use realalloc::collections::TryReserveErrorKind;
 )]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
 #[cfg(not(test))]
-impl const From<TryReserveErrorKind> for TryReserveError {
+const impl From<TryReserveErrorKind> for TryReserveError {
     #[inline]
     fn from(kind: TryReserveErrorKind) -> Self {
         Self { kind }
@@ -159,7 +161,7 @@ impl const From<TryReserveErrorKind> for TryReserveError {
 #[unstable(feature = "try_reserve_kind", issue = "48043")]
 #[rustc_const_unstable(feature = "const_convert", issue = "143773")]
 #[cfg(not(test))]
-impl const From<LayoutError> for TryReserveErrorKind {
+const impl From<LayoutError> for TryReserveErrorKind {
     /// Always evaluates to [`TryReserveErrorKind::CapacityOverflow`].
     #[inline]
     fn from(_: LayoutError) -> Self {

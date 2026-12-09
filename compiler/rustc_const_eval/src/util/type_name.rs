@@ -3,9 +3,9 @@ use std::fmt::Write;
 use rustc_data_structures::intern::Interned;
 use rustc_hir::def_id::{CrateNum, DefId};
 use rustc_hir::definitions::DisambiguatedDefPathData;
-use rustc_middle::bug;
 use rustc_middle::ty::print::{PrettyPrinter, PrintError, Printer};
-use rustc_middle::ty::{self, GenericArg, Ty, TyCtxt};
+use rustc_middle::ty::{self, FieldInfo, Ty, TyCtxt};
+use rustc_span::bug;
 
 struct TypeNamePrinter<'tcx> {
     tcx: TyCtxt<'tcx>,
@@ -25,7 +25,7 @@ impl<'tcx> Printer<'tcx> for TypeNamePrinter<'tcx> {
     }
 
     fn print_type(&mut self, ty: Ty<'tcx>) -> Result<(), PrintError> {
-        match *ty.kind() {
+        match ty.kind() {
             // Types without identity.
             ty::Bool
             | ty::Char
@@ -52,16 +52,28 @@ impl<'tcx> Printer<'tcx> for TypeNamePrinter<'tcx> {
 
             // Types with identity (print the module path).
             ty::Adt(ty::AdtDef(Interned(&ty::AdtDefData { did: def_id, .. }, _)), args)
-            | ty::FnDef(def_id, args)
-            | ty::Alias(ty::Projection | ty::Opaque, ty::AliasTy { def_id, args, .. })
+            | ty::Alias(
+                _,
+                ty::AliasTy {
+                    kind: ty::Projection { def_id } | ty::Opaque { def_id }, args, ..
+                },
+            )
             | ty::Closure(def_id, args)
             | ty::CoroutineClosure(def_id, args)
             | ty::Coroutine(def_id, args) => self.print_def_path(def_id, args),
-            ty::Foreign(def_id) => self.print_def_path(def_id, &[]),
+            ty::Foreign(def_id) => self.print_def_path(def_id, ty::GenericArgs::empty()),
 
-            ty::Alias(ty::Free, _) => bug!("type_name: unexpected free alias"),
-            ty::Alias(ty::Inherent, _) => bug!("type_name: unexpected inherent projection"),
+            ty::FnDef(def_id, args) => self.print_def_path(def_id, args.no_bound_vars().unwrap()),
+            ty::Alias(_, ty::AliasTy { kind: ty::Free { .. }, .. }) => {
+                bug!("type_name: unexpected free alias")
+            }
+            ty::Alias(_, ty::AliasTy { kind: ty::Inherent { .. }, .. }) => {
+                bug!("type_name: unexpected inherent projection")
+            }
             ty::CoroutineWitness(..) => bug!("type_name: unexpected `CoroutineWitness`"),
+
+            // FIXME(scrabsha)
+            ty::View(..) => unimplemented!(),
         }
     }
 
@@ -123,11 +135,11 @@ impl<'tcx> Printer<'tcx> for TypeNamePrinter<'tcx> {
     fn print_path_with_generic_args(
         &mut self,
         print_prefix: impl FnOnce(&mut Self) -> Result<(), PrintError>,
-        args: &[GenericArg<'tcx>],
+        args: ty::GenericArgs<'tcx>,
     ) -> Result<(), PrintError> {
         print_prefix(self)?;
         if !args.is_empty() {
-            self.generic_delimiters(|cx| cx.comma_sep(args.iter().copied()))
+            self.generic_delimiters(|cx| cx.comma_sep(args.iter()))
         } else {
             Ok(())
         }
@@ -136,12 +148,14 @@ impl<'tcx> Printer<'tcx> for TypeNamePrinter<'tcx> {
     fn print_coroutine_with_kind(
         &mut self,
         def_id: DefId,
-        parent_args: &'tcx [GenericArg<'tcx>],
+        parent_args: ty::GenericArgs<'tcx>,
         kind: Ty<'tcx>,
     ) -> Result<(), PrintError> {
         self.print_def_path(def_id, parent_args)?;
 
-        let ty::Coroutine(_, args) = self.tcx.type_of(def_id).instantiate_identity().kind() else {
+        let ty::Coroutine(_, args) =
+            self.tcx.type_of(def_id).instantiate_identity().skip_norm_wip().kind()
+        else {
             // Could be `ty::Error`.
             return Ok(());
         };
@@ -202,8 +216,40 @@ impl Write for TypeNamePrinter<'_> {
     }
 }
 
-pub fn type_name<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
+pub fn type_name_and_path<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
     let mut p = TypeNamePrinter { tcx, path: String::new() };
     p.print_type(ty).unwrap();
     p.path
+}
+
+pub fn type_name<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> String {
+    let mut s = String::new();
+
+    try {
+        match ty.kind() {
+            ty::Adt(def, args)
+                if let Some(FieldInfo { name, .. }) =
+                    def.field_representing_type_info(tcx, args) =>
+            {
+                write!(s, "{name}")?
+            }
+            ty::Adt(def, _) => write!(s, "{}", tcx.item_name(def.did()))?,
+            ty::Dynamic(data, _) => {
+                let trait_def_id = data
+                    .iter()
+                    .map(|b| b.skip_binder())
+                    .find_map(|pred| match pred {
+                        ty::ExistentialPredicate::Trait(tr) => Some(tr.def_id),
+                        ty::ExistentialPredicate::AutoTrait(def_id) => Some(def_id),
+                        _ => None,
+                    })
+                    .expect("There should be a principal trait");
+                write!(s, "{}", tcx.item_name(trait_def_id))?;
+            }
+            _ => (),
+        }
+    }
+    .unwrap();
+
+    s
 }

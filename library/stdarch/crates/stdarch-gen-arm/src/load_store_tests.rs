@@ -1,10 +1,10 @@
 use std::fs::File;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::LazyLock;
 
-use crate::format_code;
+use crate::expression::Expression;
 use crate::input::InputType;
 use crate::intrinsic::Intrinsic;
 use crate::typekinds::BaseType;
@@ -38,18 +38,17 @@ const LEN_U64: usize = VL_MAX_BYTES / core::mem::size_of::<u64>();
 pub fn generate_load_store_tests(
     load_intrinsics: Vec<Intrinsic>,
     store_intrinsics: Vec<Intrinsic>,
-    out_path: Option<&PathBuf>,
+    out_path: &Path,
 ) -> Result<(), String> {
-    let output = match out_path {
-        Some(out) => {
-            Box::new(File::create(out).map_err(|e| format!("couldn't create tests file: {e}"))?)
-                as Box<dyn Write>
-        }
-        None => Box::new(std::io::stdout()) as Box<dyn Write>,
-    };
-    let mut used_stores = vec![false; store_intrinsics.len()];
+    let mut output = BufWriter::new(
+        File::create(out_path).map_err(|e| format!("couldn't create tests file: {e}"))?,
+    );
+    // Quadword operations have their own scalar memory oracle, including
+    // store-only variants without a corresponding gather load.
+    let mut used_stores: Vec<_> = store_intrinsics.iter().map(is_quadword).collect();
     let tests: Vec<_> = load_intrinsics
         .iter()
+        .filter(|load| !is_quadword(load))
         .map(|load| {
             let store_candidate = load
                 .signature
@@ -75,6 +74,12 @@ pub fn generate_load_store_tests(
             )
         })
         .try_collect()?;
+    let quadword_tests: Vec<_> = load_intrinsics
+        .iter()
+        .chain(&store_intrinsics)
+        .filter(|intr| is_quadword(intr))
+        .map(generate_quadword_test)
+        .try_collect()?;
 
     assert!(
         used_stores.into_iter().all(|b| b),
@@ -89,10 +94,9 @@ pub fn generate_load_store_tests(
             .map_err(|e| format!("Manual tests are invalid: {e}"))?,
         _ => quote!(),
     };
-    format_code(
+    write!(
         output,
-        format!(
-            "// This code is automatically generated. DO NOT MODIFY.
+        "// This code is automatically generated. DO NOT MODIFY.
 //
 // Instead, modify `crates/stdarch-gen-arm/spec/sve` and run the following command to re-generate
 // this file:
@@ -101,10 +105,196 @@ pub fn generate_load_store_tests(
 // cargo run --bin=stdarch-gen-arm -- crates/stdarch-gen-arm/spec
 // ```
 {}",
-            quote! { #preamble #(#tests)* #manual_tests }
-        ),
+        quote! { #preamble #(#tests)* #(#quadword_tests)* #manual_tests }
     )
     .map_err(|e| format!("couldn't write tests: {e}"))
+}
+
+fn is_quadword(intr: &Intrinsic) -> bool {
+    let name = intr.signature.fn_name().to_string();
+    [
+        "svld1q_", "svld2q_", "svld3q_", "svld4q_", "svst1q_", "svst2q_", "svst3q_", "svst4q_",
+    ]
+    .iter()
+    .any(|prefix| name.starts_with(prefix))
+}
+
+/// Test 128-bit memory elements independently of their inverse operation.
+/// Structured operations interleave whole quadwords, and gathers/scatters use
+/// the low 64-bit address lane of each 128-bit segment.
+fn generate_quadword_test(intr: &Intrinsic) -> Result<TokenStream, String> {
+    let chars = LdIntrCharacteristics::new(intr)?;
+    if !chars.load_type.is_bfloat() {
+        return Err("quadword load/store tests currently support BF16".into());
+    }
+    let name = intr.signature.fn_name().to_string();
+    let function = format_ident!("{name}");
+    let test = format_ident!("test_{name}");
+    let store = name.starts_with("svst");
+    let gather = name.contains("gather") || name.contains("scatter");
+    let count = chars.tuple_len;
+    let signed_offsets = name.contains("_s64");
+    let mut features = intr.target_features.clone();
+    if !features.iter().any(|f| f == "bf16") {
+        features.push("bf16".into());
+    }
+    let features = features.iter().unique().join(",");
+    let has_offset = name.contains("index") || name.contains("offset");
+    let displacements = if gather && has_offset && !name.contains("base_") && !signed_offsets {
+        quote!([0isize, 1])
+    } else if chars.vnum || (gather && has_offset) {
+        quote!([-1isize, 0, 1])
+    } else {
+        quote!([0isize])
+    };
+    let shift = if chars.vnum {
+        quote!(displacement * len as isize)
+    } else {
+        quote!(displacement)
+    };
+    let anchor = if signed_offsets {
+        quote!(blocks * 16)
+    } else {
+        quote!(0usize)
+    };
+    let mut args = Vec::new();
+    let mut prepare_args = TokenStream::new();
+    for arg in &intr.signature.arguments {
+        let arg_name = arg.name.to_string();
+        args.push(match arg_name.as_str() {
+            "pg" => quote!(pg),
+            "base" => quote!(base),
+            "vnum" => quote!(displacement as i64),
+            "zn" => {
+                prepare_args.extend(quote! {
+                    let mut addresses = [0u64; #LEN_U64];
+                    for block in 0..blocks {
+                        addresses[2 * block] = storage.as_ptr().add(guard + (blocks - 1 - block) * 16) as u64;
+                        addresses[2 * block + 1] = storage.as_ptr().add(guard) as u64;
+                    }
+                    let addresses = svld1_u64(svptrue_b64(), addresses.as_ptr());
+                });
+                quote!(addresses)
+            }
+            "index" | "offset" if arg.kind.vector().is_some() => {
+                let scale = if arg_name == "offset" { 2isize } else { 1isize };
+                let (ty, load) = if signed_offsets {
+                    (quote!(i64), format_ident!("svld1_s64"))
+                } else {
+                    (quote!(u64), format_ident!("svld1_u64"))
+                };
+                prepare_args.extend(quote! {
+                    let mut offsets = [0 as #ty; #LEN_U64];
+                    for block in 0..blocks {
+                        offsets[2 * block] = ((((blocks - 1 - block) * 16) as isize + shift - (#anchor) as isize) as #ty).wrapping_mul(#scale as #ty);
+                    }
+                    let offsets = #load(svptrue_b64(), offsets.as_ptr());
+                });
+                quote!(offsets)
+            }
+            "index" => quote!(displacement as i64),
+            "offset" => quote!((displacement * 2) as i64),
+            "zt" | "data" => quote!(data),
+            _ => return Err(format!("unknown quadword memory argument {arg_name}")),
+        });
+    }
+    // The base-only gather/scatter has no displacement argument.
+    let shift = if gather && !name.contains("index") && !name.contains("offset") {
+        quote!(0isize)
+    } else {
+        shift
+    };
+    let memory_index = if gather {
+        quote!((guard + (blocks - 1 - block) * 16) as isize + shift + lane as isize)
+    } else {
+        quote!(guard as isize + shift + ((block * #count + component) * 8 + lane) as isize)
+    };
+    let body = if store {
+        let vectors: Vec<_> = (0..count)
+            .map(|component| {
+                quote! {
+                    svld1_bf16(svptrue_b16(), input.as_ptr().add(#component * len))
+                }
+            })
+            .collect();
+        let data = if count == 1 {
+            vectors[0].clone()
+        } else {
+            let create = format_ident!("svcreate{count}_bf16");
+            quote!(#create(#(#vectors),*))
+        };
+        quote! {
+            let input: Vec<_> = (0..#count * len)
+                .map(|i| bfloat16_t::from_bits((i + 1) as u16)).collect();
+            let data = #data;
+            let mut expected = storage.clone();
+            for block in 0..active {
+                for component in 0..#count {
+                    for lane in 0..8usize {
+                        expected[(#memory_index) as usize] = input[component * len + block * 8 + lane];
+                    }
+                }
+            }
+            #function(#(#args),*);
+            for (i, (actual, expected)) in storage.iter().zip(&expected).enumerate() {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "memory element {i}, active={active}, displacement={displacement}");
+            }
+        }
+    } else {
+        let checks: Vec<_> = (0..count).map(|component| {
+            let vector = if count == 1 {
+                quote!(loaded)
+            } else {
+                let get = format_ident!("svget{count}_bf16");
+                // Tuple indices are i32 const generics; memory indices remain usize.
+                let tuple_index = component as i32;
+                quote!(#get::<#tuple_index>(loaded))
+            };
+            quote! {
+                let component = #component;
+                let mut actual = [bfloat16_t::from_bits(0xffff); #LEN_U16];
+                svst1_bf16(svptrue_b16(), actual.as_mut_ptr(), #vector);
+                for block in 0..blocks {
+                    for lane in 0..8usize {
+                        let expected = if block < active { storage[(#memory_index) as usize].to_bits() } else { 0 };
+                        assert_eq!(actual[block * 8 + lane].to_bits(), expected, "block={block}, lane={lane}, active={active}, displacement={displacement}");
+                    }
+                }
+            }
+        }).collect();
+        quote! {
+            let loaded = #function(#(#args),*);
+            #(#checks)*
+        }
+    };
+    let initial = if store {
+        quote!(std::vec![bfloat16_t::from_bits(0xdead); (#count + 6) * len + 64])
+    } else {
+        quote!((0..(#count + 6) * len + 64).map(|i| bfloat16_t::from_bits((i as u16).wrapping_mul(37).wrapping_add(0x1200))).collect::<Vec<_>>())
+    };
+    let cfg_attrs =
+        intr.attr.iter().flatten().filter(
+            |attr| matches!(attr, Expression::FnCall(call) if call.is_expected_call("cfg")),
+        );
+    Ok(quote! {
+        #(#[#cfg_attrs])*
+        #[simd_test(enable = #features)]
+        unsafe fn #test() {
+            let len = svcnth() as usize;
+            let blocks = len / 8;
+            let guard = 2 * len + 16;
+            for displacement in #displacements {
+                let shift = #shift;
+                for active in 0..=blocks {
+                    let pg = svwhilelt_b8_u64(0, (active * 16) as u64);
+                    let mut storage = #initial;
+                    let base = storage.as_mut_ptr().add(guard + #anchor);
+                    #prepare_args
+                    #body
+                }
+            }
+        }
+    })
 }
 
 /// A test looks like this:
@@ -139,13 +329,6 @@ fn generate_single_test(
             println!("Skipping test for {fn_name}");
             return Ok(quote!());
         }
-    }
-
-    if fn_name.starts_with("svldff1") && fn_name.contains("gather") {
-        // TODO: We can remove this check when first-faulting gathers are fixed in CI's QEMU
-        // https://gitlab.com/qemu-project/qemu/-/issues/1612
-        println!("Skipping test for {fn_name}");
-        return Ok(quote!());
     }
 
     let fn_ident = format_ident!("{fn_name}");
@@ -310,12 +493,12 @@ fn generate_single_test(
         (None, quote!())
     };
 
-    let ptr = if chars.gather_bases_type.is_some() {
-        quote!()
+    let (ptr_arg, init_ptr) = if chars.gather_bases_type.is_some() {
+        (quote!(), quote!())
     } else if chars.is_prf {
-        quote!(, I64_DATA.as_ptr())
+        (quote!(,ptr), quote!(let ptr = I64_DATA.as_ptr();))
     } else {
-        quote!(, #data_array.as_ptr())
+        (quote!(,ptr), quote!(let ptr = #data_array.as_ptr();))
     };
 
     let tuple_len = &chars.tuple_len;
@@ -327,18 +510,17 @@ fn generate_single_test(
             .map(|i| get_expected_range(i, &chars))
             .collect()
     };
-    let asserts: Vec<_> =
-        if *tuple_len > 1 {
-            let svget = format_ident!("svget{tuple_len}_{acle_type}");
-            expecteds.iter().enumerate().map(|(i, expected)| {
-            quote! (#assert_fn(#svget::<{ #i as i32 }>(loaded), #expected);)
+    let asserts: Vec<_> = if *tuple_len > 1 {
+        let svget = format_ident!("svget{tuple_len}_{acle_type}");
+        expecteds.iter().enumerate().map(|(i, expected)| {
+            quote! (#assert_fn(#svget::<{ #i as i32 }>(loaded), #expected, defined);)
         }).collect()
-        } else {
-            expecteds
-                .iter()
-                .map(|expected| quote! (#assert_fn(loaded, #expected);))
-                .collect()
-        };
+    } else {
+        expecteds
+            .iter()
+            .map(|expected| quote! (#assert_fn(loaded, #expected, defined);))
+            .collect()
+    };
 
     let function = if chars.is_prf {
         if fn_name.contains("gather") && fn_name.contains("base") && !fn_name.starts_with("svprf_")
@@ -364,7 +546,11 @@ fn generate_single_test(
         quote!()
     };
 
-    let feats = load.target_features.join(",");
+    let mut features = load.target_features.clone();
+    if load_type.is_bfloat() {
+        features.push("bf16".into());
+    }
+    let feats = features.join(",");
 
     if let Some(store) = store {
         let data_init = if *tuple_len == 1 {
@@ -380,7 +566,13 @@ fn generate_single_test(
             .and_then(TypeKind::base_type)
             .unwrap();
 
-        let store_type = format_ident!("{}", store_type.rust_repr());
+        let zero = scalar_from_index(store_type, quote!(0));
+        let expected = scalar_from_index(store_type, quote!(i));
+        let check_stored = if store_type.is_bfloat() {
+            quote!(assert!(val.to_bits() == 0 || val.to_bits() == i as u16);)
+        } else {
+            quote!(assert!(val == #zero || val == #expected);)
+        };
         let storage_len = NUM_VECS * VL_MAX_BITS / chars.load_type.get_size()? as usize;
         let store_fn = format_ident!("{}", store.signature.fn_name().to_string());
         let load_type = format_ident!("{}", chars.load_type.rust_repr());
@@ -392,6 +584,7 @@ fn generate_single_test(
         } else {
             (quote!(), quote!())
         };
+
         let args = quote!(#pred_fn() #store_ptr #vnum_arg #bases_arg #offset_arg #index_arg #offsets_arg #indices_arg);
         let call = if chars.uses_ffr {
             // Doing a normal load first maximises the number of elements our ff/nf test loads
@@ -405,12 +598,14 @@ fn generate_single_test(
                 svsetffr();
                 let _ = #non_ffr_fn_name(#args);
                 let loaded = #function(#args);
+                let defined = svrdffr();
             }
         } else {
             // Note that the FFR must be set for all tests as the assert functions mask against it
             quote! {
                 svsetffr();
                 let loaded = #function(#args);
+                let defined = svrdffr();
             }
         };
 
@@ -419,7 +614,7 @@ fn generate_single_test(
             unsafe fn #test_name() {
                 #octaword_guard
                 #length_call
-                let mut storage = [0 as #store_type; #storage_len];
+                let mut storage = [#zero; #storage_len];
                 let data = #data_init;
                 #bases_load
                 #offsets_load
@@ -427,7 +622,7 @@ fn generate_single_test(
 
                 #store_fn(#pred_fn() #store_mut_ptr #vnum_arg #bases_arg #offset_arg #index_arg #offsets_arg #indices_arg, data);
                 for (i, &val) in storage.iter().enumerate() {
-                    assert!(val == 0 as #store_type || val == i as #store_type);
+                    #check_stored
                 }
 
                 #call
@@ -436,7 +631,7 @@ fn generate_single_test(
             }
         })
     } else {
-        let args = quote!(#pred_fn() #ptr #vnum_arg #bases_arg #offset_arg #index_arg #offsets_arg #indices_arg);
+        let args = quote!(#pred_fn() #ptr_arg #vnum_arg #bases_arg #offset_arg #index_arg #offsets_arg #indices_arg);
         let call = if chars.uses_ffr {
             // Doing a normal load first maximises the number of elements our ff/nf test loads
             let non_ffr_fn_name = format_ident!(
@@ -446,15 +641,19 @@ fn generate_single_test(
                     .replace("svldnf1", "svld1")
             );
             quote! {
+                #init_ptr
                 svsetffr();
                 let _ = #non_ffr_fn_name(#args);
                 let loaded = #function(#args);
+                let defined = svrdffr();
             }
         } else {
             // Note that the FFR must be set for all tests as the assert functions mask against it
             quote! {
+                #init_ptr
                 svsetffr();
                 let loaded = #function(#args);
+                let defined = svrdffr();
             }
         };
         Ok(quote! {
@@ -470,6 +669,17 @@ fn generate_single_test(
                 #(#asserts)*
             }
         })
+    }
+}
+
+// BF16 load/store data uses consecutive bit patterns, avoiding floating-point
+// arithmetic and casts for the non-primitive BF16 scalar type.
+fn scalar_from_index(ty: &BaseType, value: TokenStream) -> TokenStream {
+    if ty.is_bfloat() {
+        quote!(core::num::f16b::from_bits(#value as u16))
+    } else {
+        let ty = format_ident!("{}", ty.rust_repr());
+        quote!(#value as #ty)
     }
 }
 
@@ -492,17 +702,10 @@ fn get_expected_range(tuple_idx: usize, chars: &LdIntrCharacteristics) -> proc_m
 
     if chars.replicate_width == Some(128) {
         // svld1rq
-        let ty_rust = format_ident!(
-            "{}",
-            chars
-                .ret_type
-                .as_ref()
-                .unwrap()
-                .base_type()
-                .unwrap()
-                .rust_repr()
-        );
-        let args: Vec<_> = (0..(128 / size)).map(|i| quote!(#i as #ty_rust)).collect();
+        let ty = chars.ret_type.as_ref().unwrap().base_type().unwrap();
+        let args: Vec<_> = (0..(128 / size))
+            .map(|i| scalar_from_index(ty, quote!(#i)))
+            .collect();
         let dup = format_ident!(
             "svdupq_n_{}",
             chars.ret_type.as_ref().unwrap().acle_notation_repr()
@@ -510,20 +713,13 @@ fn get_expected_range(tuple_idx: usize, chars: &LdIntrCharacteristics) -> proc_m
         quote!(#dup(#(#args,)*))
     } else if chars.replicate_width == Some(256) {
         // svld1ro - we use two interleaved svdups to create a repeating 256-bit pattern
-        let ty_rust = format_ident!(
-            "{}",
-            chars
-                .ret_type
-                .as_ref()
-                .unwrap()
-                .base_type()
-                .unwrap()
-                .rust_repr()
-        );
+        let ty = chars.ret_type.as_ref().unwrap().base_type().unwrap();
         let ret_acle = chars.ret_type.as_ref().unwrap().acle_notation_repr();
-        let args: Vec<_> = (0..(128 / size)).map(|i| quote!(#i as #ty_rust)).collect();
+        let args: Vec<_> = (0..(128 / size))
+            .map(|i| scalar_from_index(ty, quote!(#i)))
+            .collect();
         let args2: Vec<_> = ((128 / size)..(256 / size))
-            .map(|i| quote!(#i as #ty_rust))
+            .map(|i| scalar_from_index(ty, quote!(#i)))
             .collect();
         let dup = format_ident!("svdupq_n_{ret_acle}");
         let interleave = format_ident!("svtrn1q_{ret_acle}");
@@ -531,6 +727,18 @@ fn get_expected_range(tuple_idx: usize, chars: &LdIntrCharacteristics) -> proc_m
     } else {
         let start = bases_adjust + tuple_idx;
         if chars
+            .ret_type
+            .as_ref()
+            .unwrap()
+            .base_type()
+            .unwrap()
+            .is_bfloat()
+        {
+            quote!(svreinterpret_bf16_u16(svindex_u16(
+                (#vnum_adjust #start).try_into().unwrap(),
+                #tuple_len.try_into().unwrap(),
+            )))
+        } else if chars
             .ret_type
             .as_ref()
             .unwrap()
@@ -644,11 +852,25 @@ static PREAMBLE: LazyLock<String> = LazyLock::new(|| {
         r#"#![allow(unused)]
 
 use super::*;
+use core::num::f16b as bfloat16_t;
 use std::boxed::Box;
 use std::convert::{{TryFrom, TryInto}};
 use std::sync::LazyLock;
 use std::vec::Vec;
 use stdarch_test::simd_test;
+
+static BFLOAT16_T_DATA: LazyLock<[bfloat16_t; {LEN_U16} * {NUM_VECS}]> = LazyLock::new(|| {{
+    (0..{LEN_U16} * {NUM_VECS})
+        .map(|i| bfloat16_t::from_bits(i as u16))
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("BF16 data incorrectly initialised")
+}});
+
+#[target_feature(enable = "sve,bf16")]
+fn assert_vector_matches_bfloat16_t(vector: svbfloat16_t, expected: svbfloat16_t, defined: svbool_t) {{
+    assert_vector_matches_u16(svreinterpret_u16_bf16(vector), svreinterpret_u16_bf16(expected), defined)
+}}
 
 static F32_DATA: LazyLock<[f32; {LEN_F32} * {NUM_VECS}]> = LazyLock::new(|| {{
     (0..{LEN_F32} * {NUM_VECS})
@@ -722,80 +944,70 @@ static U64_DATA: LazyLock<[u64; {LEN_U64} * {NUM_VECS}]> = LazyLock::new(|| {{
 }});
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_f32(vector: svfloat32_t, expected: svfloat32_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_f32(vector: svfloat32_t, expected: svfloat32_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b32(), defined));
     let cmp = svcmpne_f32(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_f64(vector: svfloat64_t, expected: svfloat64_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_f64(vector: svfloat64_t, expected: svfloat64_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b64(), defined));
     let cmp = svcmpne_f64(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_i8(vector: svint8_t, expected: svint8_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_i8(vector: svint8_t, expected: svint8_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b8(), defined));
     let cmp = svcmpne_s8(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_i16(vector: svint16_t, expected: svint16_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_i16(vector: svint16_t, expected: svint16_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b16(), defined));
     let cmp = svcmpne_s16(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_i32(vector: svint32_t, expected: svint32_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_i32(vector: svint32_t, expected: svint32_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b32(), defined));
     let cmp = svcmpne_s32(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_i64(vector: svint64_t, expected: svint64_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_i64(vector: svint64_t, expected: svint64_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b64(), defined));
     let cmp = svcmpne_s64(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_u8(vector: svuint8_t, expected: svuint8_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_u8(vector: svuint8_t, expected: svuint8_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b8(), defined));
     let cmp = svcmpne_u8(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_u16(vector: svuint16_t, expected: svuint16_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_u16(vector: svuint16_t, expected: svuint16_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b16(), defined));
     let cmp = svcmpne_u16(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_u32(vector: svuint32_t, expected: svuint32_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_u32(vector: svuint32_t, expected: svuint32_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b32(), defined));
     let cmp = svcmpne_u32(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
 }}
 
 #[target_feature(enable = "sve")]
-fn assert_vector_matches_u64(vector: svuint64_t, expected: svuint64_t) {{
-    let defined = svrdffr();
+fn assert_vector_matches_u64(vector: svuint64_t, expected: svuint64_t, defined: svbool_t) {{
     assert!(svptest_first(svptrue_b64(), defined));
     let cmp = svcmpne_u64(defined, vector, expected);
     assert!(!svptest_any(defined, cmp))
@@ -808,11 +1020,11 @@ const MANUAL_TESTS: &str = "#[simd_test(enable = \"sve\")]
 unsafe fn test_ffr() {
     svsetffr();
     let ffr = svrdffr();
-    assert_vector_matches_u8(svdup_n_u8_z(ffr, 1), svindex_u8(1, 0));
+    assert_vector_matches_u8(svdup_n_u8_z(ffr, 1), svindex_u8(1, 0), ffr);
     let pred = svdupq_n_b8(true, false, true, false, true, false, true, false,
                            true, false, true, false, true, false, true, false);
     svwrffr(pred);
     let ffr = svrdffr_z(svptrue_b8());
-    assert_vector_matches_u8(svdup_n_u8_z(ffr, 1), svdup_n_u8_z(pred, 1));
+    assert_vector_matches_u8(svdup_n_u8_z(ffr, 1), svdup_n_u8_z(pred, 1), ffr);
 }
 ";

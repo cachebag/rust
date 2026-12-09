@@ -8,33 +8,34 @@
 //! specific JSON shapes here -- there's little value in such tests, as we can't
 //! be sure without a real client anyway.
 
-#![allow(clippy::disallowed_types)]
 #![cfg_attr(feature = "in-rust-tree", feature(rustc_private))]
 
 #[cfg(feature = "in-rust-tree")]
 extern crate rustc_driver as _;
 
 mod cli;
+mod flycheck;
 mod ratoml;
 mod support;
 mod testdir;
 
-use std::{collections::HashMap, path::PathBuf, time::Instant};
+use std::{path::PathBuf, time::Instant};
 
+use ide_db::FxHashMap;
 use lsp_types::{
-    CodeActionContext, CodeActionParams, CompletionParams, DidOpenTextDocumentParams,
-    DocumentFormattingParams, DocumentRangeFormattingParams, FileRename, FormattingOptions,
-    GotoDefinitionParams, HoverParams, InlayHint, InlayHintLabel, InlayHintParams,
-    PartialResultParams, Position, Range, RenameFilesParams, TextDocumentItem,
-    TextDocumentPositionParams, WorkDoneProgressParams,
-    notification::DidOpenTextDocument,
-    request::{
-        CodeActionRequest, Completion, Formatting, GotoTypeDefinition, HoverRequest,
-        InlayHintRequest, InlayHintResolveRequest, RangeFormatting, WillRenameFiles,
-        WorkspaceSymbolRequest,
-    },
+    CodeActionContext, CodeActionParams, CodeActionRequest, CompletionParams, CompletionRequest,
+    DidChangeTextDocumentNotification, DidChangeTextDocumentParams,
+    DidOpenTextDocumentNotification, DidOpenTextDocumentParams, DocumentFormattingParams,
+    DocumentFormattingRequest, DocumentRangeFormattingParams, DocumentRangeFormattingRequest,
+    FileRename, FormattingOptions, HoverParams, HoverRequest, InlayHint, InlayHintParams,
+    InlayHintRequest, InlayHintResolveRequest, Label, LanguageKind, PartialResultParams, Position,
+    Range, RenameFilesParams, SemanticTokensDeltaParams, SemanticTokensDeltaRequest,
+    SemanticTokensParams, SemanticTokensRequest, TextDocumentContentChangeEvent,
+    TextDocumentContentChangeWholeDocument, TextDocumentItem, TextDocumentPositionParams,
+    TypeDefinitionParams, TypeDefinitionRequest, Uri, VersionedTextDocumentIdentifier,
+    WillRenameFilesRequest, WorkDoneProgressParams, WorkspaceSymbolRequest,
 };
-use rust_analyzer::lsp::ext::{OnEnter, Runnables, RunnablesParams};
+use rust_analyzer::lsp::ext::{OnEnterRequest, RunnablesParams, RunnablesRequest};
 use serde_json::json;
 use stdx::format_to_acc;
 
@@ -66,8 +67,8 @@ use std::collections::Spam;
     .server()
     .wait_until_workspace_is_loaded();
 
-    let res = server.send_request::<Completion>(CompletionParams {
-        text_document_position: TextDocumentPositionParams::new(
+    let res = server.send_request::<CompletionRequest>(CompletionParams {
+        text_document_position_params: TextDocumentPositionParams::new(
             server.doc_id("src/lib.rs"),
             Position::new(0, 23),
         ),
@@ -110,13 +111,13 @@ fn f() {
     let hint = hints.pop().unwrap();
     assert!(hint.data.is_some());
     assert!(
-        matches!(&hint.label, InlayHintLabel::LabelParts(parts) if parts[1].location.is_none())
+        matches!(&hint.label, Label::InlayHintLabelPartList(parts) if parts[1].location.is_none())
     );
     let res = server.send_request::<InlayHintResolveRequest>(hint);
     let hint = serde_json::from_value::<InlayHint>(res).unwrap();
     assert!(hint.data.is_none());
     assert!(
-        matches!(&hint.label, InlayHintLabel::LabelParts(parts) if parts[1].location.is_some())
+        matches!(&hint.label, Label::InlayHintLabelPartList(parts) if parts[1].location.is_some())
     );
 }
 
@@ -158,8 +159,8 @@ use dependency2::Spam;
     .server()
     .wait_until_workspace_is_loaded();
 
-    let res = server.send_request::<Completion>(CompletionParams {
-        text_document_position: TextDocumentPositionParams::new(
+    let res = server.send_request::<CompletionRequest>(CompletionParams {
+        text_document_position_params: TextDocumentPositionParams::new(
             server.doc_id("src/lib.rs"),
             Position::new(5, 18),
         ),
@@ -169,8 +170,8 @@ use dependency2::Spam;
     });
     assert!(res.to_string().contains("SpecialHashMap"), "{}", res.to_string());
 
-    let res = server.send_request::<Completion>(CompletionParams {
-        text_document_position: TextDocumentPositionParams::new(
+    let res = server.send_request::<CompletionRequest>(CompletionParams {
+        text_document_position_params: TextDocumentPositionParams::new(
             server.doc_id("src/lib.rs"),
             Position::new(6, 18),
         ),
@@ -197,8 +198,8 @@ use dependency2::Spam;
 
     std::thread::sleep(std::time::Duration::from_secs(3));
 
-    let res = server.send_request::<Completion>(CompletionParams {
-        text_document_position: TextDocumentPositionParams::new(
+    let res = server.send_request::<CompletionRequest>(CompletionParams {
+        text_document_position_params: TextDocumentPositionParams::new(
             server.doc_id("src/lib.rs"),
             Position::new(5, 18),
         ),
@@ -208,8 +209,8 @@ use dependency2::Spam;
     });
     assert!(!res.to_string().contains("SpecialHashMap"));
 
-    let res = server.send_request::<Completion>(CompletionParams {
-        text_document_position: TextDocumentPositionParams::new(
+    let res = server.send_request::<CompletionRequest>(CompletionParams {
+        text_document_position_params: TextDocumentPositionParams::new(
             server.doc_id("src/lib.rs"),
             Position::new(6, 18),
         ),
@@ -254,13 +255,13 @@ fn main() {}
     .server()
     .wait_until_workspace_is_loaded();
 
-    server.request::<Runnables>(
+    server.request::<RunnablesRequest>(
         RunnablesParams { text_document: server.doc_id("foo/tests/spam.rs"), position: None },
         json!([
           {
             "args": {
               "cargoArgs": ["test", "--package", "foo", "--test", "spam"],
-              "executableArgs": ["test_eggs", "--exact", "--nocapture"],
+              "executableArgs": ["test_eggs", "--exact", "--nocapture", "--include-ignored"],
               "overrideCargo": null,
               "cwd": server.path().join("foo"),
               "workspaceRoot": server.path().join("foo")
@@ -405,7 +406,7 @@ mod tests {
     .wait_until_workspace_is_loaded();
 
     for runnable in ["consumer", "dependency", "devdependency"] {
-        server.request::<Runnables>(
+        server.request::<RunnablesRequest>(
             RunnablesParams {
                 text_document: server.doc_id(&format!("{runnable}/src/lib.rs")),
                 position: None,
@@ -470,7 +471,7 @@ fn otherpkg() {}
     .server()
     .wait_until_workspace_is_loaded();
 
-    server.request::<Runnables>(
+    server.request::<RunnablesRequest>(
         RunnablesParams { text_document: server.doc_id("foo/mainpkg/src/main.rs"), position: None },
         json!([
             "{...}",
@@ -495,7 +496,7 @@ fn otherpkg() {}
         ]),
     );
 
-    server.request::<Runnables>(
+    server.request::<RunnablesRequest>(
         RunnablesParams { text_document: server.doc_id("foo/otherpkg/src/lib.rs"), position: None },
         json!([
             "{...}",
@@ -545,7 +546,7 @@ pub use std::collections::HashMap;
     )
     .wait_until_workspace_is_loaded();
 
-    server.request::<Formatting>(
+    server.request::<DocumentFormattingRequest>(
         DocumentFormattingParams {
             text_document: server.doc_id("src/lib.rs"),
             options: FormattingOptions {
@@ -554,7 +555,6 @@ pub use std::collections::HashMap;
                 insert_final_newline: None,
                 trim_final_newlines: None,
                 trim_trailing_whitespace: None,
-                properties: HashMap::new(),
             },
             work_done_progress_params: WorkDoneProgressParams::default(),
         },
@@ -598,13 +598,12 @@ pub use std::collections::HashMap;
     )
     .wait_until_workspace_is_loaded();
 
-    server.request::<Formatting>(
+    server.request::<DocumentFormattingRequest>(
         DocumentFormattingParams {
             text_document: server.doc_id("src/lib.rs"),
             options: FormattingOptions {
                 tab_size: 4,
                 insert_spaces: false,
-                properties: HashMap::new(),
                 insert_final_newline: None,
                 trim_final_newlines: None,
                 trim_trailing_whitespace: None,
@@ -649,7 +648,7 @@ fn main() {}
     )
     .wait_until_workspace_is_loaded();
 
-    server.request::<Formatting>(
+    server.request::<DocumentFormattingRequest>(
         DocumentFormattingParams {
             text_document: server.doc_id("src/lib.rs"),
             options: FormattingOptions {
@@ -658,7 +657,6 @@ fn main() {}
                 insert_final_newline: None,
                 trim_final_newlines: None,
                 trim_trailing_whitespace: None,
-                properties: HashMap::new(),
             },
             work_done_progress_params: WorkDoneProgressParams::default(),
         },
@@ -669,6 +667,17 @@ fn main() {}
 #[test]
 fn test_format_document_range() {
     if skip_slow_tests() {
+        return;
+    }
+
+    // This test requires a nightly toolchain, so skip if it's not available.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let has_nightly_rustfmt = toolchain::command("rustfmt", cwd, &FxHashMap::default())
+        .args(["+nightly", "--version"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !has_nightly_rustfmt {
+        tracing::warn!("skipping test_format_document_range: nightly rustfmt not available");
         return;
     }
 
@@ -694,7 +703,7 @@ fn main() {
     .server()
     .wait_until_workspace_is_loaded();
 
-    server.request::<RangeFormatting>(
+    server.request::<DocumentRangeFormattingRequest>(
         DocumentRangeFormattingParams {
             range: Range {
                 end: Position { line: 1, character: 0 },
@@ -707,7 +716,6 @@ fn main() {
                 insert_final_newline: None,
                 trim_final_newlines: None,
                 trim_trailing_whitespace: None,
-                properties: HashMap::new(),
             },
             work_done_progress_params: WorkDoneProgressParams::default(),
         },
@@ -915,17 +923,17 @@ fn main() {{}}
     .wait_until_workspace_is_loaded();
 
     for i in 0..10 {
-        server.notification::<DidOpenTextDocument>(DidOpenTextDocumentParams {
+        server.notification::<DidOpenTextDocumentNotification>(DidOpenTextDocumentParams {
             text_document: TextDocumentItem {
                 uri: server.doc_id(&format!("src/m{i}.rs")).uri,
-                language_id: "rust".to_owned(),
+                language_id: LanguageKind::Rust,
                 version: 0,
                 text: "/// Docs\nfn foo() {}".to_owned(),
             },
         });
     }
     let start = Instant::now();
-    server.request::<OnEnter>(
+    server.request::<OnEnterRequest>(
         TextDocumentPositionParams {
             text_document: server.doc_id("src/m0.rs"),
             position: Position { line: 0, character: 5 },
@@ -963,7 +971,7 @@ version = \"0.0.0\"
     .server()
     .wait_until_workspace_is_loaded();
 
-    server.request::<OnEnter>(
+    server.request::<OnEnterRequest>(
         TextDocumentPositionParams {
             text_document: server.doc_id("src/main.rs"),
             position: Position { line: 0, character: 8 },
@@ -976,6 +984,70 @@ version = \"0.0.0\"
             "start": { "line": 0, "character": 8 }
             }
         }]),
+    );
+}
+
+#[test]
+fn semantic_tokens_delta_after_edit() {
+    if skip_slow_tests() {
+        return;
+    }
+
+    let server = Project::with_fixture(
+        r#"
+//- /Cargo.toml
+[package]
+name = "foo"
+version = "0.0.0"
+
+//- /src/lib.rs
+fn foo() {}
+"#,
+    )
+    .server()
+    .wait_until_workspace_is_loaded();
+
+    let doc = server.doc_id("src/lib.rs");
+    server.notification::<DidOpenTextDocumentNotification>(DidOpenTextDocumentParams {
+        text_document: TextDocumentItem {
+            uri: doc.uri.clone(),
+            language_id: LanguageKind::Rust,
+            version: 0,
+            text: "fn foo() {}\n".to_owned(),
+        },
+    });
+
+    let full = server.send_request::<SemanticTokensRequest>(SemanticTokensParams {
+        text_document: doc.clone(),
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    });
+    let previous_result_id = full["resultId"].as_str().unwrap().to_owned();
+
+    server.notification::<DidChangeTextDocumentNotification>(DidChangeTextDocumentParams {
+        text_document: VersionedTextDocumentIdentifier {
+            text_document_identifier: doc.clone(),
+            version: 1,
+        },
+        content_changes: vec![
+            TextDocumentContentChangeEvent::TextDocumentContentChangeWholeDocument(
+                TextDocumentContentChangeWholeDocument {
+                    text: "fn foo() {}\nfn bar() {}\n".to_owned(),
+                },
+            ),
+        ],
+    });
+    server.wait_for_semantic_tokens_refresh();
+
+    let res = server.send_request::<SemanticTokensDeltaRequest>(SemanticTokensDeltaParams {
+        text_document: doc,
+        previous_result_id,
+        work_done_progress_params: WorkDoneProgressParams::default(),
+        partial_result_params: PartialResultParams::default(),
+    });
+    assert!(
+        res.get("edits").is_some() && res.get("data").is_none(),
+        "expected a delta response, got {res}"
     );
 }
 
@@ -1076,8 +1148,8 @@ fn main() {
     });
     assert!(res.to_string().contains("&str"));
 
-    server.request::<GotoTypeDefinition>(
-        GotoDefinitionParams {
+    server.request::<TypeDefinitionRequest>(
+        TypeDefinitionParams {
             text_document_position_params: TextDocumentPositionParams::new(
                 server.doc_id("src/main.rs"),
                 Position::new(28, 9),
@@ -1102,8 +1174,8 @@ fn main() {
         }]),
     );
 
-    server.request::<GotoTypeDefinition>(
-        GotoDefinitionParams {
+    server.request::<TypeDefinitionRequest>(
+        TypeDefinitionParams {
             text_document_position_params: TextDocumentPositionParams::new(
                 server.doc_id("src/main.rs"),
                 Position::new(29, 9),
@@ -1249,6 +1321,7 @@ pub fn foo(_input: TokenStream) -> TokenStream {
         ```
 
         ```rust
+        impl Bar for Foo
         fn bar()
         ```"#]]
     .assert_eq(value);
@@ -1295,12 +1368,12 @@ use crate::old_folder::nested::foo as bar;
     let server =
         Project::with_fixture(code).tmp_dir(tmp_dir).server().wait_until_workspace_is_loaded();
 
-    //rename same level file
-    server.request::<WillRenameFiles>(
+    // rename same level file
+    server.request::<WillRenameFilesRequest>(
         RenameFilesParams {
             files: vec![FileRename {
-                old_uri: base_path.join("src/old_file.rs").to_str().unwrap().to_owned(),
-                new_uri: base_path.join("src/new_file.rs").to_str().unwrap().to_owned(),
+                old_uri: Uri::parse(base_path.join("src/old_file.rs").to_str().unwrap()).unwrap(),
+                new_uri: Uri::parse(base_path.join("src/new_file.rs").to_str().unwrap()).unwrap(),
             }],
         },
         json!({
@@ -1330,34 +1403,36 @@ use crate::old_folder::nested::foo as bar;
         }),
     );
 
-    //rename file from mod.rs to foo.rs
-    server.request::<WillRenameFiles>(
+    // rename file from mod.rs to foo.rs
+    server.request::<WillRenameFilesRequest>(
         RenameFilesParams {
             files: vec![FileRename {
-                old_uri: base_path.join("src/from_mod/mod.rs").to_str().unwrap().to_owned(),
-                new_uri: base_path.join("src/from_mod/foo.rs").to_str().unwrap().to_owned(),
+                old_uri: Uri::parse(base_path.join("src/from_mod/mod.rs").to_str().unwrap())
+                    .unwrap(),
+                new_uri: Uri::parse(base_path.join("src/from_mod/foo.rs").to_str().unwrap())
+                    .unwrap(),
             }],
         },
         json!(null),
     );
 
-    //rename file from foo.rs to mod.rs
-    server.request::<WillRenameFiles>(
+    // rename file from foo.rs to mod.rs
+    server.request::<WillRenameFilesRequest>(
         RenameFilesParams {
             files: vec![FileRename {
-                old_uri: base_path.join("src/to_mod/foo.rs").to_str().unwrap().to_owned(),
-                new_uri: base_path.join("src/to_mod/mod.rs").to_str().unwrap().to_owned(),
+                old_uri: Uri::parse(base_path.join("src/to_mod/foo.rs").to_str().unwrap()).unwrap(),
+                new_uri: Uri::parse(base_path.join("src/to_mod/mod.rs").to_str().unwrap()).unwrap(),
             }],
         },
         json!(null),
     );
 
-    //rename same level file
-    server.request::<WillRenameFiles>(
+    // rename same level file
+    server.request::<WillRenameFilesRequest>(
         RenameFilesParams {
             files: vec![FileRename {
-                old_uri: base_path.join("src/old_folder").to_str().unwrap().to_owned(),
-                new_uri: base_path.join("src/new_folder").to_str().unwrap().to_owned(),
+                old_uri: Uri::parse(base_path.join("src/old_folder").to_str().unwrap()).unwrap(),
+                new_uri: Uri::parse(base_path.join("src/new_folder").to_str().unwrap()).unwrap(),
             }],
         },
         json!({
@@ -1447,7 +1522,27 @@ foo = { path = "../foo" }
     .server()
     .wait_until_workspace_is_loaded();
 
-    server.request::<WorkspaceSymbolRequest>(Default::default(), json!([]));
+    server.request::<WorkspaceSymbolRequest>(
+        Default::default(),
+        json!([
+        {
+          "name": "bar",
+          "kind": 4,
+          "location": {
+            "uri": "file:///[..]bar/src/lib.rs",
+            "range": {
+              "start": {
+                "line": 0,
+                "character": 0
+              },
+              "end": {
+                "line": 0,
+                "character": 0
+              }
+            }
+          }
+        }]),
+    );
 
     let server = Project::with_fixture(
         r#"
@@ -1486,7 +1581,66 @@ version = "0.0.0"
     .server()
     .wait_until_workspace_is_loaded();
 
-    server.request::<WorkspaceSymbolRequest>(Default::default(), json!([]));
+    server.request::<WorkspaceSymbolRequest>(
+        Default::default(),
+        json!([
+        {
+          "name": "baz",
+          "kind": 4,
+          "location": {
+            "uri": "file:///[..]baz/src/lib.rs",
+            "range": {
+              "start": {
+                "line": 0,
+                "character": 0
+              },
+              "end": {
+                "line": 0,
+                "character": 0
+              }
+            }
+          }
+        }]),
+    );
+}
+
+#[test]
+fn test_evaluate_predicate() {
+    if skip_slow_tests() {
+        return;
+    }
+
+    let server = Project::with_fixture(
+        r#"
+//- /Cargo.toml
+[package]
+name = "foo"
+version = "0.0.0"
+
+//- /src/lib.rs
+trait Trait {}
+struct S;
+impl Trait for S {}
+
+fn test<T: Trait>() {
+    let _ = 0;$0
+}
+"#,
+    )
+    .server()
+    .wait_until_workspace_is_loaded();
+
+    let res = server.send_request::<rust_analyzer::lsp::ext::EvaluatePredicateRequest>(
+        rust_analyzer::lsp::ext::EvaluatePredicateParams {
+            text: "T: Trait".to_owned(),
+            text_document: server.doc_id("src/lib.rs"),
+            position: Position::new(5, 14),
+        },
+    );
+
+    let res: rust_analyzer::lsp::ext::EvaluatePredicateResult =
+        serde_json::from_value(res).unwrap();
+    assert_eq!(res.status, rust_analyzer::lsp::ext::PredicateEvaluationStatus::Holds);
 }
 
 #[test]
@@ -1515,7 +1669,7 @@ fn test() {
     .server()
     .wait_until_workspace_is_loaded();
 
-    let res = server.send_request::<rust_analyzer::lsp::ext::GetFailedObligations>(
+    let res = server.send_request::<rust_analyzer::lsp::ext::GetFailedObligationsRequest>(
         rust_analyzer::lsp::ext::GetFailedObligationsParams {
             text_document: server.doc_id("src/lib.rs"),
             position: Position::new(4, 19),
@@ -1524,6 +1678,60 @@ fn test() {
 
     let res: serde_json::Value = serde_json::from_str(res.as_str().unwrap()).unwrap();
     let arr = res.as_array().unwrap();
-    assert_eq!(arr.len(), 2);
+    assert_eq!(arr.len(), 1);
     expect![[r#"{"goal":"Goal { param_env: ParamEnv { clauses: [] }, predicate: Binder { value: TraitPredicate(usize: Trait, polarity:Positive), bound_vars: [] } }","result":"Err(NoSolution)","depth":0,"candidates":[]}"#]].assert_eq(&arr[0].to_string());
+}
+
+#[test]
+fn test_push_semantic_diagnostics() {
+    if skip_slow_tests() {
+        return;
+    }
+
+    let code = r#"
+fn main() {
+    let _: i32 = true;
+}
+"#;
+    let server = Project::with_fixture(&format!(
+        r#"
+//- /Cargo.toml
+[package]
+name = "foo"
+version = "0.0.0"
+
+//- /src/main.rs
+{code}"#
+    ))
+    .with_config(serde_json::json!({
+        "cargo": {
+            "buildScripts": {
+                "enable": true,
+            },
+        },
+        "procMacro": {
+            "enable": true,
+        },
+    }))
+    .server()
+    .wait_until_workspace_is_loaded();
+
+    server.notification::<DidOpenTextDocumentNotification>(DidOpenTextDocumentParams {
+        text_document: TextDocumentItem {
+            uri: server.doc_id("src/main.rs").uri,
+            language_id: LanguageKind::Rust,
+            version: 0,
+            text: code.to_owned(),
+        },
+    });
+
+    let diagnostics = server.wait_for_diagnostics();
+    assert!(
+        diagnostics.diagnostics.iter().any(|d| matches!(
+            &d.message,
+            lsp_types::Message::String(s) if s.contains("expected i32, found bool")
+        )),
+        "expected type mismatch diagnostic, got: {:?}",
+        diagnostics.diagnostics,
+    );
 }

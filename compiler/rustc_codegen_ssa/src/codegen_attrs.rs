@@ -1,27 +1,23 @@
-use std::str::FromStr;
-
 use rustc_abi::{Align, ExternAbi};
-use rustc_ast::expand::autodiff_attrs::{AutoDiffAttrs, DiffActivity, DiffMode};
-use rustc_ast::{LitKind, MetaItem, MetaItemInner};
-use rustc_hir::attrs::{
-    AttributeKind, EiiImplResolution, InlineAttr, Linkage, RtsanSetting, UsedBy,
+use rustc_attr_ir::{
+    Attribute, AttributeKind, EiiImplResolution, InlineAttr, Linkage, OptimizeAttr, RtsanSetting,
+    UsedBy, find_attr,
 };
+use rustc_hir as hir;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE, LocalDefId};
-use rustc_hir::{self as hir, Attribute, LangItem, find_attr, lang_items};
+use rustc_lint_defs::builtin::{INLINE_NO_SANITIZE, RTSAN_NONBLOCKING_ASYNC};
+use rustc_macros::Diagnostic;
 use rustc_middle::middle::codegen_fn_attrs::{
     CodegenFnAttrFlags, CodegenFnAttrs, PatchableFunctionEntry, SanitizerFnAttrs,
 };
-use rustc_middle::mir::mono::Visibility;
+use rustc_middle::mono::Visibility;
 use rustc_middle::query::Providers;
-use rustc_middle::span_bug;
 use rustc_middle::ty::{self as ty, TyCtxt};
-use rustc_session::lint;
-use rustc_session::parse::feature_err;
-use rustc_span::{Span, sym};
+use rustc_span::{Span, bug};
 use rustc_target::spec::Os;
 
-use crate::errors;
+use crate::diagnostics;
 use crate::target_features::{
     check_target_feature_trait_unsafe, check_tied_features, from_target_feature_attr,
 };
@@ -57,7 +53,7 @@ struct InterestingAttributeDiagnosticSpans {
     no_mangle: Option<Span>,
 }
 
-/// Process the builtin attrs ([`hir::Attribute`]) on the item.
+/// Process the builtin attrs ([`rustc_attr_ir::Attribute`]) on the item.
 /// Many of them directly translate to codegen attrs.
 fn process_builtin_attrs(
     tcx: TyCtxt<'_>,
@@ -66,21 +62,26 @@ fn process_builtin_attrs(
     codegen_fn_attrs: &mut CodegenFnAttrs,
 ) -> InterestingAttributeDiagnosticSpans {
     let mut interesting_spans = InterestingAttributeDiagnosticSpans::default();
-    let rust_target_features = tcx.rust_target_features(LOCAL_CRATE);
+    let rust_target_features = tcx.all_rust_target_features(LOCAL_CRATE);
 
     let parsed_attrs = attrs
         .iter()
-        .filter_map(|attr| if let hir::Attribute::Parsed(attr) = attr { Some(attr) } else { None });
+        .filter_map(|attr| if let Attribute::Parsed(attr) = attr { Some(attr) } else { None });
     for attr in parsed_attrs {
         match attr {
-            AttributeKind::Cold(_) => codegen_fn_attrs.flags |= CodegenFnAttrFlags::COLD,
+            AttributeKind::Cold => codegen_fn_attrs.flags |= CodegenFnAttrFlags::COLD,
             AttributeKind::ExportName { name, .. } => codegen_fn_attrs.symbol_name = Some(*name),
             AttributeKind::Inline(inline, span) => {
-                codegen_fn_attrs.inline = *inline;
-                interesting_spans.inline = Some(*span);
+                // On an `async fn` (or similar), inlining hints are meant for the code the user
+                // wrote, which lives in the body coroutine. The constructor is trivial and left to
+                // the usual heuristics.
+                if !constructs_desugared_body_coroutine(tcx, did) {
+                    codegen_fn_attrs.inline = *inline;
+                    interesting_spans.inline = Some(*span);
+                }
             }
             AttributeKind::Naked(_) => codegen_fn_attrs.flags |= CodegenFnAttrFlags::NAKED,
-            AttributeKind::Align { align, .. } => codegen_fn_attrs.alignment = Some(*align),
+            AttributeKind::RustcAlign { align, .. } => codegen_fn_attrs.alignment = Some(*align),
             AttributeKind::LinkName { name, .. } => {
                 // FIXME Remove check for foreign functions once #[link_name] on non-foreign
                 // functions is a hard error
@@ -92,11 +93,22 @@ fn process_builtin_attrs(
                 codegen_fn_attrs.link_ordinal = Some(*ordinal);
                 interesting_spans.link_ordinal = Some(*span);
             }
-            AttributeKind::LinkSection { name, .. } => codegen_fn_attrs.link_section = Some(*name),
+            AttributeKind::LinkSection { name } => codegen_fn_attrs.link_section = Some(*name),
             AttributeKind::NoMangle(attr_span) => {
                 interesting_spans.no_mangle = Some(*attr_span);
-                if tcx.opt_item_name(did.to_def_id()).is_some() {
-                    codegen_fn_attrs.flags |= CodegenFnAttrFlags::NO_MANGLE;
+                if let Some(name) = tcx.opt_item_name(did.to_def_id()) {
+                    // Don't override #[export_name].
+
+                    // Also don't override #[link_name]. All places where #[link_name] is allowed
+                    // shouldn't allow #[no_mangle], so #[link_name] shouldn't be a concern here,
+                    // however currently #[no_mangle] is currently merely a warning on foreign
+                    // items rather than a hard error, so we still need to take #[no_mangle] +
+                    // #[link_name] into account.
+                    // FIXME remove this comment once #[no_mangle] on foreign items is a hard error.
+
+                    if codegen_fn_attrs.symbol_name.is_none() {
+                        codegen_fn_attrs.symbol_name = Some(name);
+                    }
                 } else {
                     tcx.dcx()
                         .span_delayed_bug(*attr_span, "no_mangle should be on a named function");
@@ -154,23 +166,12 @@ fn process_builtin_attrs(
                     && let Some(fn_sig) = try_fn_sig(tcx, did, *attr_span)
                     && fn_sig.skip_binder().abi() != ExternAbi::Rust
                 {
-                    tcx.dcx().emit_err(errors::RequiresRustAbi { span: *attr_span });
-                }
-                if is_closure
-                    && !tcx.features().closure_track_caller()
-                    && !attr_span.allows_unstable(sym::closure_track_caller)
-                {
-                    feature_err(
-                        &tcx.sess,
-                        sym::closure_track_caller,
-                        *attr_span,
-                        "`#[track_caller]` on closures is currently unstable",
-                    )
-                    .emit();
+                    // This error is already reported in `rustc_ast_passes/src/ast_validation.rs`.
+                    tcx.dcx().delayed_bug("`#[track_caller]` requires the Rust ABI");
                 }
                 codegen_fn_attrs.flags |= CodegenFnAttrFlags::TRACK_CALLER
             }
-            AttributeKind::Used { used_by, .. } => match used_by {
+            AttributeKind::Used { used_by } => match used_by {
                 UsedBy::Compiler => codegen_fn_attrs.flags |= CodegenFnAttrFlags::USED_COMPILER,
                 UsedBy::Linker => codegen_fn_attrs.flags |= CodegenFnAttrFlags::USED_LINKER,
                 UsedBy::Default => {
@@ -187,9 +188,9 @@ fn process_builtin_attrs(
                     codegen_fn_attrs.flags |= used_form;
                 }
             },
-            AttributeKind::FfiConst(_) => codegen_fn_attrs.flags |= CodegenFnAttrFlags::FFI_CONST,
+            AttributeKind::FfiConst => codegen_fn_attrs.flags |= CodegenFnAttrFlags::FFI_CONST,
             AttributeKind::FfiPure(_) => codegen_fn_attrs.flags |= CodegenFnAttrFlags::FFI_PURE,
-            AttributeKind::StdInternalSymbol(_) => {
+            AttributeKind::RustcStdInternalSymbol => {
                 codegen_fn_attrs.flags |= CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL
             }
             AttributeKind::Linkage(linkage, span) => {
@@ -199,16 +200,10 @@ fn process_builtin_attrs(
                     codegen_fn_attrs.import_linkage = linkage;
 
                     if tcx.is_mutable_static(did.into()) {
-                        let mut diag = tcx.dcx().struct_span_err(
+                        tcx.dcx().span_delayed_bug(
                             *span,
-                            "extern mutable statics are not allowed with `#[linkage]`",
+                            "`extern { #[linkage] static mut ...` is checked during attribute parsing",
                         );
-                        diag.note(
-                            "marking the extern static mutable would allow changing which \
-                            symbol the static references rather than make the target of the \
-                            symbol mutable",
-                        );
-                        diag.emit();
                     }
                 } else {
                     codegen_fn_attrs.linkage = linkage;
@@ -217,57 +212,68 @@ fn process_builtin_attrs(
             AttributeKind::Sanitize { span, .. } => {
                 interesting_spans.sanitize = Some(*span);
             }
-            AttributeKind::ObjcClass { classname, .. } => {
+            AttributeKind::RustcObjcClass { classname } => {
                 codegen_fn_attrs.objc_class = Some(*classname);
             }
-            AttributeKind::ObjcSelector { methname, .. } => {
+            AttributeKind::RustcObjcSelector { methname } => {
                 codegen_fn_attrs.objc_selector = Some(*methname);
             }
-            AttributeKind::EiiForeignItem => {
+            AttributeKind::RustcEiiForeignItem => {
                 codegen_fn_attrs.flags |= CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM;
             }
-            AttributeKind::EiiImpls(impls) => {
-                for i in impls {
-                    let foreign_item = match i.resolution {
-                        EiiImplResolution::Macro(def_id) => {
-                            let Some(extern_item) = find_attr!(
-                                tcx.get_all_attrs(def_id),
-                                AttributeKind::EiiDeclaration(target) => target.foreign_item
-                            ) else {
-                                tcx.dcx().span_delayed_bug(
-                                    i.span,
-                                    "resolved to something that's not an EII",
-                                );
-                                continue;
-                            };
-                            extern_item
-                        }
-                        EiiImplResolution::Known(decl) => decl.foreign_item,
-                        EiiImplResolution::Error(_eg) => continue,
-                    };
+            AttributeKind::EiiImpl(i) => {
+                let foreign_item = match i.resolution {
+                    EiiImplResolution::Macro(def_id) => {
+                        let Some(extern_item) = find_attr!(tcx, def_id, EiiDeclaration(target) => target.foreign_item
+                        ) else {
+                            tcx.dcx().span_delayed_bug(
+                                i.span,
+                                "resolved to something that's not an EII",
+                            );
+                            continue;
+                        };
+                        extern_item
+                    }
+                    EiiImplResolution::Known(def_id) => def_id,
+                    EiiImplResolution::Error(_eg) => continue,
+                };
 
-                    // this is to prevent a bug where a single crate defines both the default and explicit implementation
-                    // for an EII. In that case, both of them may be part of the same final object file. I'm not 100% sure
-                    // what happens, either rustc deduplicates the symbol or llvm, or it's random/order-dependent.
-                    // However, the fact that the default one of has weak linkage isn't considered and you sometimes get that
-                    // the default implementation is used while an explicit implementation is given.
-                    if
-                    // if this is a default impl
-                    i.is_default
+                // this is to prevent a bug where a single crate defines both the default and explicit implementation
+                // for an EII. In that case, both of them may be part of the same final object file. I'm not 100% sure
+                // what happens, either rustc deduplicates the symbol or llvm, or it's random/order-dependent.
+                // However, the fact that the default one of has weak linkage isn't considered and you sometimes get that
+                // the default implementation is used while an explicit implementation is given.
+                if
+                // if this is a default impl
+                i.is_default
                         // iterate over all implementations *in the current crate*
                         // (this is ok since we generate codegen fn attrs in the local crate)
                         // if any of them is *not default* then don't emit the alias.
-                        && tcx.externally_implementable_items(LOCAL_CRATE).get(&foreign_item).expect("at least one").1.iter().any(|(_, imp)| !imp.is_default)
-                    {
-                        continue;
-                    }
+                        && {
+                            let (_, impls) = tcx.externally_implementable_items(LOCAL_CRATE).get(&foreign_item).unwrap_or_else(|| bug!("EII impl should have an entry"));
+                            impls.iter().any(|(_, imp)| !imp.is_default)
+                        }
+                {
+                    continue;
+                }
 
-                    codegen_fn_attrs.foreign_item_symbol_aliases.push((
-                        foreign_item,
-                        if i.is_default { Linkage::LinkOnceAny } else { Linkage::External },
-                        Visibility::Default,
-                    ));
-                    codegen_fn_attrs.flags |= CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM;
+                codegen_fn_attrs.foreign_item_symbol_aliases.push((
+                    foreign_item,
+                    if i.is_default { Linkage::WeakAny } else { Linkage::External },
+                    Visibility::Default,
+                ));
+                codegen_fn_attrs.flags |= CodegenFnAttrFlags::EXTERNALLY_IMPLEMENTABLE_ITEM;
+
+                // If the declaration is `#[track_caller]`, derive it onto the implementation
+                // too. The shim that forwards to this impl (see `add_function_aliases`) takes
+                // its ABI from the impl's `fn_abi`, so every impl must agree on whether the
+                // caller-location argument is present, otherwise it would be silently dropped.
+                if tcx
+                    .codegen_fn_attrs(foreign_item)
+                    .flags
+                    .contains(CodegenFnAttrFlags::TRACK_CALLER)
+                {
+                    codegen_fn_attrs.flags |= CodegenFnAttrFlags::TRACK_CALLER;
                 }
             }
             AttributeKind::ThreadLocal => {
@@ -294,15 +300,65 @@ fn process_builtin_attrs(
             AttributeKind::RustcOffloadKernel => {
                 codegen_fn_attrs.flags |= CodegenFnAttrFlags::OFFLOAD_KERNEL
             }
-            AttributeKind::PatchableFunctionEntry { prefix, entry } => {
+            AttributeKind::PatchableFunctionEntry { prefix, entry, section } => {
                 codegen_fn_attrs.patchable_function_entry =
-                    Some(PatchableFunctionEntry::from_prefix_and_entry(*prefix, *entry));
+                    Some(PatchableFunctionEntry::from_prefix_entry_and_section(
+                        *prefix, *entry, *section,
+                    ));
+            }
+            AttributeKind::InstrumentFn(instrument_fn) => {
+                codegen_fn_attrs.instrument_fn = Some(*instrument_fn);
             }
             _ => {}
         }
     }
 
+    // The body coroutine can't carry attributes of its own, so it takes the ones describing the
+    // code the user wrote from the `async fn` (or similar) it was desugared from. This makes e.g.
+    // `#[inline(never)] async fn` affect `Future::poll`. See #129347.
+    if is_desugared_body_coroutine(tcx, did) {
+        let parent = tcx.local_parent(did);
+        // `#[rustc_force_inline]` is already rejected on the parent. Propagating it would only
+        // cause `CheckForceInline` to report the same attribute again for the coroutine.
+        if let Some((inline, span)) = find_attr!(
+            tcx,
+            parent,
+            Inline(inline, span) if !matches!(inline, InlineAttr::Force { .. }) => (*inline, *span)
+        ) {
+            codegen_fn_attrs.inline = inline;
+            interesting_spans.inline = Some(span);
+        }
+        // Unlike inlining hints, `#[cold]` stays on the constructor as well: calling it is just as
+        // unlikely, and its call sites are only recognized as cold through that.
+        if find_attr!(tcx, parent, Cold) {
+            codegen_fn_attrs.flags |= CodegenFnAttrFlags::COLD;
+        }
+    }
+
     interesting_spans
+}
+
+/// Whether `did` is the coroutine holding the body of an `async fn`, `gen fn`, `async gen fn`, or
+/// `async` closure, as opposed to one written as an `async {}` block.
+fn is_desugared_body_coroutine(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    matches!(
+        tcx.coroutine_kind(did),
+        Some(hir::CoroutineKind::Desugared(
+            _,
+            hir::CoroutineSource::Fn | hir::CoroutineSource::Closure
+        ))
+    )
+}
+
+/// Whether `did` is an `async fn`, `gen fn`, `async gen fn`, or `async` closure, i.e. its body
+/// does nothing but construct a [desugared body coroutine](is_desugared_body_coroutine).
+fn constructs_desugared_body_coroutine(tcx: TyCtxt<'_>, did: LocalDefId) -> bool {
+    tcx.hir_maybe_body_owned_by(did).is_some_and(|body| {
+        matches!(
+            body.value.kind,
+            hir::ExprKind::Closure(closure) if is_desugared_body_coroutine(tcx, closure.def_id)
+        )
+    })
 }
 
 /// Applies overrides for codegen fn attrs. These often have a specific reason why they're necessary.
@@ -341,7 +397,17 @@ fn apply_overrides(tcx: TyCtxt<'_>, did: LocalDefId, codegen_fn_attrs: &mut Code
     // its parent function, which effectively inherits the features anyway. Boxing this closure
     // would result in this closure being compiled without the inherited target features, but this
     // is probably a poor usage of `#[inline(always)]` and easily avoided by not using the attribute.
-    if tcx.is_closure_like(did.to_def_id()) && codegen_fn_attrs.inline != InlineAttr::Always {
+    //
+    // That reasoning doesn't hold for the body coroutine of an `async fn` or `gen fn`: it is never
+    // inlined into the function constructing it, yet its body was checked as part of that function.
+    // It always inherits, so it is compiled with the same features as the function itself.
+    if tcx.is_closure_like(did.to_def_id())
+        && (codegen_fn_attrs.inline != InlineAttr::Always
+            || matches!(
+                tcx.coroutine_kind(did),
+                Some(hir::CoroutineKind::Desugared(_, hir::CoroutineSource::Fn))
+            ))
+    {
         let owner_id = tcx.parent(did.to_def_id());
         if tcx.def_kind(owner_id).has_codegen_attrs() {
             codegen_fn_attrs
@@ -350,10 +416,20 @@ fn apply_overrides(tcx: TyCtxt<'_>, did: LocalDefId, codegen_fn_attrs: &mut Code
         }
     }
 
+    // Closures inherit `#[optimize]` annotations.
+    if tcx.is_closure_like(did.to_def_id()) {
+        let owner_id = tcx.parent(did.to_def_id());
+        if tcx.def_kind(owner_id).has_codegen_attrs() {
+            let owner_attrs = tcx.codegen_fn_attrs(owner_id);
+            if codegen_fn_attrs.optimize == OptimizeAttr::Default {
+                codegen_fn_attrs.optimize = owner_attrs.optimize;
+            }
+        }
+    }
+
     // When `no_builtins` is applied at the crate level, we should add the
     // `no-builtins` attribute to each function to ensure it takes effect in LTO.
-    let crate_attrs = tcx.hir_attrs(rustc_hir::CRATE_HIR_ID);
-    let no_builtins = find_attr!(crate_attrs, AttributeKind::NoBuiltins);
+    let no_builtins = find_attr!(tcx, crate, NoBuiltins);
     if no_builtins {
         codegen_fn_attrs.flags |= CodegenFnAttrFlags::NO_BUILTINS;
     }
@@ -364,6 +440,8 @@ fn apply_overrides(tcx: TyCtxt<'_>, did: LocalDefId, codegen_fn_attrs: &mut Code
     }
 
     // Foreign items by default use no mangling for their symbol name.
+    // Usually, `symbol_name` is controlled by `#[link_name]`/`#[export_name]`. Here we additionally
+    // set `symbol_name` on most foreign items so that their their symbol name does not get mangled.
     if tcx.is_foreign_item(did) {
         codegen_fn_attrs.flags |= CodegenFnAttrFlags::FOREIGN_ITEM;
 
@@ -379,19 +457,35 @@ fn apply_overrides(tcx: TyCtxt<'_>, did: LocalDefId, codegen_fn_attrs: &mut Code
             //   Implementing an EII does the appropriate name resolution to make sure the implementations
             //   get the same symbol name as the *mangled* foreign item they refer to so that's all good.
         } else if codegen_fn_attrs.symbol_name.is_some() {
-            // * This can be overridden with the `#[link_name]` attribute
+            // * If the name is already set by `#[link_name]`, we don't overwrite it.
+        } else if codegen_fn_attrs.link_ordinal.is_some() {
+            // * `#[link_ordinal]` and `#[link_name]` are incompatible with each other, so
+            //   disable the implicit `#[link_name]` for foreign items below to avoid an
+            //   error.
         } else {
+            // This effectively adds an implicit `#[link_name = "<item name>"]`.
             // NOTE: there's one more exception that we cannot apply here. On wasm,
             // some items cannot be `no_mangle`.
             // However, we don't have enough information here to determine that.
             // As such, no_mangle foreign items on wasm that have the same defid as some
             // import will *still* be mangled despite this.
             //
-            // if none of the exceptions apply; apply no_mangle
-            codegen_fn_attrs.flags |= CodegenFnAttrFlags::NO_MANGLE;
+            // if none of the exceptions apply; do not mangle the symbol name
+            codegen_fn_attrs.symbol_name = Some(tcx.item_name(did));
         }
     }
 }
+
+#[derive(Diagnostic)]
+#[diag("non-default `sanitize` will have no effect after inlining")]
+struct SanitizeOnInline {
+    #[note("inlining requested here")]
+    inline_span: Span,
+}
+
+#[derive(Diagnostic)]
+#[diag("the async executor can run blocking code, without realtime sanitizer catching it")]
+struct AsyncBlocking;
 
 fn check_result(
     tcx: TyCtxt<'_>,
@@ -399,33 +493,6 @@ fn check_result(
     interesting_spans: InterestingAttributeDiagnosticSpans,
     codegen_fn_attrs: &CodegenFnAttrs,
 ) {
-    // If a function uses `#[target_feature]` it can't be inlined into general
-    // purpose functions as they wouldn't have the right target features
-    // enabled. For that reason we also forbid `#[inline(always)]` as it can't be
-    // respected.
-    //
-    // `#[rustc_force_inline]` doesn't need to be prohibited here, only
-    // `#[inline(always)]`, as forced inlining is implemented entirely within
-    // rustc (and so the MIR inliner can do any necessary checks for compatible target
-    // features).
-    //
-    // This sidesteps the LLVM blockers in enabling `target_features` +
-    // `inline(always)` to be used together (see rust-lang/rust#116573 and
-    // llvm/llvm-project#70563).
-    if !codegen_fn_attrs.target_features.is_empty()
-        && matches!(codegen_fn_attrs.inline, InlineAttr::Always)
-        && !tcx.features().target_feature_inline_always()
-        && let Some(span) = interesting_spans.inline
-    {
-        feature_err(
-            tcx.sess,
-            sym::target_feature_inline_always,
-            span,
-            "cannot use `#[inline(always)]` with `#[target_feature]`",
-        )
-        .emit();
-    }
-
     // warn that inline has no effect when no_sanitize is present
     if codegen_fn_attrs.sanitizers != SanitizerFnAttrs::default()
         && codegen_fn_attrs.inline.always()
@@ -433,10 +500,12 @@ fn check_result(
             (interesting_spans.sanitize, interesting_spans.inline)
     {
         let hir_id = tcx.local_def_id_to_hir_id(did);
-        tcx.node_span_lint(lint::builtin::INLINE_NO_SANITIZE, hir_id, sanitize_span, |lint| {
-            lint.primary_message("non-default `sanitize` will have no effect after inlining");
-            lint.span_note(inline_span, "inlining requested here");
-        })
+        tcx.emit_node_span_lint(
+            INLINE_NO_SANITIZE,
+            hir_id,
+            sanitize_span,
+            SanitizeOnInline { inline_span },
+        )
     }
 
     // warn for nonblocking async functions, blocks and closures.
@@ -453,14 +522,7 @@ fn check_result(
                     != rustc_hir::ClosureKind::Closure))
     {
         let hir_id = tcx.local_def_id_to_hir_id(did);
-        tcx.node_span_lint(
-            lint::builtin::RTSAN_NONBLOCKING_ASYNC,
-            hir_id,
-            sanitize_span,
-            |lint| {
-                lint.primary_message(r#"the async executor can run blocking code, without realtime sanitizer catching it"#);
-            }
-        );
+        tcx.emit_node_span_lint(RTSAN_NONBLOCKING_ASYNC, hir_id, sanitize_span, AsyncBlocking);
     }
 
     // error when specifying link_name together with link_ordinal
@@ -476,24 +538,21 @@ fn check_result(
     }
 
     if let Some(features) = check_tied_features(
-        tcx.sess,
+        &tcx.sess.target,
         &codegen_fn_attrs
             .target_features
             .iter()
             .map(|features| (features.name.as_str(), true))
             .collect(),
     ) {
-        let span =
-            find_attr!(tcx.get_all_attrs(did), AttributeKind::TargetFeature{attr_span: span, ..} => *span)
-                .unwrap_or_else(|| tcx.def_span(did));
+        let span = find_attr!(tcx, did, TargetFeature{attr_span: span, ..} => *span)
+            .unwrap_or_else(|| tcx.def_span(did));
 
-        tcx.dcx()
-            .create_err(errors::TargetFeatureDisableOrEnable {
-                features,
-                span: Some(span),
-                missing_features: Some(errors::MissingFeatures),
-            })
-            .emit();
+        tcx.dcx().emit_err(diagnostics::TargetFeatureDisableOrEnable {
+            features,
+            span: Some(span),
+            missing_features: Some(diagnostics::MissingFeatures),
+        });
     }
 }
 
@@ -504,29 +563,31 @@ fn handle_lang_items(
     attrs: &[Attribute],
     codegen_fn_attrs: &mut CodegenFnAttrs,
 ) {
-    let lang_item = lang_items::extract(attrs).and_then(|(name, _)| LangItem::from_name(name));
+    let lang_item = find_attr!(attrs, Lang(lang, _) => lang);
 
     // Weak lang items have the same semantics as "std internal" symbols in the
     // sense that they're preserved through all our LTO passes and only
     // strippable by the linker.
     //
     // Additionally weak lang items have predetermined symbol names.
-    if let Some(lang_item) = lang_item
+    let link_name_override = if let Some(lang_item) = lang_item
         && let Some(link_name) = lang_item.link_name()
     {
         codegen_fn_attrs.flags |= CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL;
-        codegen_fn_attrs.symbol_name = Some(link_name);
-    }
+        Some(link_name)
+    } else {
+        None
+    };
 
-    // error when using no_mangle on a lang item item
+    // error when using no_mangle, or export_name on a lang item item
     if codegen_fn_attrs.flags.contains(CodegenFnAttrFlags::RUSTC_STD_INTERNAL_SYMBOL)
-        && codegen_fn_attrs.flags.contains(CodegenFnAttrFlags::NO_MANGLE)
+        && codegen_fn_attrs.symbol_name.is_some()
     {
         let mut err = tcx
             .dcx()
             .struct_span_err(
                 interesting_spans.no_mangle.unwrap_or_default(),
-                "`#[no_mangle]` cannot be used on internal language items",
+                "`#[no_mangle]` and `#[export_name]` cannot be used on internal language items",
             )
             .with_note("Rustc requires this item to have a specific mangled name.")
             .with_span_label(tcx.def_span(did), "should be the internal language item");
@@ -541,6 +602,10 @@ fn handle_lang_items(
                 ))
         }
         err.emit();
+    }
+
+    if let Some(link_name_override) = link_name_override {
+        codegen_fn_attrs.symbol_name = Some(link_name_override);
     }
 }
 
@@ -583,7 +648,8 @@ fn sanitizer_settings_for(tcx: TyCtxt<'_>, did: LocalDefId) -> SanitizerFnAttrs 
     };
 
     // Check for a sanitize annotation directly on this def.
-    if let Some((on_set, off_set, rtsan)) = find_attr!(tcx.get_all_attrs(did), AttributeKind::Sanitize {on_set, off_set, rtsan, ..} => (on_set, off_set, rtsan))
+    if let Some((on_set, off_set, rtsan)) =
+        find_attr!(tcx, did, Sanitize {on_set, off_set, rtsan, ..} => (on_set, off_set, rtsan))
     {
         // the on set is the set of sanitizers explicitly enabled.
         // we mask those out since we want the set of disabled sanitizers here
@@ -615,115 +681,6 @@ fn should_inherit_track_caller(tcx: TyCtxt<'_>, def_id: DefId) -> bool {
 /// attribute on the method prototype (if any).
 fn inherited_align<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId) -> Option<Align> {
     tcx.codegen_fn_attrs(tcx.trait_item_of(def_id)?).alignment
-}
-
-/// We now check the #\[rustc_autodiff\] attributes which we generated from the #[autodiff(...)]
-/// macros. There are two forms. The pure one without args to mark primal functions (the functions
-/// being differentiated). The other form is #[rustc_autodiff(Mode, ActivityList)] on top of the
-/// placeholder functions. We wrote the rustc_autodiff attributes ourself, so this should never
-/// panic, unless we introduced a bug when parsing the autodiff macro.
-//FIXME(jdonszelmann): put in the main loop. No need to have two..... :/ Let's do that when we make autodiff parsed.
-pub fn autodiff_attrs(tcx: TyCtxt<'_>, id: DefId) -> Option<AutoDiffAttrs> {
-    let attrs = tcx.get_attrs(id, sym::rustc_autodiff);
-
-    let attrs = attrs.filter(|attr| attr.has_name(sym::rustc_autodiff)).collect::<Vec<_>>();
-
-    // check for exactly one autodiff attribute on placeholder functions.
-    // There should only be one, since we generate a new placeholder per ad macro.
-    let attr = match &attrs[..] {
-        [] => return None,
-        [attr] => attr,
-        _ => {
-            span_bug!(attrs[1].span(), "cg_ssa: rustc_autodiff should only exist once per source");
-        }
-    };
-
-    let list = attr.meta_item_list().unwrap_or_default();
-
-    // empty autodiff attribute macros (i.e. `#[autodiff]`) are used to mark source functions
-    if list.is_empty() {
-        return Some(AutoDiffAttrs::source());
-    }
-
-    let [mode, width_meta, input_activities @ .., ret_activity] = &list[..] else {
-        span_bug!(attr.span(), "rustc_autodiff attribute must contain mode, width and activities");
-    };
-    let mode = if let MetaItemInner::MetaItem(MetaItem { path: p1, .. }) = mode {
-        p1.segments.first().unwrap().ident
-    } else {
-        span_bug!(attr.span(), "rustc_autodiff attribute must contain mode");
-    };
-
-    // parse mode
-    let mode = match mode.as_str() {
-        "Forward" => DiffMode::Forward,
-        "Reverse" => DiffMode::Reverse,
-        _ => {
-            span_bug!(mode.span, "rustc_autodiff attribute contains invalid mode");
-        }
-    };
-
-    let width: u32 = match width_meta {
-        MetaItemInner::MetaItem(MetaItem { path: p1, .. }) => {
-            let w = p1.segments.first().unwrap().ident;
-            match w.as_str().parse() {
-                Ok(val) => val,
-                Err(_) => {
-                    span_bug!(w.span, "rustc_autodiff width should fit u32");
-                }
-            }
-        }
-        MetaItemInner::Lit(lit) => {
-            if let LitKind::Int(val, _) = lit.kind {
-                match val.get().try_into() {
-                    Ok(val) => val,
-                    Err(_) => {
-                        span_bug!(lit.span, "rustc_autodiff width should fit u32");
-                    }
-                }
-            } else {
-                span_bug!(lit.span, "rustc_autodiff width should be an integer");
-            }
-        }
-    };
-
-    // First read the ret symbol from the attribute
-    let MetaItemInner::MetaItem(MetaItem { path: p1, .. }) = ret_activity else {
-        span_bug!(attr.span(), "rustc_autodiff attribute must contain the return activity");
-    };
-    let ret_symbol = p1.segments.first().unwrap().ident;
-
-    // Then parse it into an actual DiffActivity
-    let Ok(ret_activity) = DiffActivity::from_str(ret_symbol.as_str()) else {
-        span_bug!(ret_symbol.span, "invalid return activity");
-    };
-
-    // Now parse all the intermediate (input) activities
-    let mut arg_activities: Vec<DiffActivity> = vec![];
-    for arg in input_activities {
-        let arg_symbol = if let MetaItemInner::MetaItem(MetaItem { path: p2, .. }) = arg {
-            match p2.segments.first() {
-                Some(x) => x.ident,
-                None => {
-                    span_bug!(
-                        arg.span(),
-                        "rustc_autodiff attribute must contain the input activity"
-                    );
-                }
-            }
-        } else {
-            span_bug!(arg.span(), "rustc_autodiff attribute must contain the input activity");
-        };
-
-        match DiffActivity::from_str(arg_symbol.as_str()) {
-            Ok(arg_activity) => arg_activities.push(arg_activity),
-            Err(_) => {
-                span_bug!(arg_symbol.span, "invalid input activity");
-            }
-        }
-    }
-
-    Some(AutoDiffAttrs { mode, width, ret_activity, input_activity: arg_activities })
 }
 
 pub(crate) fn provide(providers: &mut Providers) {

@@ -7,6 +7,9 @@ test-stage = 2
 doc-stage = 2
 # When compiling from source, you usually want all tools.
 extended = true
+# Builds for distribution typically run beneath some other build
+# system that is expected to perform its own priority lowering.
+low-priority = false
 
 # Most users installing from source want to build all parts of the project from source.
 [llvm]
@@ -24,6 +27,10 @@ channel = "auto-detect"
 download-rustc = false
 # Build the llvm-bitcode-linker
 llvm-bitcode-linker = true
+# Required to make builds reproducible.
+remap-debuginfo = true
+# Compress debuginfo in generated artifacts to reduce their size
+compress-debuginfo = "zlib"
 
 [dist]
 # Use better compression when preparing tarballs.

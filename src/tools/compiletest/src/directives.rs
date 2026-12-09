@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::process::Command;
 use std::{env, fs};
@@ -6,8 +7,8 @@ use camino::{Utf8Path, Utf8PathBuf};
 use semver::Version;
 use tracing::*;
 
-use crate::common::{CodegenBackend, Config, Debugger, FailMode, PassMode, RunFailMode, TestMode};
-use crate::debuggers::{extract_cdb_version, extract_gdb_version};
+use crate::common::{CodegenBackend, Config, Debugger, PassFailMode, TestMode};
+use crate::debuggers::{LldbVersion, extract_cdb_version, extract_gdb_version};
 use crate::directives::auxiliary::parse_and_update_aux;
 pub(crate) use crate::directives::auxiliary::{AuxCrate, AuxProps};
 use crate::directives::directive_names::{
@@ -15,11 +16,12 @@ use crate::directives::directive_names::{
 };
 pub(crate) use crate::directives::file::FileDirectives;
 use crate::directives::handlers::DIRECTIVE_HANDLERS_MAP;
-use crate::directives::line::DirectiveLine;
-use crate::directives::needs::CachedNeedsConditions;
+use crate::directives::line::{DirectiveLine, DirectivePayload};
+pub(crate) use crate::directives::location::{LineNumber, Location};
+use crate::directives::needs::PreparedNeedsConditions;
 use crate::edition::{Edition, parse_edition};
 use crate::errors::ErrorKind;
-use crate::executor::{CollectedTestDesc, ShouldFail};
+use crate::executor::{CollectedTestDesc, ShouldFail, TestVariant};
 use crate::util::static_regex;
 use crate::{fatal, help};
 
@@ -28,26 +30,24 @@ mod cfg;
 mod directive_names;
 mod file;
 mod handlers;
-mod line;
-pub(crate) use line::line_directive;
-mod line_number;
-pub(crate) use line_number::LineNumber;
+pub(crate) mod line;
+mod location;
 mod needs;
 #[cfg(test)]
 mod tests;
 
-pub struct DirectivesCache {
+pub(crate) struct DirectivesCache {
     /// "Conditions" used by `ignore-*` and `only-*` directives, prepared in
     /// advance so that they don't have to be evaluated repeatedly.
     cfg_conditions: cfg::PreparedConditions,
-    needs: CachedNeedsConditions,
+    needs: PreparedNeedsConditions,
 }
 
 impl DirectivesCache {
-    pub fn load(config: &Config) -> Self {
+    pub(crate) fn load(config: &Config) -> Self {
         Self {
             cfg_conditions: cfg::prepare_conditions(config),
-            needs: CachedNeedsConditions::load(config),
+            needs: needs::prepare_needs_conditions(config),
         }
     }
 }
@@ -55,95 +55,94 @@ impl DirectivesCache {
 /// Properties which must be known very early, before actually running
 /// the test.
 #[derive(Default)]
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
 pub(crate) struct EarlyProps {
     pub(crate) revisions: Vec<String>,
 }
 
 impl EarlyProps {
-    pub(crate) fn from_file_directives(
+    pub(crate) fn from_file_directives<'a>(
         config: &Config,
-        file_directives: &FileDirectives<'_>,
-    ) -> Self {
+        file_directives: &FileDirectives<'a>,
+    ) -> Result<Self, RevisionsParseError<'a>> {
         let mut props = EarlyProps::default();
 
         iter_directives(
-            config.mode,
+            config,
             file_directives,
             // (dummy comment to force args into vertical layout)
-            &mut |ln: &DirectiveLine<'_>| {
-                config.parse_and_update_revisions(ln, &mut props.revisions);
-            },
-        );
+            |ln| config.parse_and_update_revisions(ln, &mut props.revisions),
+        )?;
 
-        props
+        Ok(props)
     }
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct TestProps {
     // Lines that should be expected, in order, on standard out
-    pub error_patterns: Vec<String>,
+    pub(crate) error_patterns: Vec<String>,
     // Regexes that should be expected, in order, on standard out
-    pub regex_error_patterns: Vec<String>,
+    pub(crate) regex_error_patterns: Vec<String>,
     /// Edition selected by an `//@ edition` directive, if any.
-    ///
-    /// Automatically added to `compile_flags` during directive processing.
-    pub edition: Option<Edition>,
-    // Extra flags to pass to the compiler
-    pub compile_flags: Vec<String>,
+    pub(crate) edition: Option<Edition>,
+    // Extra flags to pass to the compiler.
+    pub(crate) compile_flags: Vec<String>,
     // Extra flags to pass when the compiled code is run (such as --bench)
-    pub run_flags: Vec<String>,
+    pub(crate) run_flags: Vec<String>,
     /// Extra flags to pass to rustdoc but not the compiler.
-    pub doc_flags: Vec<String>,
+    pub(crate) doc_flags: Vec<String>,
     // If present, the name of a file that this test should match when
     // pretty-printed
-    pub pp_exact: Option<Utf8PathBuf>,
+    pub(crate) pp_exact: Option<Utf8PathBuf>,
     /// Auxiliary crates that should be built and made available to this test.
     pub(crate) aux: AuxProps,
     // Environment settings to use for compiling
-    pub rustc_env: Vec<(String, String)>,
+    pub(crate) rustc_env: Vec<(String, String)>,
     // Environment variables to unset prior to compiling.
     // Variables are unset before applying 'rustc_env'.
-    pub unset_rustc_env: Vec<String>,
+    pub(crate) unset_rustc_env: Vec<String>,
     // Environment settings to use during execution
-    pub exec_env: Vec<(String, String)>,
+    pub(crate) exec_env: Vec<(String, String)>,
     // Environment variables to unset prior to execution.
     // Variables are unset before applying 'exec_env'
-    pub unset_exec_env: Vec<String>,
+    pub(crate) unset_exec_env: Vec<String>,
     // Build documentation for all specified aux-builds as well
-    pub build_aux_docs: bool,
+    pub(crate) build_aux_docs: bool,
     /// Build the documentation for each crate in a unique output directory.
     /// Uses `<root output directory>/docs/<test name>/doc`.
-    pub unique_doc_out_dir: bool,
+    pub(crate) unique_doc_out_dir: bool,
     // Flag to force a crate to be built with the host architecture
-    pub force_host: bool,
+    pub(crate) force_host: bool,
     // Check stdout for error-pattern output as well as stderr
-    pub check_stdout: bool,
+    pub(crate) check_stdout: bool,
     // Check stdout & stderr for output of run-pass test
-    pub check_run_results: bool,
+    pub(crate) check_run_results: bool,
     // For UI tests, allows compiler to generate arbitrary output to stdout
-    pub dont_check_compiler_stdout: bool,
+    pub(crate) dont_check_compiler_stdout: bool,
     // For UI tests, allows compiler to generate arbitrary output to stderr
-    pub dont_check_compiler_stderr: bool,
+    pub(crate) dont_check_compiler_stderr: bool,
+    /// For UI tests, ignore the explicit diagnostics expectations.
+    pub(crate) ignore_diagnostic_expectations: bool,
     // Don't force a --crate-type=dylib flag on the command line
     //
     // Set this for example if you have an auxiliary test file that contains
     // a proc-macro and needs `#![crate_type = "proc-macro"]`. This ensures
     // that the aux file is compiled as a `proc-macro` and not as a `dylib`.
-    pub no_prefer_dynamic: bool,
+    pub(crate) no_prefer_dynamic: bool,
     // Which pretty mode are we testing with, default to 'normal'
-    pub pretty_mode: String,
+    pub(crate) pretty_mode: String,
     // Only compare pretty output and don't try compiling
-    pub pretty_compare_only: bool,
-    // Patterns which must not appear in the output of a cfail test.
-    pub forbid_output: Vec<String>,
+    pub(crate) pretty_compare_only: bool,
+    /// Strings that must not appear in compile/run output.
+    pub(crate) forbid_output: Vec<String>,
     // Revisions to test for incremental compilation.
-    pub revisions: Vec<String>,
+    pub(crate) revisions: Vec<String>,
     // Directory (if any) to use for incremental compilation.  This is
     // not set by end-users; rather it is set by the incremental
     // testing harness and used when generating compilation
     // arguments. (In particular, it propagates to the aux-builds.)
-    pub incremental_dir: Option<Utf8PathBuf>,
+    pub(crate) incremental_dir: Option<Utf8PathBuf>,
     // If `true`, this test will use incremental compilation.
     //
     // This can be set manually with the `incremental` directive, or implicitly
@@ -158,113 +157,123 @@ pub(crate) struct TestProps {
     // Compiletest will create the incremental directory, and ensure it is
     // empty before the test starts. Incremental mode tests will reuse the
     // incremental directory between passes in the same test.
-    pub incremental: bool,
+    pub(crate) incremental: bool,
     // If `true`, this test is a known bug.
     //
     // When set, some requirements are relaxed. Currently, this only means no
     // error annotations are needed, but this may be updated in the future to
     // include other relaxations.
-    pub known_bug: bool,
-    // How far should the test proceed while still passing.
-    pass_mode: Option<PassMode>,
+    pub(crate) known_bug: bool,
+    /// Whether this is a check, build, or build-and-run test, and whether the
+    /// final step should succeed or fail.
+    ///
+    /// None for non-UI tests, and for auxiliary crates used by UI tests.
+    pub(crate) pass_fail_mode: Option<PassFailMode>,
     // Ignore `--pass` overrides from the command line for this test.
-    ignore_pass: bool,
-    // How far this test should proceed to start failing.
-    pub fail_mode: Option<FailMode>,
+    pub(crate) no_pass_override: bool,
     // rustdoc will test the output of the `--test` option
-    pub check_test_line_numbers_match: bool,
+    pub(crate) check_test_line_numbers_match: bool,
     // customized normalization rules
-    pub normalize_stdout: Vec<(String, String)>,
-    pub normalize_stderr: Vec<(String, String)>,
-    pub failure_status: Option<i32>,
+    pub(crate) normalize_stdout: Vec<(String, String)>,
+    pub(crate) normalize_stderr: Vec<(String, String)>,
+    pub(crate) failure_status: Option<i32>,
     // For UI tests, allows compiler to exit with arbitrary failure status
-    pub dont_check_failure_status: bool,
+    pub(crate) dont_check_failure_status: bool,
     // Whether or not `rustfix` should apply the `CodeSuggestion`s of this test and compile the
     // resulting Rust code.
-    pub run_rustfix: bool,
+    pub(crate) run_rustfix: bool,
     // If true, `rustfix` will only apply `MachineApplicable` suggestions.
-    pub rustfix_only_machine_applicable: bool,
-    pub assembly_output: Option<String>,
-    // If true, the test is expected to ICE
-    pub should_ice: bool,
+    pub(crate) rustfix_only_machine_applicable: bool,
+    pub(crate) assembly_output: Option<String>,
     // If true, the stderr is expected to be different across bit-widths.
-    pub stderr_per_bitwidth: bool,
+    pub(crate) stderr_per_bitwidth: bool,
     // The MIR opt to unit test, if any
-    pub mir_unit_test: Option<String>,
+    pub(crate) mir_unit_test: Option<String>,
     // Whether to tell `rustc` to remap the "src base" directory to a fake
     // directory.
-    pub remap_src_base: bool,
+    pub(crate) remap_src_base: bool,
     /// Extra flags to pass to `llvm-cov` when producing coverage reports.
     /// Only used by the "coverage-run" test mode.
-    pub llvm_cov_flags: Vec<String>,
+    pub(crate) llvm_cov_flags: Vec<String>,
+    /// Don't run LLVM's `filecheck` tool to check compiler output,
+    /// in tests that would normally run it.
+    pub(crate) skip_filecheck: bool,
     /// Extra flags to pass to LLVM's `filecheck` tool, in tests that use it.
-    pub filecheck_flags: Vec<String>,
+    pub(crate) filecheck_flags: Vec<String>,
     /// Don't automatically insert any `--check-cfg` args
-    pub no_auto_check_cfg: bool,
+    pub(crate) no_auto_check_cfg: bool,
+    /// Don't pass the preset lint level flags (`-A unused` and friends)
+    pub(crate) no_preset_lint_levels: bool,
     /// Build and use `minicore` as `core` stub for `no_core` tests in cross-compilation scenarios
     /// that don't otherwise want/need `-Z build-std`.
-    pub add_minicore: bool,
+    pub(crate) add_minicore: bool,
     /// Add these flags to the build of `minicore`.
-    pub minicore_compile_flags: Vec<String>,
+    pub(crate) minicore_compile_flags: Vec<String>,
     /// Whether line annotations are required for the given error kind.
-    pub dont_require_annotations: HashSet<ErrorKind>,
+    pub(crate) dont_require_annotations: HashSet<ErrorKind>,
     /// Whether pretty printers should be disabled in gdb.
-    pub disable_gdb_pretty_printers: bool,
+    pub(crate) disable_gdb_pretty_printers: bool,
     /// Compare the output by lines, rather than as a single string.
-    pub compare_output_by_lines: bool,
+    pub(crate) compare_output_by_lines: bool,
+    /// Use CCI (`--read-doc-meta` and `--write-doc-meta`) merge mode.
+    pub(crate) use_rustdoc_cci_doc_meta_merge: bool,
+    /// Where the `//@ should-fail` instruction is present.
+    pub(crate) should_fail: bool,
 }
 
 mod directives {
-    pub const ERROR_PATTERN: &'static str = "error-pattern";
-    pub const REGEX_ERROR_PATTERN: &'static str = "regex-error-pattern";
-    pub const COMPILE_FLAGS: &'static str = "compile-flags";
-    pub const RUN_FLAGS: &'static str = "run-flags";
-    pub const DOC_FLAGS: &'static str = "doc-flags";
-    pub const SHOULD_ICE: &'static str = "should-ice";
-    pub const BUILD_AUX_DOCS: &'static str = "build-aux-docs";
-    pub const UNIQUE_DOC_OUT_DIR: &'static str = "unique-doc-out-dir";
-    pub const FORCE_HOST: &'static str = "force-host";
-    pub const CHECK_STDOUT: &'static str = "check-stdout";
-    pub const CHECK_RUN_RESULTS: &'static str = "check-run-results";
-    pub const DONT_CHECK_COMPILER_STDOUT: &'static str = "dont-check-compiler-stdout";
-    pub const DONT_CHECK_COMPILER_STDERR: &'static str = "dont-check-compiler-stderr";
-    pub const DONT_REQUIRE_ANNOTATIONS: &'static str = "dont-require-annotations";
-    pub const NO_PREFER_DYNAMIC: &'static str = "no-prefer-dynamic";
-    pub const PRETTY_MODE: &'static str = "pretty-mode";
-    pub const PRETTY_COMPARE_ONLY: &'static str = "pretty-compare-only";
-    pub const AUX_BIN: &'static str = "aux-bin";
-    pub const AUX_BUILD: &'static str = "aux-build";
-    pub const AUX_CRATE: &'static str = "aux-crate";
-    pub const PROC_MACRO: &'static str = "proc-macro";
-    pub const AUX_CODEGEN_BACKEND: &'static str = "aux-codegen-backend";
-    pub const EXEC_ENV: &'static str = "exec-env";
-    pub const RUSTC_ENV: &'static str = "rustc-env";
-    pub const UNSET_EXEC_ENV: &'static str = "unset-exec-env";
-    pub const UNSET_RUSTC_ENV: &'static str = "unset-rustc-env";
-    pub const FORBID_OUTPUT: &'static str = "forbid-output";
-    pub const CHECK_TEST_LINE_NUMBERS_MATCH: &'static str = "check-test-line-numbers-match";
-    pub const IGNORE_PASS: &'static str = "ignore-pass";
-    pub const FAILURE_STATUS: &'static str = "failure-status";
-    pub const DONT_CHECK_FAILURE_STATUS: &'static str = "dont-check-failure-status";
-    pub const RUN_RUSTFIX: &'static str = "run-rustfix";
-    pub const RUSTFIX_ONLY_MACHINE_APPLICABLE: &'static str = "rustfix-only-machine-applicable";
-    pub const ASSEMBLY_OUTPUT: &'static str = "assembly-output";
-    pub const STDERR_PER_BITWIDTH: &'static str = "stderr-per-bitwidth";
-    pub const INCREMENTAL: &'static str = "incremental";
-    pub const KNOWN_BUG: &'static str = "known-bug";
-    pub const TEST_MIR_PASS: &'static str = "test-mir-pass";
-    pub const REMAP_SRC_BASE: &'static str = "remap-src-base";
-    pub const LLVM_COV_FLAGS: &'static str = "llvm-cov-flags";
-    pub const FILECHECK_FLAGS: &'static str = "filecheck-flags";
-    pub const NO_AUTO_CHECK_CFG: &'static str = "no-auto-check-cfg";
-    pub const ADD_MINICORE: &'static str = "add-minicore";
-    pub const MINICORE_COMPILE_FLAGS: &'static str = "minicore-compile-flags";
-    pub const DISABLE_GDB_PRETTY_PRINTERS: &'static str = "disable-gdb-pretty-printers";
-    pub const COMPARE_OUTPUT_BY_LINES: &'static str = "compare-output-by-lines";
+    pub(crate) const ACT_AS_STABLE: &str = "act-as-stable";
+    pub(crate) const ERROR_PATTERN: &str = "error-pattern";
+    pub(crate) const REGEX_ERROR_PATTERN: &str = "regex-error-pattern";
+    pub(crate) const COMPILE_FLAGS: &str = "compile-flags";
+    pub(crate) const RUN_FLAGS: &str = "run-flags";
+    pub(crate) const DOC_FLAGS: &str = "doc-flags";
+    pub(crate) const BUILD_AUX_DOCS: &str = "build-aux-docs";
+    pub(crate) const UNIQUE_DOC_OUT_DIR: &str = "unique-doc-out-dir";
+    pub(crate) const FORCE_HOST: &str = "force-host";
+    pub(crate) const CHECK_STDOUT: &str = "check-stdout";
+    pub(crate) const CHECK_RUN_RESULTS: &str = "check-run-results";
+    pub(crate) const DONT_CHECK_COMPILER_STDOUT: &str = "dont-check-compiler-stdout";
+    pub(crate) const DONT_CHECK_COMPILER_STDERR: &str = "dont-check-compiler-stderr";
+    pub(crate) const DONT_REQUIRE_ANNOTATIONS: &str = "dont-require-annotations";
+    pub(crate) const NO_PREFER_DYNAMIC: &str = "no-prefer-dynamic";
+    pub(crate) const PRETTY_MODE: &str = "pretty-mode";
+    pub(crate) const PRETTY_COMPARE_ONLY: &str = "pretty-compare-only";
+    pub(crate) const AUX_BIN: &str = "aux-bin";
+    pub(crate) const AUX_BUILD: &str = "aux-build";
+    pub(crate) const AUX_CRATE: &str = "aux-crate";
+    pub(crate) const AUX_LINT: &str = "aux-lint";
+    pub(crate) const PROC_MACRO: &str = "proc-macro";
+    pub(crate) const AUX_CODEGEN_BACKEND: &str = "aux-codegen-backend";
+    pub(crate) const EXEC_ENV: &str = "exec-env";
+    pub(crate) const RUSTC_ENV: &str = "rustc-env";
+    pub(crate) const UNSET_EXEC_ENV: &str = "unset-exec-env";
+    pub(crate) const UNSET_RUSTC_ENV: &str = "unset-rustc-env";
+    pub(crate) const FORBID_OUTPUT: &str = "forbid-output";
+    pub(crate) const CHECK_TEST_LINE_NUMBERS_MATCH: &str = "check-test-line-numbers-match";
+    pub(crate) const FAILURE_STATUS: &str = "failure-status";
+    pub(crate) const DONT_CHECK_FAILURE_STATUS: &str = "dont-check-failure-status";
+    pub(crate) const RUN_RUSTFIX: &str = "run-rustfix";
+    pub(crate) const RUSTFIX_ONLY_MACHINE_APPLICABLE: &str = "rustfix-only-machine-applicable";
+    pub(crate) const ASSEMBLY_OUTPUT: &str = "assembly-output";
+    pub(crate) const STDERR_PER_BITWIDTH: &str = "stderr-per-bitwidth";
+    pub(crate) const INCREMENTAL: &str = "incremental";
+    pub(crate) const KNOWN_BUG: &str = "known-bug";
+    pub(crate) const TEST_MIR_PASS: &str = "test-mir-pass";
+    pub(crate) const REMAP_SRC_BASE: &str = "remap-src-base";
+    pub(crate) const LLVM_COV_FLAGS: &str = "llvm-cov-flags";
+    pub(crate) const FILECHECK_FLAGS: &str = "filecheck-flags";
+    pub(crate) const NO_AUTO_CHECK_CFG: &str = "no-auto-check-cfg";
+    pub(crate) const NO_PRESET_LINT_LEVELS: &str = "no-preset-lint-levels";
+    pub(crate) const ADD_MINICORE: &str = "add-minicore";
+    pub(crate) const MINICORE_COMPILE_FLAGS: &str = "minicore-compile-flags";
+    pub(crate) const DISABLE_GDB_PRETTY_PRINTERS: &str = "disable-gdb-pretty-printers";
+    pub(crate) const COMPARE_OUTPUT_BY_LINES: &str = "compare-output-by-lines";
+    pub(crate) const USE_RUSTDOC_CCI_DOC_META_MERGE: &str = "use-rustdoc-cci-doc-meta-merge";
 }
 
 impl TestProps {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         TestProps {
             error_patterns: vec![],
             regex_error_patterns: vec![],
@@ -289,6 +298,7 @@ impl TestProps {
             check_run_results: false,
             dont_check_compiler_stdout: false,
             dont_check_compiler_stderr: false,
+            ignore_diagnostic_expectations: false,
             no_prefer_dynamic: false,
             pretty_mode: "normal".to_string(),
             pretty_compare_only: false,
@@ -296,9 +306,8 @@ impl TestProps {
             incremental_dir: None,
             incremental: false,
             known_bug: false,
-            pass_mode: None,
-            fail_mode: None,
-            ignore_pass: false,
+            pass_fail_mode: None,
+            no_pass_override: false,
             check_test_line_numbers_match: false,
             normalize_stdout: vec![],
             normalize_stderr: vec![],
@@ -307,22 +316,25 @@ impl TestProps {
             run_rustfix: false,
             rustfix_only_machine_applicable: false,
             assembly_output: None,
-            should_ice: false,
             stderr_per_bitwidth: false,
             mir_unit_test: None,
             remap_src_base: false,
             llvm_cov_flags: vec![],
+            skip_filecheck: false,
             filecheck_flags: vec![],
             no_auto_check_cfg: false,
+            no_preset_lint_levels: false,
             add_minicore: false,
             minicore_compile_flags: vec![],
             dont_require_annotations: Default::default(),
             disable_gdb_pretty_printers: false,
             compare_output_by_lines: false,
+            use_rustdoc_cci_doc_meta_merge: false,
+            should_fail: false,
         }
     }
 
-    pub fn from_aux_file(
+    pub(crate) fn from_aux_file(
         &self,
         testfile: &Utf8Path,
         revision: Option<&str>,
@@ -332,21 +344,25 @@ impl TestProps {
 
         // copy over select properties to the aux build:
         props.incremental_dir = self.incremental_dir.clone();
-        props.ignore_pass = true;
+        props.no_pass_override = true;
         props.load_from(testfile, revision, config);
 
         props
     }
 
-    pub fn from_file(testfile: &Utf8Path, revision: Option<&str>, config: &Config) -> Self {
+    pub(crate) fn from_file(testfile: &Utf8Path, revision: Option<&str>, config: &Config) -> Self {
         let mut props = TestProps::new();
         props.load_from(testfile, revision, config);
-        props.exec_env.push(("RUSTC".to_string(), config.rustc_path.to_string()));
 
-        match (props.pass_mode, props.fail_mode) {
-            (None, None) if config.mode == TestMode::Ui => props.fail_mode = Some(FailMode::Check),
-            (Some(_), Some(_)) => panic!("cannot use a *-fail and *-pass mode together"),
-            _ => {}
+        // UI tests default to `//@ check-fail` if unspecified.
+        if config.mode == TestMode::Ui && props.pass_fail_mode.is_none() {
+            props.pass_fail_mode = Some(PassFailMode::CheckFail);
+        }
+
+        if config.skip_output_checks(testfile, revision) {
+            props.dont_check_compiler_stderr = true;
+            props.dont_check_compiler_stdout = true;
+            props.ignore_diagnostic_expectations = true;
         }
 
         props
@@ -362,23 +378,21 @@ impl TestProps {
             let file_directives = FileDirectives::from_file_contents(testfile, &file_contents);
 
             iter_directives(
-                config.mode,
+                config,
                 &file_directives,
                 // (dummy comment to force args into vertical layout)
-                &mut |ln: &DirectiveLine<'_>| {
+                |ln| -> Result<(), !> {
                     if !ln.applies_to_test_revision(test_revision) {
-                        return;
+                        return Ok(());
                     }
 
                     if let Some(handler) = DIRECTIVE_HANDLERS_MAP.get(ln.name) {
                         handler.handle(config, ln, self);
                     }
+
+                    Ok(())
                 },
             );
-        }
-
-        if self.should_ice {
-            self.failure_status = Some(101);
         }
 
         if config.mode == TestMode::Incremental {
@@ -402,105 +416,36 @@ impl TestProps {
                 }
             }
         }
-
-        if let Some(edition) = self.edition.or(config.edition) {
-            // The edition is added at the start, since flags from //@compile-flags must be passed
-            // to rustc last.
-            self.compile_flags.insert(0, format!("--edition={edition}"));
-        }
     }
 
-    fn update_fail_mode(&mut self, ln: &DirectiveLine<'_>, config: &Config) {
-        let check_ui = |mode: &str| {
-            // Mode::Crashes may need build-fail in order to trigger llvm errors or stack overflows
-            if config.mode != TestMode::Ui && config.mode != TestMode::Crashes {
-                panic!("`{}-fail` directive is only supported in UI tests", mode);
-            }
-        };
-        let fail_mode = if config.parse_name_directive(ln, "check-fail") {
-            check_ui("check");
-            Some(FailMode::Check)
-        } else if config.parse_name_directive(ln, "build-fail") {
-            check_ui("build");
-            Some(FailMode::Build)
-        } else if config.parse_name_directive(ln, "run-fail") {
-            check_ui("run");
-            Some(FailMode::Run(RunFailMode::Fail))
-        } else if config.parse_name_directive(ln, "run-crash") {
-            check_ui("run");
-            Some(FailMode::Run(RunFailMode::Crash))
-        } else if config.parse_name_directive(ln, "run-fail-or-crash") {
-            check_ui("run");
-            Some(FailMode::Run(RunFailMode::FailOrCrash))
-        } else {
-            None
-        };
-        match (self.fail_mode, fail_mode) {
-            (None, Some(_)) => self.fail_mode = fail_mode,
-            (Some(_), Some(_)) => panic!("multiple `*-fail` directives in a single test"),
-            (_, None) => {}
+    fn update_pass_fail_mode(&mut self, ln: &DirectiveLine<'_>, config: &Config) {
+        let name = ln.name;
+        if config.mode != TestMode::Ui {
+            panic!("`{name}` directive is only supported in UI tests");
         }
-    }
-
-    fn update_pass_mode(&mut self, ln: &DirectiveLine<'_>, config: &Config) {
-        let check_no_run = |s| match (config.mode, s) {
-            (TestMode::Ui, _) => (),
-            (TestMode::Crashes, _) => (),
-            (TestMode::Codegen, "build-pass") => (),
-            (TestMode::Incremental, _) => {
-                // FIXME(Zalathar): This only detects forbidden directives that are
-                // declared _after_ the incompatible `//@ revisions:` directive(s).
-                if self.revisions.iter().any(|r| !r.starts_with("cfail")) {
-                    panic!("`{s}` directive is only supported in `cfail` incremental tests")
-                }
-            }
-            (mode, _) => panic!("`{s}` directive is not supported in `{mode}` tests"),
-        };
-        let pass_mode = if config.parse_name_directive(ln, "check-pass") {
-            check_no_run("check-pass");
-            Some(PassMode::Check)
-        } else if config.parse_name_directive(ln, "build-pass") {
-            check_no_run("build-pass");
-            Some(PassMode::Build)
-        } else if config.parse_name_directive(ln, "run-pass") {
-            check_no_run("run-pass");
-            Some(PassMode::Run)
-        } else {
-            None
-        };
-        match (self.pass_mode, pass_mode) {
-            (None, Some(_)) => self.pass_mode = pass_mode,
-            (Some(_), Some(_)) => panic!("multiple `*-pass` directives in a single test"),
-            (_, None) => {}
+        if self.pass_fail_mode.is_some() {
+            panic!("multiple `*-fail` or `*-pass` directives in a single test");
         }
-    }
 
-    pub fn pass_mode(&self, config: &Config) -> Option<PassMode> {
-        if !self.ignore_pass && self.fail_mode.is_none() {
-            if let mode @ Some(_) = config.force_pass_mode {
-                return mode;
-            }
-        }
-        self.pass_mode
-    }
-
-    // does not consider CLI override for pass mode
-    pub fn local_pass_mode(&self) -> Option<PassMode> {
-        self.pass_mode
+        let mode = ln.name.parse::<PassFailMode>().unwrap();
+        self.pass_fail_mode = Some(mode);
     }
 
     fn update_add_minicore(&mut self, ln: &DirectiveLine<'_>, config: &Config) {
         let add_minicore = config.parse_name_directive(ln, directives::ADD_MINICORE);
         if add_minicore {
-            if !matches!(config.mode, TestMode::Ui | TestMode::Codegen | TestMode::Assembly) {
+            if !matches!(
+                config.mode,
+                TestMode::Ui | TestMode::Codegen | TestMode::Assembly | TestMode::MirOpt
+            ) {
                 panic!(
-                    "`add-minicore` is currently only supported for ui, codegen and assembly test modes"
+                    "`add-minicore` is currently only supported for ui, codegen, assembly and mir-opt test modes"
                 );
             }
 
             // FIXME(jieyouxu): this check is currently order-dependent, but we should probably
             // collect all directives in one go then perform a validation pass after that.
-            if self.local_pass_mode().is_some_and(|pm| pm == PassMode::Run) {
+            if self.pass_fail_mode == Some(PassFailMode::RunPass) {
                 // `minicore` can only be used with non-run modes, because it's `core` prelude stubs
                 // and can't run.
                 panic!("`add-minicore` cannot be used to run the test binary");
@@ -511,159 +456,161 @@ impl TestProps {
     }
 }
 
-pub(crate) fn do_early_directives_check(
+pub(crate) fn do_early_directives_check<'a>(
     mode: TestMode,
-    file_directives: &FileDirectives<'_>,
-) -> Result<(), String> {
-    let testfile = file_directives.path;
+    file_directives: &FileDirectives<'a>,
+) -> Result<(), EarlyValidationError<'a>> {
+    use EarlyValidationError as Error;
+    use EarlyValidationErrorKind as ErrorKind;
 
-    for directive_line @ DirectiveLine { line_number, .. } in &file_directives.lines {
-        let CheckDirectiveResult { is_known_directive, trailing_directive } =
-            check_directive(directive_line, mode);
+    for line @ &DirectiveLine { location, name, .. } in &file_directives.lines {
+        let is_known_directive = KNOWN_DIRECTIVE_NAMES_SET.contains(name)
+            || match mode {
+                TestMode::RustdocHtml => KNOWN_HTMLDOCCK_DIRECTIVE_NAMES.contains(&name),
+                TestMode::RustdocJson => KNOWN_JSONDOCCK_DIRECTIVE_NAMES.contains(&name),
+                _ => false,
+            };
 
         if !is_known_directive {
-            return Err(format!(
-                "ERROR: unknown compiletest directive `{directive}` at {testfile}:{line_number}",
-                directive = directive_line.display(),
-            ));
+            return Err(Error { kind: ErrorKind::UnknownDirective { name }, location });
         }
 
-        if let Some(trailing_directive) = &trailing_directive {
-            return Err(format!(
-                "ERROR: detected trailing compiletest directive `{trailing_directive}` at {testfile}:{line_number}\n\
-                HELP: put the directive on its own line: `//@ {trailing_directive}`"
-            ));
+        // If it looks like the user tried to put two directives on the same line
+        // (e.g. `//@ only-linux only-x86_64`), signal an error, because the
+        // second "directive" would actually be ignored with no effect.
+        if let Some(line::DirectivePayload::Remark(remark)) = line.payload {
+            let token = remark.split(|c: char| c == ':' || c.is_whitespace()).next().unwrap();
+            if KNOWN_DIRECTIVE_NAMES_SET.contains(token) {
+                return Err(Error {
+                    kind: ErrorKind::TrailingDirective {
+                        leading_directive: name,
+                        trailing_directive: remark,
+                    },
+                    location,
+                });
+            }
         }
     }
 
     Ok(())
 }
 
-pub(crate) struct CheckDirectiveResult<'ln> {
-    is_known_directive: bool,
-    trailing_directive: Option<&'ln str>,
+#[cfg_attr(test, derive(Debug))]
+pub(crate) struct EarlyValidationError<'a> {
+    kind: EarlyValidationErrorKind<'a>,
+    location: Location<'a>,
 }
 
-fn check_directive<'a>(
-    directive_ln: &DirectiveLine<'a>,
-    mode: TestMode,
-) -> CheckDirectiveResult<'a> {
-    let &DirectiveLine { name: directive_name, .. } = directive_ln;
-
-    let is_known_directive = KNOWN_DIRECTIVE_NAMES_SET.contains(&directive_name)
-        || match mode {
-            TestMode::RustdocHtml => KNOWN_HTMLDOCCK_DIRECTIVE_NAMES.contains(&directive_name),
-            TestMode::RustdocJson => KNOWN_JSONDOCCK_DIRECTIVE_NAMES.contains(&directive_name),
-            _ => false,
-        };
-
-    // If it looks like the user tried to put two directives on the same line
-    // (e.g. `//@ only-linux only-x86_64`), signal an error, because the
-    // second "directive" would actually be ignored with no effect.
-    let trailing_directive = directive_ln
-        .remark_after_space()
-        .map(|remark| remark.trim_start().split(' ').next().unwrap())
-        .filter(|token| KNOWN_DIRECTIVE_NAMES_SET.contains(token));
-
-    // FIXME(Zalathar): Consider emitting specialized error/help messages for
-    // bogus directive names that are similar to real ones, e.g.:
-    // - *`compiler-flags` => `compile-flags`
-    // - *`compile-fail` => `check-fail` or `build-fail`
-
-    CheckDirectiveResult { is_known_directive, trailing_directive }
+#[cfg_attr(test, derive(Debug))]
+enum EarlyValidationErrorKind<'a> {
+    UnknownDirective { name: &'a str },
+    TrailingDirective { leading_directive: &'a str, trailing_directive: &'a str },
 }
 
-fn iter_directives(
-    mode: TestMode,
-    file_directives: &FileDirectives<'_>,
-    it: &mut dyn FnMut(&DirectiveLine<'_>),
-) {
-    let testfile = file_directives.path;
+impl EarlyValidationError<'_> {
+    // FIXME: Just report the error, poison the context and keep going.
+    pub(crate) fn raise_fatal(self) -> ! {
+        let title = |message| crate::error!("{message} at {}", self.location);
 
-    // Coverage tests in coverage-run mode always have these extra directives, without needing to
-    // specify them manually in every test file.
-    //
-    // FIXME(jieyouxu): I feel like there's a better way to do this, leaving for later.
-    if mode == TestMode::CoverageRun {
-        let extra_directives: &[&str] = &[
-            "//@ needs-profiler-runtime",
-            // FIXME(pietroalbini): this test currently does not work on cross-compiled targets
+        match self.kind {
+            EarlyValidationErrorKind::UnknownDirective { name } => {
+                title(format!("unknown directive `{name}`"));
+                // FIXME: Look for typo'ed names / suggest directives with a similar name. E.g,
+                // - *`compiler-flags` => `compile-flags`
+                // - *`compile-fail` => `check-fail` or `build-fail`
+            }
+            EarlyValidationErrorKind::TrailingDirective {
+                leading_directive,
+                trailing_directive,
+            } => {
+                title(format!(
+                    "directive `{leading_directive}` is followed by another directive (`{trailing_directive}`) on the same line"
+                ));
+                help!("put the directive on its own line: `//@ {trailing_directive}`");
+            }
+        }
+
+        panic!("fatal error")
+    }
+}
+
+fn iter_directives<'a, E>(
+    config: &Config,
+    file_directives: &FileDirectives<'a>,
+    mut it: impl FnMut(&DirectiveLine<'a>) -> Result<(), E>,
+) -> Result<(), E> {
+    // Inject certain directives depending on the test mode, so test writers don't need to specify
+    // them manually in every test file.
+    let synthetic = |name| DirectiveLine::synthetic(name, file_directives.path);
+    match config.mode {
+        TestMode::CoverageRun => {
+            // FIXME(jieyouxu): I feel like there's a better way to do this, leaving for later.
+            it(&synthetic("needs-profiler-runtime"))?;
+            // FIXME(pietroalbini): These tests currently do not work on cross-compiled targets
             // because remote-test is not capable of sending back the *.profraw files generated by
             // the LLVM instrumentation.
-            "//@ ignore-cross-compile",
-        ];
-        // Process the extra implied directives, with a dummy line number of 0.
-        for directive_str in extra_directives {
-            let directive_line = line_directive(testfile, LineNumber::ZERO, directive_str)
-                .unwrap_or_else(|| panic!("bad extra-directive line: {directive_str:?}"));
-            it(&directive_line);
+            it(&synthetic("ignore-cross-compile"))?;
         }
+        TestMode::Codegen if !file_directives.has_explicit_no_std_core_attribute => {
+            it(&synthetic("needs-target-std"))?;
+        }
+        TestMode::Ui if config.parallel_frontend_enabled() => {
+            it(&synthetic("compare-output-by-lines"))?;
+        }
+        _ => {}
     }
 
-    // Note: affects all codegen test suites under test mode `codegen`, e.g. `codegen-llvm`.
-    //
-    // Codegen tests automatically receive implied `//@ needs-target-std`, unless
-    // `#![no_std]`/`#![no_core]` attribute was explicitly seen. The rationale is basically to avoid
-    // having to manually maintain a bunch of `//@ needs-target-std` directives esp. for targets
-    // tested/built out-of-tree.
-    if mode == TestMode::Codegen && !file_directives.has_explicit_no_std_core_attribute {
-        let implied_needs_target_std_line =
-            line_directive(testfile, LineNumber::ZERO, "//@ needs-target-std")
-                .expect("valid `needs-target-std` directive line");
-        it(&implied_needs_target_std_line);
-    }
-
-    for directive_line in &file_directives.lines {
-        it(directive_line);
-    }
+    file_directives.lines.iter().try_for_each(it)
 }
 
 impl Config {
-    fn parse_and_update_revisions(&self, line: &DirectiveLine<'_>, existing: &mut Vec<String>) {
-        const FORBIDDEN_REVISION_NAMES: [&str; 2] = [
-            // `//@ revisions: true false` Implying `--cfg=true` and `--cfg=false` makes it very
-            // weird for the test, since if the test writer wants a cfg of the same revision name
-            // they'd have to use `cfg(r#true)` and `cfg(r#false)`.
-            "true", "false",
-        ];
-
+    fn parse_and_update_revisions<'a>(
+        &self,
+        line: &DirectiveLine<'a>,
+        existing: &mut Vec<String>,
+    ) -> Result<(), RevisionsParseError<'a>> {
         const FILECHECK_FORBIDDEN_REVISION_NAMES: [&str; 9] =
             ["CHECK", "COM", "NEXT", "SAME", "EMPTY", "NOT", "COUNT", "DAG", "LABEL"];
 
-        if let Some(raw) = self.parse_name_value_directive(line, "revisions") {
-            let &DirectiveLine { file_path: testfile, .. } = line;
+        use RevisionsParseError as Error;
+        use RevisionsParseErrorKind as ErrorKind;
 
-            if self.mode == TestMode::RunMake {
-                panic!("`run-make` mode tests do not support revisions: {}", testfile);
-            }
+        let error = |kind| Err(Error { kind, location: line.location });
 
-            let mut duplicates: HashSet<_> = existing.iter().cloned().collect();
-            for revision in raw.split_whitespace() {
-                if !duplicates.insert(revision.to_string()) {
-                    panic!("duplicate revision: `{}` in line `{}`: {}", revision, raw, testfile);
-                }
+        let Some(value) = self.parse_name_value_directive(line, "revisions") else { return Ok(()) };
 
-                if FORBIDDEN_REVISION_NAMES.contains(&revision) {
-                    panic!(
-                        "revision name `{revision}` is not permitted: `{}` in line `{}`: {}",
-                        revision, raw, testfile
-                    );
-                }
-
-                if matches!(self.mode, TestMode::Assembly | TestMode::Codegen | TestMode::MirOpt)
-                    && FILECHECK_FORBIDDEN_REVISION_NAMES.contains(&revision)
-                {
-                    panic!(
-                        "revision name `{revision}` is not permitted in a test suite that uses \
-                        `FileCheck` annotations as it is confusing when used as custom `FileCheck` \
-                        prefix: `{revision}` in line `{}`: {}",
-                        raw, testfile
-                    );
-                }
-
-                existing.push(revision.to_string());
-            }
+        if self.mode == TestMode::RunMake {
+            return error(ErrorKind::UnsupportedByRunMakeMode);
         }
+
+        if let Some(revision) = line.revision {
+            return error(ErrorKind::Conditional(revision));
+        }
+
+        if value.contains(',') {
+            return error(ErrorKind::CommaSeparated(value));
+        }
+
+        let mut duplicates: HashSet<_> = existing.iter().cloned().collect();
+        for revision in value.split_whitespace() {
+            if !is_valid_revision_name(revision) {
+                return error(ErrorKind::InvalidRevisionName(revision.to_owned()));
+            }
+
+            if !duplicates.insert(revision.to_string()) {
+                return error(ErrorKind::DuplicateRevisions(revision.to_owned()));
+            }
+
+            if matches!(self.mode, TestMode::Assembly | TestMode::Codegen | TestMode::MirOpt)
+                && FILECHECK_FORBIDDEN_REVISION_NAMES.contains(&revision)
+            {
+                return error(ErrorKind::ForbiddenFileCheckRevisionName(revision.to_owned()));
+            }
+
+            existing.push(revision.to_string());
+        }
+
+        Ok(())
     }
 
     fn parse_env(nv: String) -> (String, String) {
@@ -678,10 +625,14 @@ impl Config {
     }
 
     fn parse_pp_exact(&self, line: &DirectiveLine<'_>) -> Option<Utf8PathBuf> {
-        if let Some(s) = self.parse_name_value_directive(line, "pp-exact") {
+        // Unusually, `//@ pp-exact` can be used with or without a colon, so to avoid a panic
+        // in the parse method we need to make sure there is a colon before calling it.
+        if let Some(DirectivePayload::Value(_)) = line.payload
+            && let Some(s) = self.parse_name_value_directive(line, "pp-exact")
+        {
             Some(Utf8PathBuf::from(&s))
         } else if self.parse_name_directive(line, "pp-exact") {
-            line.file_path.file_name().map(Utf8PathBuf::from)
+            line.location.file_path.file_name().map(Utf8PathBuf::from)
         } else {
             None
         }
@@ -698,8 +649,11 @@ impl Config {
             _ => return None,
         };
 
-        let Some((regex, replacement)) = line.value_after_colon().and_then(parse_normalize_rule)
-        else {
+        let rule = match line.payload {
+            Some(DirectivePayload::Value(rule)) => parse_normalize_rule(rule),
+            _ => None,
+        };
+        let Some((regex, replacement)) = rule else {
             error!("couldn't parse custom normalization rule: `{}`", line.display());
             help!("expected syntax is: `{name}: \"REGEX\" -> \"REPLACEMENT\"`");
             panic!("invalid normalization rule detected");
@@ -708,10 +662,15 @@ impl Config {
     }
 
     fn parse_name_directive(&self, line: &DirectiveLine<'_>, directive: &str) -> bool {
-        // FIXME(Zalathar): Ideally, this should raise an error if a name-only
-        // directive is followed by a colon, since that's the wrong syntax.
-        // But we would need to fix tests that rely on the current behaviour.
-        line.name == directive
+        if line.name != directive {
+            return false;
+        }
+
+        if let Some(DirectivePayload::Value(_)) = line.payload {
+            panic!("directive `{directive}` must not be followed by a colon at {}", line.location);
+        }
+
+        true
     }
 
     fn parse_name_value_directive(
@@ -719,21 +678,21 @@ impl Config {
         line: &DirectiveLine<'_>,
         directive: &str,
     ) -> Option<String> {
-        let &DirectiveLine { file_path, line_number, .. } = line;
-
         if line.name != directive {
             return None;
         };
 
-        // FIXME(Zalathar): This silently discards directives with a matching
-        // name but no colon. Unfortunately, some directives (e.g. "pp-exact")
-        // currently rely on _not_ panicking here.
-        let value = line.value_after_colon()?;
+        let Some(DirectivePayload::Value(value)) = line.payload else {
+            panic!(
+                "directive `{directive}` must be followed by a colon and value at {}",
+                line.location
+            );
+        };
         debug!("{}: {}", directive, value);
         let value = expand_variables(value.to_owned(), self);
 
         if value.is_empty() {
-            error!("{file_path}:{line_number}: empty value for directive `{directive}`");
+            error!("empty value for directive `{directive}` at {}", line.location);
             help!("expected syntax is: `{directive}: value`");
             panic!("empty directive value detected");
         }
@@ -746,15 +705,14 @@ impl Config {
         *value = *value || self.parse_name_directive(line, directive);
     }
 
-    fn set_name_value_directive<T>(
+    fn set_name_value_directive(
         &self,
         line: &DirectiveLine<'_>,
         directive: &str,
-        value: &mut Option<T>,
-        parse: impl FnOnce(String) -> T,
+        value: &mut Option<String>,
     ) {
         if value.is_none() {
-            *value = self.parse_name_value_directive(line, directive).map(parse);
+            *value = self.parse_name_value_directive(line, directive);
         }
     }
 
@@ -768,6 +726,78 @@ impl Config {
         if let Some(value) = self.parse_name_value_directive(line, directive).map(parse) {
             values.push(value);
         }
+    }
+}
+
+fn is_valid_revision_name(name: &str) -> bool {
+    // `true` and `false` are banned since they would imply `--cfg=true` and `--cfg=false`,
+    // respectively, which would need to be written as `r#true` and `r#false`, respectively,
+    // in `cfg` conditions which would be quite weird.
+
+    name.chars().all(|char| char == '-' || char == '_' || char.is_ascii_alphanumeric())
+        && !matches!(name, "" | "false" | "true")
+}
+
+const DESCR_OF_VALID_REVISION_NAMES: &str =
+    "a non-empty string of alphanumeric characters, `_` and `-` except `false` and `true`";
+
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
+pub(crate) struct RevisionsParseError<'a> {
+    kind: RevisionsParseErrorKind<'a>,
+    location: Location<'a>,
+}
+
+#[cfg_attr(test, derive(PartialEq, Eq, Debug))]
+enum RevisionsParseErrorKind<'a> {
+    Conditional(&'a str),
+    UnsupportedByRunMakeMode,
+    CommaSeparated(String),
+    InvalidRevisionName(String),
+    ForbiddenFileCheckRevisionName(String),
+    DuplicateRevisions(String),
+}
+
+impl RevisionsParseError<'_> {
+    // FIXME: Just report the error, poison the context and keep going.
+    pub(crate) fn raise_fatal(self) -> ! {
+        let title = |message: &str| crate::error!("{message} at {}", self.location);
+
+        match self.kind {
+            RevisionsParseErrorKind::Conditional(revision) => {
+                title(&format!(
+                    "the `revisions` directive itself cannot be dependent on revisions"
+                ));
+                help!("remove the revision condition `[{revision}]` from the directive");
+            }
+            RevisionsParseErrorKind::UnsupportedByRunMakeMode => {
+                title("`run-make` mode tests do not support revisions");
+            }
+            RevisionsParseErrorKind::CommaSeparated(value) => {
+                title("found commas in the list of declared revisions");
+                help!("the revisions have to be separated by whitespace, not by commas");
+                let list: Vec<_> = value.split(',').map(|revision| revision.trim()).collect();
+                if list.iter().all(|revision| is_valid_revision_name(revision)) {
+                    let list = list.join(" ");
+                    help!("rewrite the directive to `//@ revisions: {list}`");
+                }
+            }
+            RevisionsParseErrorKind::InvalidRevisionName(revision) => {
+                title(&format!("`{revision}` is not a valid revision name"));
+                help!("the name has to be {DESCR_OF_VALID_REVISION_NAMES}");
+            }
+            RevisionsParseErrorKind::DuplicateRevisions(revision) => {
+                title(&format!("duplicate revision `{revision}`"));
+            }
+            RevisionsParseErrorKind::ForbiddenFileCheckRevisionName(revision) => {
+                title(&format!(
+                    "revision name `{revision}` is not permitted in a test suite that uses \
+                    `FileCheck` annotations as it is confusing when used as custom `FileCheck` \
+                    prefix"
+                ));
+            }
+        }
+
+        panic!("fatal error")
     }
 }
 
@@ -838,7 +868,6 @@ fn parse_normalize_rule(raw_value: &str) -> Option<(String, String)> {
     let captures = static_regex!(
         r#"(?x) # (verbose mode regex)
         ^
-        \s*                     # (leading whitespace)
         "(?<regex>[^"]*)"       # "REGEX"
         \s+->\s+                # ->
         "(?<replacement>[^"]*)" # "REPLACEMENT"
@@ -864,7 +893,7 @@ fn parse_normalize_rule(raw_value: &str) -> Option<(String, String)> {
 /// error handling strategy.
 ///
 /// FIXME(jieyouxu): improve error handling
-pub fn extract_llvm_version(version: &str) -> Version {
+pub(crate) fn extract_llvm_version(version: &str) -> Version {
     // The version substring we're interested in usually looks like the `1.2.3`, without any of the
     // fancy suffix like `-rc1` or `meow`.
     let version = version.trim();
@@ -887,7 +916,7 @@ pub fn extract_llvm_version(version: &str) -> Version {
     }
 }
 
-pub fn extract_llvm_version_from_binary(binary_path: &str) -> Option<Version> {
+pub(crate) fn extract_llvm_version_from_binary(binary_path: &str) -> Option<Version> {
     let output = Command::new(binary_path).arg("--version").output().ok()?;
     if !output.status.success() {
         return None;
@@ -939,24 +968,44 @@ pub(crate) fn make_test_description(
     config: &Config,
     cache: &DirectivesCache,
     name: String,
-    path: &Utf8Path,
     filterable_path: &Utf8Path,
     file_directives: &FileDirectives<'_>,
-    test_revision: Option<&str>,
+    variant: &TestVariant,
     poisoned: &mut bool,
     aux_props: &mut AuxProps,
 ) -> CollectedTestDesc {
-    let mut ignore = false;
-    let mut ignore_message = None;
+    let mut ignore_message: Option<Cow<'static, str>> = None;
     let mut should_fail = false;
 
-    // Scan through the test file to handle `ignore-*`, `only-*`, and `needs-*` directives.
-    iter_directives(
-        config.mode,
-        file_directives,
-        &mut |ln @ &DirectiveLine { line_number, .. }| {
-            if !ln.applies_to_test_revision(test_revision) {
-                return;
+    // Perform a per-file (rather than per-line) ignore decision to skip running debuginfo tests
+    // if we don't have a debugger for them available.
+    // We do this to materialize debuginfo tests for each debugger and explicitly ignore
+    // the variants that are not supported in our environment.
+    if let Some(debugger) = variant.debugger.as_ref() {
+        match debugger {
+            Debugger::Cdb => {
+                if let Some(msg) = check_cdb_support(config) {
+                    ignore_message = Some(Cow::Owned(msg));
+                }
+            }
+            Debugger::Gdb => {
+                if let Some(msg) = check_gdb_support(config) {
+                    ignore_message = Some(Cow::Owned(msg));
+                }
+            }
+            Debugger::Lldb => {
+                if let Some(msg) = check_lldb_support(config) {
+                    ignore_message = Some(Cow::Owned(msg));
+                }
+            }
+        }
+    }
+
+    if ignore_message.is_none() {
+        // Scan through the test file to handle `ignore-*`, `only-*`, and `needs-*` directives.
+        iter_directives(config, file_directives, |ln| -> Result<(), !> {
+            if !ln.applies_to_test_revision(variant.revision()) {
+                return Ok(());
             }
 
             // Parse `aux-*` directives, for use by up-to-date checks.
@@ -966,13 +1015,12 @@ pub(crate) fn make_test_description(
                 ($e:expr) => {
                     match $e {
                         IgnoreDecision::Ignore { reason } => {
-                            ignore = true;
                             ignore_message = Some(reason.into());
                         }
                         IgnoreDecision::Error { message } => {
-                            error!("{path}:{line_number}: {message}");
+                            error!("{message} at {}", ln.location);
                             *poisoned = true;
-                            return;
+                            return Ok(());
                         }
                         IgnoreDecision::Continue => {}
                     }
@@ -985,9 +1033,11 @@ pub(crate) fn make_test_description(
             decision!(ignore_llvm(config, ln));
             decision!(ignore_backends(config, ln));
             decision!(needs_backends(config, ln));
-            decision!(ignore_cdb(config, ln));
-            decision!(ignore_gdb(config, ln));
-            decision!(ignore_lldb(config, ln));
+            decision!(ignore_unsupported_backend_target(config, ln));
+            decision!(ignore_cdb(config, variant, ln));
+            decision!(ignore_gdb(config, variant, ln));
+            decision!(ignore_lldb(config, variant, ln));
+            decision!(ignore_parallel_frontend(config, ln));
 
             if config.target == "wasm32-unknown-unknown"
                 && config.parse_name_directive(ln, directives::CHECK_RUN_RESULTS)
@@ -998,8 +1048,10 @@ pub(crate) fn make_test_description(
             }
 
             should_fail |= config.parse_name_directive(ln, "should-fail");
-        },
-    );
+
+            Ok(())
+        });
+    }
 
     // The `should-fail` annotation doesn't apply to pretty tests,
     // since we run the pretty printer across all tests by default.
@@ -1013,20 +1065,53 @@ pub(crate) fn make_test_description(
     CollectedTestDesc {
         name,
         filterable_path: filterable_path.to_owned(),
-        ignore,
         ignore_message,
         should_fail,
     }
 }
 
-fn ignore_cdb(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
-    if config.debugger != Some(Debugger::Cdb) {
-        return IgnoreDecision::Continue;
+/// Returns `None` if CDB is available, otherwise returns an ignore message.
+fn check_cdb_support(config: &Config) -> Option<String> {
+    if config.cdb.is_none() { Some("cdb is not available".to_string()) } else { None }
+}
+
+/// Returns `None` if GDB is available, otherwise returns an ignore message.
+fn check_gdb_support(config: &Config) -> Option<String> {
+    if config.gdb_version.is_none() {
+        return Some("gdb is not available".to_string());
+    }
+
+    if config.matches_env("msvc") {
+        return Some("gdb tests do not run on msvc".to_string());
+    }
+
+    if config.remote_test_client.is_some() && !config.target.contains("android") {
+        return Some("gdb tests are not available when testing with remote".to_string());
+    }
+    None
+}
+
+/// Returns `None` if LLDB is available, otherwise returns an ignore message.
+fn check_lldb_support(config: &Config) -> Option<String> {
+    if config.lldb.is_none() { Some("lldb is not available".to_string()) } else { None }
+}
+
+fn ignore_cdb(config: &Config, variant: &TestVariant, line: &DirectiveLine<'_>) -> IgnoreDecision {
+    if variant.debugger != Some(Debugger::Cdb) {
+        return if line.name == "only-cdb" {
+            IgnoreDecision::Ignore { reason: "debugger is not cdb".to_string() }
+        } else {
+            IgnoreDecision::Continue
+        };
+    }
+
+    if line.name == "ignore-cdb" {
+        return IgnoreDecision::Ignore { reason: "debugger is cdb".to_string() };
     }
 
     if let Some(actual_version) = config.cdb_version {
         if line.name == "min-cdb-version"
-            && let Some(rest) = line.value_after_colon().map(str::trim)
+            && let Some(DirectivePayload::Value(rest)) = line.payload
         {
             let min_version = extract_cdb_version(rest).unwrap_or_else(|| {
                 panic!("couldn't parse version range: {:?}", rest);
@@ -1044,14 +1129,22 @@ fn ignore_cdb(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
     IgnoreDecision::Continue
 }
 
-fn ignore_gdb(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
-    if config.debugger != Some(Debugger::Gdb) {
-        return IgnoreDecision::Continue;
+fn ignore_gdb(config: &Config, variant: &TestVariant, line: &DirectiveLine<'_>) -> IgnoreDecision {
+    if variant.debugger != Some(Debugger::Gdb) {
+        return if line.name == "only-gdb" {
+            IgnoreDecision::Ignore { reason: "debugger is not gdb".to_string() }
+        } else {
+            IgnoreDecision::Continue
+        };
+    }
+
+    if line.name == "ignore-gdb" {
+        return IgnoreDecision::Ignore { reason: "debugger is gdb".to_string() };
     }
 
     if let Some(actual_version) = config.gdb_version {
         if line.name == "min-gdb-version"
-            && let Some(rest) = line.value_after_colon().map(str::trim)
+            && let Some(DirectivePayload::Value(rest)) = line.payload
         {
             let (start_ver, end_ver) = extract_version_range(rest, extract_gdb_version)
                 .unwrap_or_else(|| {
@@ -1069,7 +1162,7 @@ fn ignore_gdb(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
                 };
             }
         } else if line.name == "ignore-gdb-version"
-            && let Some(rest) = line.value_after_colon().map(str::trim)
+            && let Some(DirectivePayload::Value(rest)) = line.payload
         {
             let (min_version, max_version) = extract_version_range(rest, extract_gdb_version)
                 .unwrap_or_else(|| {
@@ -1096,39 +1189,69 @@ fn ignore_gdb(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
     IgnoreDecision::Continue
 }
 
-fn ignore_lldb(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
-    if config.debugger != Some(Debugger::Lldb) {
-        return IgnoreDecision::Continue;
+fn ignore_lldb(config: &Config, variant: &TestVariant, line: &DirectiveLine<'_>) -> IgnoreDecision {
+    if variant.debugger != Some(Debugger::Lldb) {
+        return if line.name == "only-lldb" {
+            IgnoreDecision::Ignore { reason: "debugger is not lldb".to_string() }
+        } else {
+            IgnoreDecision::Continue
+        };
     }
 
-    if let Some(actual_version) = config.lldb_version {
-        if line.name == "min-lldb-version"
-            && let Some(rest) = line.value_after_colon().map(str::trim)
-        {
-            let min_version = rest.parse().unwrap_or_else(|e| {
-                panic!("Unexpected format of LLDB version string: {}\n{:?}", rest, e);
-            });
-            // Ignore if actual version is smaller the minimum required
-            // version
-            if actual_version < min_version {
-                return IgnoreDecision::Ignore {
-                    reason: format!("ignored when the LLDB version is {rest}"),
+    if line.name == "ignore-lldb" {
+        return IgnoreDecision::Ignore { reason: "debugger is lldb".to_string() };
+    }
+
+    if let Some(actual_version) = &config.lldb_version {
+        match (line.name, actual_version) {
+            ("min-apple-lldb-version", LldbVersion::Apple(vers)) => {
+                let Some(DirectivePayload::Value(rest)) = line.payload else {
+                    return IgnoreDecision::Continue;
                 };
+
+                let LldbVersion::Apple(min_vers) = LldbVersion::apple_from_str(rest) else {
+                    unreachable!()
+                };
+
+                if vers < &min_vers {
+                    return IgnoreDecision::Ignore {
+                        reason: format!(
+                            "ignored when the Apple LLDB version is {}.{}.{}.{}",
+                            vers[0], vers[1], vers[2], vers[3]
+                        ),
+                    };
+                }
             }
-        }
+            ("min-llvm-lldb-version", LldbVersion::Llvm(vers)) => {
+                let Some(DirectivePayload::Value(rest)) = line.payload else {
+                    return IgnoreDecision::Continue;
+                };
+
+                let LldbVersion::Llvm(min_vers) = LldbVersion::llvm_from_str(rest) else {
+                    unreachable!()
+                };
+
+                if vers < &min_vers {
+                    return IgnoreDecision::Ignore {
+                        reason: format!(
+                            "ignored when the LLDB version is {}.{}.{}",
+                            vers.major, vers.minor, vers.patch
+                        ),
+                    };
+                }
+            }
+            _ => {}
+        };
     }
     IgnoreDecision::Continue
 }
 
 fn ignore_backends(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
-    let path = line.file_path;
     if let Some(backends_to_ignore) = config.parse_name_value_directive(line, "ignore-backends") {
-        for backend in backends_to_ignore.split_whitespace().map(|backend| {
-            match CodegenBackend::try_from(backend) {
-                Ok(backend) => backend,
-                Err(error) => {
-                    panic!("Invalid ignore-backends value `{backend}` in `{path}`: {error}")
-                }
+        for backend in backends_to_ignore.split_whitespace().map(|backend| match backend.parse() {
+            Ok(backend) => backend,
+            Err(error) => {
+                panic!("invalid ignore-backends value `{backend}`: {error} at {}", line.location)
             }
         }) {
             if !config.bypass_ignore_backends && config.default_codegen_backend == backend {
@@ -1142,14 +1265,13 @@ fn ignore_backends(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision 
 }
 
 fn needs_backends(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
-    let path = line.file_path;
     if let Some(needed_backends) = config.parse_name_value_directive(line, "needs-backends") {
         if !needed_backends
             .split_whitespace()
-            .map(|backend| match CodegenBackend::try_from(backend) {
+            .map(|backend| match backend.parse() {
                 Ok(backend) => backend,
                 Err(error) => {
-                    panic!("Invalid needs-backends value `{backend}` in `{path}`: {error}")
+                    panic!("invalid needs-backends value `{backend}`: {error} at {}", line.location)
                 }
             })
             .any(|backend| config.default_codegen_backend == backend)
@@ -1165,8 +1287,37 @@ fn needs_backends(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
     IgnoreDecision::Continue
 }
 
+/// When using the GCC backend, ignore tests for which we did not find a libgccjit.so.
+fn ignore_unsupported_backend_target(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
+    if config.default_codegen_backend != CodegenBackend::Gcc {
+        return IgnoreDecision::Continue;
+    }
+
+    let Some(compile_flags) = config.parse_name_value_directive(line, "compile-flags") else {
+        return IgnoreDecision::Continue;
+    };
+
+    // See if this line sets a `--target=...`
+    let Some((_, rest)) = compile_flags.split_once("--target") else {
+        return IgnoreDecision::Continue;
+    };
+    let Some(target) = rest.trim_start_matches([' ', '=']).split_whitespace().next() else {
+        return IgnoreDecision::Continue;
+    };
+
+    if target != "x86_64-unknown-linux-gnu" {
+        IgnoreDecision::Ignore {
+            reason: format!(
+                "backend `{}` cannot build for target `{target}`",
+                config.default_codegen_backend.as_str()
+            ),
+        }
+    } else {
+        IgnoreDecision::Continue
+    }
+}
+
 fn ignore_llvm(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
-    let path = line.file_path;
     if let Some(needed_components) =
         config.parse_name_value_directive(line, "needs-llvm-components")
     {
@@ -1178,7 +1329,8 @@ fn ignore_llvm(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
             if env::var_os("COMPILETEST_REQUIRE_ALL_LLVM_COMPONENTS").is_some() {
                 panic!(
                     "missing LLVM component {missing_component}, \
-                    and COMPILETEST_REQUIRE_ALL_LLVM_COMPONENTS is set: {path}",
+                    and COMPILETEST_REQUIRE_ALL_LLVM_COMPONENTS is set: {}",
+                    line.location
                 );
             }
             return IgnoreDecision::Ignore {
@@ -1270,6 +1422,17 @@ fn ignore_llvm(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
     IgnoreDecision::Continue
 }
 
+fn ignore_parallel_frontend(config: &Config, line: &DirectiveLine<'_>) -> IgnoreDecision {
+    if config.parallel_frontend_enabled()
+        && config.parse_name_directive(line, "ignore-parallel-frontend")
+    {
+        return IgnoreDecision::Ignore {
+            reason: "ignored when the parallel frontend is enabled".into(),
+        };
+    }
+    IgnoreDecision::Continue
+}
+
 enum IgnoreDecision {
     Ignore { reason: String },
     Continue,
@@ -1278,14 +1441,15 @@ enum IgnoreDecision {
 
 fn parse_edition_range(config: &Config, line: &DirectiveLine<'_>) -> Option<EditionRange> {
     let raw = config.parse_name_value_directive(line, "edition")?;
-    let &DirectiveLine { file_path: testfile, line_number, .. } = line;
 
     // Edition range is half-open: `[lower_bound, upper_bound)`
     if let Some((lower_bound, upper_bound)) = raw.split_once("..") {
         Some(match (maybe_parse_edition(lower_bound), maybe_parse_edition(upper_bound)) {
             (Some(lower_bound), Some(upper_bound)) if upper_bound <= lower_bound => {
                 fatal!(
-                    "{testfile}:{line_number}: the left side of `//@ edition` cannot be greater than or equal to the right side"
+                    "the left side of `//@ edition` cannot be greater than or equal to \
+                    the right side at {}",
+                    line.location
                 );
             }
             (Some(lower_bound), Some(upper_bound)) => {
@@ -1294,19 +1458,18 @@ fn parse_edition_range(config: &Config, line: &DirectiveLine<'_>) -> Option<Edit
             (Some(lower_bound), None) => EditionRange::RangeFrom(lower_bound),
             (None, Some(_)) => {
                 fatal!(
-                    "{testfile}:{line_number}: `..edition` is not a supported range in `//@ edition`"
+                    "`..edition` is not a supported range in `//@ edition` at {}",
+                    line.location
                 );
             }
             (None, None) => {
-                fatal!("{testfile}:{line_number}: `..` is not a supported range in `//@ edition`");
+                fatal!("`..` is not a supported range in `//@ edition` at {}", line.location);
             }
         })
     } else {
         match maybe_parse_edition(&raw) {
             Some(edition) => Some(EditionRange::Exact(edition)),
-            None => {
-                fatal!("{testfile}:{line_number}: empty value for `//@ edition`");
-            }
+            None => fatal!("empty value for `//@ edition` at {}", line.location),
         }
     }
 }

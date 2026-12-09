@@ -63,7 +63,10 @@ impl<'a> FmtVisitor<'a> {
         let config = self.config;
         self.format_missing_inner(end, |this, last_snippet, snippet| {
             this.push_str(last_snippet.trim_end());
-            if last_snippet == snippet && !this.output_at_start() {
+            if last_snippet == snippet
+                && !this.output_at_start()
+                && !out_of_file_lines_range!(this, mk_sp(this.last_pos, end))
+            {
                 // No new lines in the snippet.
                 this.push_str("\n");
             }
@@ -100,7 +103,11 @@ impl<'a> FmtVisitor<'a> {
         let snippet = self.snippet(span);
 
         // Do nothing for spaces in the beginning of the file
-        if start == BytePos(0) && end.0 as usize == snippet.len() && snippet.trim().is_empty() {
+        if start == BytePos(0)
+            && end.0 as usize == snippet.len()
+            && snippet.trim().is_empty()
+            && !out_of_file_lines_range!(self, span)
+        {
             return;
         }
 
@@ -206,7 +213,8 @@ impl<'a> FmtVisitor<'a> {
                 // 2: blank lines.
                 self.push_vertical_spaces(newline_count);
                 status.cur_line += newline_count;
-                status.line_start = offset + lf_count + crlf_count * 2;
+                // To avoid any issues with whitespace unicode chars just add the len of the slice
+                status.line_start = offset + subslice.len()
             } else {
                 // 3: code which we failed to format or which is not within file-lines range.
                 self.process_missing_code(&mut status, snippet, subslice, offset, file_name);
@@ -258,16 +266,24 @@ impl<'a> FmtVisitor<'a> {
             self.block_indent
         } else {
             self.push_str(" ");
-            Indent::from_width(self.config, last_line_width(&self.buffer))
+            Indent::from_width(
+                self.config,
+                last_line_width(&self.buffer, self.config.tab_spaces()),
+            )
         };
 
-        let comment_width = ::std::cmp::min(
-            self.config.comment_width(),
-            self.config.max_width() - self.block_indent.width(),
-        );
-        let comment_shape = Shape::legacy(comment_width, comment_indent);
+        let comment_shape = Shape::indented(comment_indent, self.config).comment(self.config);
 
-        if on_same_line {
+        // Style Edition 2024 has stable behavior where first line is preserved for
+        // trailing block comments. We preserve SE 2024 stable behavior here but rewrite
+        // block comment as a whole on SE 2027+, or in case where SE 2024 was producing
+        // broken code.
+        let can_preserve_first_line = subslice.starts_with("//")
+            || (self.config.style_edition() == StyleEdition::Edition2024
+                && !self.config.wrap_comments()
+                && !self.config.normalize_comments());
+
+        if on_same_line && can_preserve_first_line {
             match subslice.find('\n') {
                 None => {
                     self.push_str(subslice);
@@ -349,18 +365,27 @@ impl<'a> FmtVisitor<'a> {
 
                 status.cur_line += 1;
                 status.line_start = i + 1;
-            } else if c.is_whitespace() && status.last_wspace.is_none() {
-                status.last_wspace = Some(i);
+            } else if c.is_whitespace() {
+                status.last_wspace.get_or_insert(i);
             } else {
                 status.last_wspace = None;
             }
         }
 
-        let remaining = snippet[status.line_start..subslice.len() + offset].trim();
-        if !remaining.is_empty() {
-            self.push_str(&self.block_indent.to_string(self.config));
-            self.push_str(remaining);
-            status.line_start = subslice.len() + offset;
+        let mut remaining = &snippet[status.line_start..subslice.len() + offset];
+        status.line_start = subslice.len() + offset;
+
+        let skip_this_line = !self
+            .config
+            .file_lines()
+            .contains_line(file_name, status.cur_line);
+        if !skip_this_line {
+            remaining = remaining.trim();
+            if !remaining.is_empty() {
+                self.push_str(&self.block_indent.to_string(self.config));
+            }
         }
+
+        self.push_str(remaining);
     }
 }

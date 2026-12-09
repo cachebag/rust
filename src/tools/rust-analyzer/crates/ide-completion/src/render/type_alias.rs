@@ -7,7 +7,7 @@ use syntax::{SmolStr, ToSmolStr};
 use crate::{item::CompletionItem, render::RenderContext};
 
 pub(crate) fn render_type_alias(
-    ctx: RenderContext<'_>,
+    ctx: RenderContext<'_, '_>,
     type_alias: hir::TypeAlias,
 ) -> Option<CompletionItem> {
     let _p = tracing::info_span!("render_type_alias").entered();
@@ -15,7 +15,7 @@ pub(crate) fn render_type_alias(
 }
 
 pub(crate) fn render_type_alias_with_eq(
-    ctx: RenderContext<'_>,
+    ctx: RenderContext<'_, '_>,
     type_alias: hir::TypeAlias,
 ) -> Option<CompletionItem> {
     let _p = tracing::info_span!("render_type_alias_with_eq").entered();
@@ -23,7 +23,7 @@ pub(crate) fn render_type_alias_with_eq(
 }
 
 fn render(
-    ctx: RenderContext<'_>,
+    ctx: RenderContext<'_, '_>,
     type_alias: hir::TypeAlias,
     with_eq: bool,
 ) -> Option<CompletionItem> {
@@ -47,9 +47,15 @@ fn render(
         ctx.completion.edition,
     );
     item.set_documentation(ctx.docs(type_alias))
-        .set_deprecated(ctx.is_deprecated(type_alias) || ctx.is_deprecated_assoc_item(type_alias))
+        .set_deprecated(ctx.is_deprecated(type_alias, type_alias.as_assoc_item(db)))
         .detail(detail)
-        .set_relevance(ctx.completion_relevance());
+        .set_relevance(crate::CompletionRelevance {
+            type_match: super::compute_type_match(
+                ctx.completion,
+                &ctx.completion.rebase_ty(&type_alias.ty(db)),
+            ),
+            ..ctx.completion_relevance()
+        });
 
     if let Some(actm) = type_alias.as_assoc_item(db)
         && let Some(trt) = actm.container_or_implemented_trait(db)

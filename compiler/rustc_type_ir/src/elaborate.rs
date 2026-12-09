@@ -4,9 +4,9 @@ use smallvec::smallvec;
 
 use crate::data_structures::HashSet;
 use crate::inherent::*;
-use crate::lang_items::SolverTraitLangItem;
 use crate::outlives::{Component, push_outlives_components};
-use crate::{self as ty, Interner, Upcast as _};
+use crate::visit::TypeVisitableExt;
+use crate::{self as ty, Interner, Region, Unnormalized, Upcast as _};
 
 /// "Elaboration" is the process of identifying all the predicates that
 /// are implied by a source predicate. Currently, this basically means
@@ -19,18 +19,11 @@ pub struct Elaborator<I: Interner, O> {
     stack: Vec<O>,
     visited: HashSet<ty::Binder<I, ty::PredicateKind<I>>>,
     mode: Filter,
-    elaborate_sized: ElaborateSized,
 }
 
 enum Filter {
     All,
     OnlySelf,
-}
-
-#[derive(Eq, PartialEq)]
-enum ElaborateSized {
-    Yes,
-    No,
 }
 
 /// Describes how to elaborate an obligation into a sub-obligation.
@@ -46,21 +39,23 @@ pub trait Elaboratable<I: Interner> {
         &self,
         clause: I::Clause,
         span: I::Span,
-        parent_trait_pred: ty::Binder<I, ty::TraitPredicate<I>>,
+        parent_trait_pred: ty::Binder<I, ty::TraitClause<I>>,
         index: usize,
     ) -> Self;
 }
 
 pub struct ClauseWithSupertraitSpan<I: Interner> {
     pub clause: I::Clause,
-    // Span of the supertrait predicatae that lead to this clause.
+    // Span of the supertrait predicate that lead to this clause.
     pub supertrait_span: I::Span,
 }
+
 impl<I: Interner> ClauseWithSupertraitSpan<I> {
     pub fn new(clause: I::Clause, span: I::Span) -> Self {
         ClauseWithSupertraitSpan { clause, supertrait_span: span }
     }
 }
+
 impl<I: Interner> Elaboratable<I> for ClauseWithSupertraitSpan<I> {
     fn predicate(&self) -> <I as Interner>::Predicate {
         self.clause.as_predicate()
@@ -74,7 +69,7 @@ impl<I: Interner> Elaboratable<I> for ClauseWithSupertraitSpan<I> {
         &self,
         clause: <I as Interner>::Clause,
         supertrait_span: <I as Interner>::Span,
-        _parent_trait_pred: crate::Binder<I, crate::TraitPredicate<I>>,
+        _parent_trait_pred: crate::Binder<I, crate::TraitClause<I>>,
         _index: usize,
     ) -> Self {
         ClauseWithSupertraitSpan { clause, supertrait_span }
@@ -85,13 +80,8 @@ pub fn elaborate<I: Interner, O: Elaboratable<I>>(
     cx: I,
     obligations: impl IntoIterator<Item = O>,
 ) -> Elaborator<I, O> {
-    let mut elaborator = Elaborator {
-        cx,
-        stack: Vec::new(),
-        visited: HashSet::default(),
-        mode: Filter::All,
-        elaborate_sized: ElaborateSized::No,
-    };
+    let mut elaborator =
+        Elaborator { cx, stack: Vec::new(), visited: HashSet::default(), mode: Filter::All };
     elaborator.extend_deduped(obligations);
     elaborator
 }
@@ -103,24 +93,24 @@ impl<I: Interner, O: Elaboratable<I>> Elaborator<I, O> {
         // This is necessary to prevent infinite recursion in some
         // cases. One common case is when people define
         // `trait Sized: Sized { }` rather than `trait Sized { }`.
-        self.stack.extend(
-            obligations.into_iter().filter(|o| {
-                self.visited.insert(self.cx.anonymize_bound_vars(o.predicate().kind()))
-            }),
-        );
+        self.stack.extend(obligations.into_iter().filter(|o| {
+            let predicate = o.predicate().kind();
+            // Don't anonymize if we know upfront we don't have to. Somewhere down in
+            // `anonymize_bound_vars` we check for the same the same condition. By doing
+            // it early we save a few cycles, saving up to 0.5% instructions on some benchmarks.
+            let anonymized_predicate = if predicate.skip_binder().has_escaping_bound_vars() {
+                self.cx.anonymize_bound_vars(predicate)
+            } else {
+                predicate
+            };
+            self.visited.insert(anonymized_predicate)
+        }));
     }
 
     /// Filter to only the supertraits of trait predicates, i.e. only the predicates
     /// that have `Self` as their self type, instead of all implied predicates.
     pub fn filter_only_self(mut self) -> Self {
         self.mode = Filter::OnlySelf;
-        self
-    }
-
-    /// Start elaborating `Sized` - reqd during coherence checking, normally skipped to improve
-    /// compiler performance.
-    pub fn elaborate_sized(mut self) -> Self {
-        self.elaborate_sized = ElaborateSized::Yes;
         self
     }
 
@@ -132,24 +122,11 @@ impl<I: Interner, O: Elaboratable<I>> Elaborator<I, O> {
             return;
         };
 
-        // PERF(sized-hierarchy): To avoid iterating over sizedness supertraits in
-        // parameter environments, as an optimisation, sizedness supertraits aren't
-        // elaborated, so check if a `Sized` obligation is being elaborated to a
-        // `MetaSized` obligation and emit it. Candidate assembly and confirmation
-        // are modified to check for the `Sized` subtrait when a `MetaSized` obligation
-        // is present.
-        if self.elaborate_sized == ElaborateSized::No
-            && let Some(did) = clause.as_trait_clause().map(|c| c.def_id())
-            && self.cx.is_trait_lang_item(did, SolverTraitLangItem::Sized)
-        {
-            return;
-        }
-
         let bound_clause = clause.kind();
         match bound_clause.skip_binder() {
             ty::ClauseKind::Trait(data) => {
                 // Negative trait bounds do not imply any supertrait bounds
-                if data.polarity != ty::PredicatePolarity::Positive {
+                if data.polarity != ty::ClausePolarity::Positive {
                     return;
                 }
 
@@ -163,17 +140,20 @@ impl<I: Interner, O: Elaboratable<I>> Elaborator<I, O> {
                         )
                     };
 
-                // Get predicates implied by the trait, or only super predicates if we only care about self predicates.
+                // Get clauses implied by the trait, or only super clauses if we only care
+                // about self clauses.
                 match self.mode {
                     Filter::All => self.extend_deduped(
-                        cx.explicit_implied_predicates_of(data.def_id().into())
+                        cx.explicit_implied_clauses_of(data.def_id().into())
                             .iter_identity()
+                            .map(Unnormalized::skip_norm_wip)
                             .enumerate()
                             .map(map_to_child_clause),
                     ),
                     Filter::OnlySelf => self.extend_deduped(
-                        cx.explicit_super_predicates_of(data.def_id())
+                        cx.explicit_super_clauses_of(data.def_id())
                             .iter_identity()
+                            .map(Unnormalized::skip_norm_wip)
                             .enumerate()
                             .map(map_to_child_clause),
                     ),
@@ -186,12 +166,13 @@ impl<I: Interner, O: Elaboratable<I>> Elaborator<I, O> {
                         elaboratable.child(
                             trait_ref
                                 .to_host_effect_clause(cx, data.constness)
+                                .skip_norm_wip()
                                 .instantiate_supertrait(cx, bound_clause.rebind(data.trait_ref)),
                         )
                     },
                 ),
             ),
-            ty::ClauseKind::TypeOutlives(ty::OutlivesPredicate(ty_max, r_min)) => {
+            ty::ClauseKind::TypeOutlives(ty::OutlivesClause(ty_max, r_min)) => {
                 // We know that `T: 'a` for some type `T`. We can
                 // often elaborate this. For example, if we know that
                 // `[U]: 'a`, that implies that `U: 'a`. Similarly, if
@@ -239,6 +220,7 @@ impl<I: Interner, O: Elaboratable<I>> Elaborator<I, O> {
             ty::ClauseKind::UnstableFeature(_) => {
                 // Nothing to elaborate
             }
+            ty::ClauseKind::CompressedTrait(_) => unreachable!(),
         }
     }
 }
@@ -246,34 +228,34 @@ impl<I: Interner, O: Elaboratable<I>> Elaborator<I, O> {
 fn elaborate_component_to_clause<I: Interner>(
     cx: I,
     component: Component<I>,
-    outlives_region: I::Region,
+    outlives_region: Region<I>,
 ) -> Option<ty::ClauseKind<I>> {
     match component {
         Component::Region(r) => {
             if r.is_bound() {
                 None
             } else {
-                Some(ty::ClauseKind::RegionOutlives(ty::OutlivesPredicate(r, outlives_region)))
+                Some(ty::ClauseKind::RegionOutlives(ty::OutlivesClause(r, outlives_region)))
             }
         }
 
         Component::Param(p) => {
             let ty = Ty::new_param(cx, p);
-            Some(ty::ClauseKind::TypeOutlives(ty::OutlivesPredicate(ty, outlives_region)))
+            Some(ty::ClauseKind::TypeOutlives(ty::OutlivesClause(ty, outlives_region)))
         }
 
         Component::Placeholder(p) => {
             let ty = Ty::new_placeholder(cx, p);
-            Some(ty::ClauseKind::TypeOutlives(ty::OutlivesPredicate(ty, outlives_region)))
+            Some(ty::ClauseKind::TypeOutlives(ty::OutlivesClause(ty, outlives_region)))
         }
 
         Component::UnresolvedInferenceVariable(_) => None,
 
-        Component::Alias(alias_ty) => {
+        Component::Alias(is_rigid, alias_ty) => {
             // We might end up here if we have `Foo<<Bar as Baz>::Assoc>: 'a`.
             // With this, we can deduce that `<Bar as Baz>::Assoc: 'a`.
-            Some(ty::ClauseKind::TypeOutlives(ty::OutlivesPredicate(
-                alias_ty.to_ty(cx),
+            Some(ty::ClauseKind::TypeOutlives(ty::OutlivesClause(
+                alias_ty.to_ty(cx, is_rigid),
                 outlives_region,
             )))
         }
@@ -312,6 +294,9 @@ impl<I: Interner, O: Elaboratable<I>> Iterator for Elaborator<I, O> {
 /// does not compute the full elaborated super-predicates but just the set of def-ids. It is used
 /// to identify which traits may define a given associated type to help avoid cycle errors,
 /// and to make size estimates for vtable layout computation.
+///
+/// rust-analyzer has a query for this, so don't use this function there.
+#[cfg(feature = "nightly")]
 pub fn supertrait_def_ids<I: Interner>(
     cx: I,
     trait_def_id: I::TraitId,
@@ -324,8 +309,12 @@ pub fn supertrait_def_ids<I: Interner>(
     std::iter::from_fn(move || {
         let trait_def_id = stack.pop()?;
 
-        for (predicate, _) in cx.explicit_super_predicates_of(trait_def_id).iter_identity() {
-            if let ty::ClauseKind::Trait(data) = predicate.kind().skip_binder()
+        for (clause, _) in cx
+            .explicit_super_clauses_of(trait_def_id)
+            .iter_identity()
+            .map(Unnormalized::skip_norm_wip)
+        {
+            if let ty::ClauseKind::Trait(data) = clause.kind().skip_binder()
                 && set.insert(data.def_id())
             {
                 stack.push(data.def_id());
@@ -357,12 +346,12 @@ pub struct FilterToTraits<I: Interner, It: Iterator<Item = I::Clause>> {
 }
 
 impl<I: Interner, It: Iterator<Item = I::Clause>> Iterator for FilterToTraits<I, It> {
-    type Item = ty::Binder<I, ty::TraitRef<I>>;
+    type Item = Unnormalized<I, ty::Binder<I, ty::TraitRef<I>>>;
 
-    fn next(&mut self) -> Option<ty::Binder<I, ty::TraitRef<I>>> {
+    fn next(&mut self) -> Option<Self::Item> {
         while let Some(pred) = self.base_iterator.next() {
             if let Some(data) = pred.as_trait_clause() {
-                return Some(data.map_bound(|t| t.trait_ref));
+                return Some(Unnormalized::new_wip(data.map_bound(|t| t.trait_ref)));
             }
         }
         None
@@ -376,12 +365,12 @@ impl<I: Interner, It: Iterator<Item = I::Clause>> Iterator for FilterToTraits<I,
 
 pub fn elaborate_outlives_assumptions<I: Interner>(
     cx: I,
-    assumptions: impl IntoIterator<Item = ty::OutlivesPredicate<I, I::GenericArg>>,
-) -> HashSet<ty::OutlivesPredicate<I, I::GenericArg>> {
+    assumptions: impl IntoIterator<Item = ty::OutlivesClause<I, I::GenericArg>>,
+) -> HashSet<ty::OutlivesClause<I, I::GenericArg>> {
     let mut collected = HashSet::default();
 
-    for ty::OutlivesPredicate(arg1, r2) in assumptions {
-        collected.insert(ty::OutlivesPredicate(arg1, r2));
+    for ty::OutlivesClause(arg1, r2) in assumptions {
+        collected.insert(ty::OutlivesClause(arg1, r2));
         match arg1.kind() {
             // Elaborate the components of an type, since we may have substituted a
             // generic coroutine with a more specific type.
@@ -392,22 +381,25 @@ pub fn elaborate_outlives_assumptions<I: Interner>(
                     match c {
                         Component::Region(r1) => {
                             if !r1.is_bound() {
-                                collected.insert(ty::OutlivesPredicate(r1.into(), r2));
+                                collected.insert(ty::OutlivesClause(r1.into(), r2));
                             }
                         }
 
                         Component::Param(p) => {
                             let ty = Ty::new_param(cx, p);
-                            collected.insert(ty::OutlivesPredicate(ty.into(), r2));
+                            collected.insert(ty::OutlivesClause(ty.into(), r2));
                         }
 
                         Component::Placeholder(p) => {
                             let ty = Ty::new_placeholder(cx, p);
-                            collected.insert(ty::OutlivesPredicate(ty.into(), r2));
+                            collected.insert(ty::OutlivesClause(ty.into(), r2));
                         }
 
-                        Component::Alias(alias_ty) => {
-                            collected.insert(ty::OutlivesPredicate(alias_ty.to_ty(cx).into(), r2));
+                        Component::Alias(is_rigid, alias_ty) => {
+                            collected.insert(ty::OutlivesClause(
+                                alias_ty.to_ty(cx, is_rigid).into(),
+                                r2,
+                            ));
                         }
 
                         Component::UnresolvedInferenceVariable(_) | Component::EscapingAlias(_) => {

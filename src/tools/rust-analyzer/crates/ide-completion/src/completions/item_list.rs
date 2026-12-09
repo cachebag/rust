@@ -9,7 +9,7 @@ pub(crate) mod trait_impl;
 
 pub(crate) fn complete_item_list_in_expr(
     acc: &mut Completions,
-    ctx: &CompletionContext<'_>,
+    ctx: &CompletionContext<'_, '_>,
     path_ctx: &PathCompletionCtx<'_>,
     expr_ctx: &PathExprCtx<'_>,
 ) {
@@ -24,7 +24,7 @@ pub(crate) fn complete_item_list_in_expr(
 
 pub(crate) fn complete_item_list(
     acc: &mut Completions,
-    ctx: &CompletionContext<'_>,
+    ctx: &CompletionContext<'_, '_>,
     path_ctx @ PathCompletionCtx { qualified, .. }: &PathCompletionCtx<'_>,
     kind: &ItemListKind,
 ) {
@@ -72,7 +72,21 @@ pub(crate) fn complete_item_list(
     }
 }
 
-fn add_keywords(acc: &mut Completions, ctx: &CompletionContext<'_>, kind: Option<&ItemListKind>) {
+pub(crate) fn complete_keywords_after_const(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_, '_>,
+) {
+    let mut add_keyword = |kw, snippet| acc.add_keyword_snippet(ctx, kw, snippet);
+
+    add_keyword("fn", "fn $1($2) {\n    $0\n}");
+    add_keyword("unsafe", "unsafe $0");
+}
+
+fn add_keywords(
+    acc: &mut Completions,
+    ctx: &CompletionContext<'_, '_>,
+    kind: Option<&ItemListKind>,
+) {
     let mut add_keyword = |kw, snippet| acc.add_keyword_snippet(ctx, kw, snippet);
 
     let in_item_list = matches!(kind, Some(ItemListKind::SourceFile | ItemListKind::Module) | None);

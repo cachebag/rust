@@ -1,7 +1,7 @@
 //! Module responsible for analyzing the code surrounding the cursor for completion.
 use std::iter;
 
-use hir::{ExpandResult, InFile, Semantics, Type, TypeInfo, Variant};
+use hir::{EnumVariant, ExpandResult, InFile, Semantics, Type, TypeInfo};
 use ide_db::{
     RootDatabase, active_parameter::ActiveParameter, syntax_helpers::node_ext::find_loops,
 };
@@ -22,12 +22,12 @@ use syntax::{
 };
 
 use crate::{
-    completions::postfix::is_in_condition,
+    completions::postfix::{is_in_condition, is_in_value},
     context::{
         AttrCtx, BreakableKind, COMPLETION_MARKER, CompletionAnalysis, DotAccess, DotAccessExprCtx,
-        DotAccessKind, ItemListKind, LifetimeContext, LifetimeKind, NameContext, NameKind,
-        NameRefContext, NameRefKind, ParamContext, ParamKind, PathCompletionCtx, PathExprCtx,
-        PathKind, PatternContext, PatternRefutability, Qualified, QualifierCtx,
+        DotAccessKind, ExpectedInfo, ItemListKind, LifetimeContext, LifetimeKind, NameContext,
+        NameKind, NameRefContext, NameRefKind, ParamContext, ParamKind, PathCompletionCtx,
+        PathExprCtx, PathKind, PatternContext, PatternRefutability, Qualified, QualifierCtx,
         TypeAscriptionTarget, TypeLocation,
     },
 };
@@ -46,7 +46,7 @@ struct ExpansionResult {
 
 pub(super) struct AnalysisResult<'db> {
     pub(super) analysis: CompletionAnalysis<'db>,
-    pub(super) expected: (Option<Type<'db>>, Option<ast::NameOrNameRef>),
+    pub(super) expected: ExpectedInfo<'db>,
     pub(super) qualifier_ctx: QualifierCtx,
     /// the original token of the expanded file
     pub(super) token: SyntaxToken,
@@ -284,9 +284,12 @@ fn expand(
     };
 
     // Expand pseudo-derive expansion aka `derive(Debug$0)`
-    if let Some((orig_attr, spec_attr)) = attrs {
+    if let Some((orig_attr, spec_attr)) = attrs
+        && let Some(orig_meta) = orig_attr.meta()
+    {
+        // FIXME: Support speculative expansion with `cfg_attr`.
         if let (Some(actual_expansion), Some((fake_expansion, fake_mapped_tokens))) = (
-            sema.expand_derive_as_pseudo_attr_macro(&orig_attr),
+            sema.expand_derive_as_pseudo_attr_macro(&orig_meta),
             sema.speculative_expand_derive_as_pseudo_attr_macro(
                 &orig_attr,
                 &spec_attr,
@@ -441,8 +444,7 @@ fn analyze<'db>(
     expansion_result: ExpansionResult,
     original_token: &SyntaxToken,
     self_token: &SyntaxToken,
-) -> Option<(CompletionAnalysis<'db>, (Option<Type<'db>>, Option<ast::NameOrNameRef>), QualifierCtx)>
-{
+) -> Option<(CompletionAnalysis<'db>, ExpectedInfo<'db>, QualifierCtx)> {
     let _p = tracing::info_span!("CompletionContext::analyze").entered();
     let ExpansionResult {
         original_file,
@@ -463,7 +465,9 @@ fn analyze<'db>(
     }
 
     // Overwrite the path kind for derives
-    if let Some((original_file, file_with_fake_ident, offset, origin_attr)) = derive_ctx {
+    if let Some((original_file, file_with_fake_ident, offset, origin_attr)) = derive_ctx
+        && let Some(origin_meta) = origin_attr.meta()
+    {
         if let Some(ast::NameLike::NameRef(name_ref)) =
             find_node_at_offset(&file_with_fake_ident, offset)
         {
@@ -473,7 +477,7 @@ fn analyze<'db>(
             if let NameRefKind::Path(path_ctx) = &mut nameref_ctx.kind {
                 path_ctx.kind = PathKind::Derive {
                     existing_derives: sema
-                        .resolve_derive_macro(&origin_attr)
+                        .resolve_derive_macro(&origin_meta)
                         .into_iter()
                         .flatten()
                         .flatten()
@@ -482,7 +486,7 @@ fn analyze<'db>(
             }
             return Some((
                 CompletionAnalysis::NameRef(nameref_ctx),
-                (None, None),
+                ExpectedInfo::default(),
                 QualifierCtx::default(),
             ));
         }
@@ -490,7 +494,9 @@ fn analyze<'db>(
     }
 
     let Some(name_like) = find_node_at_offset(&speculative_file, speculative_offset) else {
-        let analysis = if let Some(original) = ast::String::cast(original_token.clone()) {
+        let analysis = if let Some(original) = ast::String::cast(original_token.clone())
+            && self_token.parent().is_none_or(|it| !ast::CfgAtom::can_cast(it.kind()))
+        {
             CompletionAnalysis::String { original, expanded: ast::String::cast(self_token.clone()) }
         } else {
             // Fix up trailing whitespace problem
@@ -498,7 +504,7 @@ fn analyze<'db>(
             let token = syntax::algo::skip_trivia_token(self_token.clone(), Direction::Prev)?;
             let p = token.parent()?;
             if p.kind() == SyntaxKind::TOKEN_TREE
-                && p.ancestors().any(|it| it.kind() == SyntaxKind::META)
+                && p.ancestors().any(|it| it.kind() == SyntaxKind::TOKEN_TREE_META)
             {
                 let colon_prefix = previous_non_trivia_token(self_token.clone())
                     .is_some_and(|it| T![:] == it.kind());
@@ -506,7 +512,7 @@ fn analyze<'db>(
                 CompletionAnalysis::UnexpandedAttrTT {
                     fake_attribute_under_caret: fake_ident_token
                         .parent_ancestors()
-                        .find_map(ast::Attr::cast),
+                        .find_map(ast::TokenTreeMeta::cast),
                     colon_prefix,
                     extern_crate: p.ancestors().find_map(ast::ExternCrate::cast),
                 }
@@ -525,11 +531,18 @@ fn analyze<'db>(
                 } else {
                     return None;
                 }
+            } else if find_node_at_offset::<ast::CfgPredicate>(
+                &speculative_file,
+                speculative_offset,
+            )
+            .is_some()
+            {
+                CompletionAnalysis::CfgPredicate
             } else {
                 return None;
             }
         };
-        return Some((analysis, (None, None), QualifierCtx::default()));
+        return Some((analysis, ExpectedInfo::default(), QualifierCtx::default()));
     };
 
     let expected = expected_type_and_name(sema, self_token, &name_like);
@@ -578,13 +591,14 @@ fn expected_type_and_name<'db>(
     sema: &Semantics<'db, RootDatabase>,
     self_token: &SyntaxToken,
     name_like: &ast::NameLike,
-) -> (Option<Type<'db>>, Option<NameOrNameRef>) {
+) -> ExpectedInfo<'db> {
     let token = prev_special_biased_token_at_trivia(self_token.clone());
     let mut node = match token.parent() {
         Some(it) => it,
-        None => return (None, None),
+        None => return ExpectedInfo::default(),
     };
 
+    let mut refs_level = 0;
     let strip_refs = |mut ty: Type<'db>| match name_like {
         ast::NameLike::NameRef(n) => {
             let p = match n.syntax().parent() {
@@ -611,7 +625,7 @@ fn expected_type_and_name<'db>(
                 Some(it) => it,
                 None => return ty,
             };
-            let refs_level = top_syn
+            refs_level = top_syn
                 .ancestors()
                 .skip(1)
                 .map_while(Either::<ast::RefExpr, ast::PrefixExpr>::cast)
@@ -629,13 +643,24 @@ fn expected_type_and_name<'db>(
             }
             for _ in refs_level..0 {
                 cov_mark::hit!(expected_type_fn_param_deref);
-                ty = ty.add_reference(hir::Mutability::Shared);
+                ty = ty.add_reference(sema.db, hir::Mutability::Shared);
             }
             ty
         }
         _ => ty,
     };
 
+    let mut generic_def = None;
+    let mut original_ty = None;
+    let mut rebase_ty = {
+        let node = node.clone();
+        move |ty: hir::Type<'db>| {
+            let def = *generic_def
+                .get_or_insert_with(|| sema.scope(&node).and_then(|scope| scope.generic_def()));
+            def.and_then(|def| ty.try_rebase_into_owner(sema.db, def))
+                .unwrap_or_else(|| ty.instantiate_with_errors(sema.db))
+        }
+    };
     let (ty, name) = loop {
         break match_ast! {
             match node {
@@ -687,6 +712,7 @@ fn expected_type_and_name<'db>(
                         token.clone(),
                     ).map(|ap| {
                         let name = ap.ident().map(NameOrNameRef::Name);
+                        original_ty.get_or_insert(ap.original.map(|it| it.ty().clone()));
                         (Some(ap.ty), name)
                     })
                     .unwrap_or((None, None))
@@ -772,26 +798,36 @@ fn expected_type_and_name<'db>(
                     }.map(TypeInfo::original);
                     (ty, None)
                 },
+                ast::MatchGuard(it) => {
+                    let ty = it.condition().and_then(|e| sema.type_of_expr(&e)).map(TypeInfo::original);
+                    (ty, None)
+                },
                 ast::IdentPat(it) => {
                     cov_mark::hit!(expected_type_if_let_with_leading_char);
                     cov_mark::hit!(expected_type_match_arm_with_leading_char);
                     let ty = sema.type_of_pat(&ast::Pat::from(it)).map(TypeInfo::original);
                     (ty, None)
                 },
+                ast::TupleStructPat(it) => {
+                    let fields = sema.resolve_tuple_struct_pat_fields(&it);
+                    let nr = it.fields().take_while(|it| it.syntax().text_range().end() <= token.text_range().start()).count();
+                    let ty = fields.and_then(|fields| Some(rebase_ty(fields.get(nr)?.1.clone())));
+                    (ty, None)
+                },
                 ast::Fn(it) => {
                     cov_mark::hit!(expected_type_fn_ret_with_leading_char);
                     cov_mark::hit!(expected_type_fn_ret_without_leading_char);
                     let def = sema.to_def(&it);
-                    (def.map(|def| def.ret_type(sema.db)), None)
+                    (def.map(|def| rebase_ty(def.ret_type(sema.db))), None)
                 },
                 ast::ReturnExpr(it) => {
                     let fn_ = sema.ancestors_with_macros(it.syntax().clone())
                         .find_map(Either::<ast::Fn, ast::ClosureExpr>::cast);
                     let ty = fn_.and_then(|f| match f {
-                        Either::Left(f) => Some(sema.to_def(&f)?.ret_type(sema.db)),
+                        Either::Left(f) => Some(rebase_ty(sema.to_def(&f)?.ret_type(sema.db))),
                         Either::Right(f) => {
                             let ty = sema.type_of_expr(&f.into())?.original.as_callable(sema.db)?;
-                            Some(ty.return_type())
+                            Some(ty.return_type(sema.db))
                         },
                     });
                     (ty, None)
@@ -805,7 +841,7 @@ fn expected_type_and_name<'db>(
                 ast::ClosureExpr(it) => {
                     let ty = sema.type_of_expr(&it.into());
                     ty.and_then(|ty| ty.original.as_callable(sema.db))
-                        .map(|c| (Some(c.return_type()), None))
+                        .map(|c| (Some(c.return_type(sema.db)), None))
                         .unwrap_or((None, None))
                 },
                 ast::ParamList(it) => {
@@ -814,8 +850,21 @@ fn expected_type_and_name<'db>(
                         .filter(|_| it.syntax().text_range().end() <= self_token.text_range().start())
                         .and_then(|it| sema.type_of_expr(&it.into()));
                     ty.and_then(|ty| ty.original.as_callable(sema.db))
-                        .map(|c| (Some(c.return_type()), None))
+                        .map(|c| (Some(c.return_type(sema.db)), None))
                         .unwrap_or((None, None))
+                },
+                ast::Variant(it) => {
+                    let is_simple_field = |field: ast::TupleField| {
+                        let Some(ty) = field.ty() else { return true };
+                        matches!(ty, ast::Type::PathType(_)) && ty.generic_arg_list().is_none()
+                    };
+                    let is_simple_variant = matches!(
+                        it.field_list(),
+                        Some(ast::FieldList::TupleFieldList(list))
+                        if list.syntax().children_with_tokens().all(|it| it.kind() != T![,])
+                            && list.fields().next().is_none_or(is_simple_field)
+                    );
+                    (None, it.name().filter(|_| is_simple_variant).map(NameOrNameRef::Name))
                 },
                 ast::Stmt(_) => (None, None),
                 ast::Item(_) => (None, None),
@@ -831,7 +880,20 @@ fn expected_type_and_name<'db>(
             }
         };
     };
-    (ty.map(strip_refs), name)
+    // FIXME: Heuristic hack for PathExpr in ArgList
+    let expected_func = original_ty.flatten().and_then(|ty| {
+        let is_direct_arg = token
+            .parent()
+            .filter(|it| ast::NameLike::can_cast(it.kind()) || token.kind() == T![::])
+            .into_iter()
+            .flat_map(|it| it.ancestors().skip(1))
+            .find(|it| {
+                !Either::<Either<ast::PathSegment, ast::Path>, ast::PathExpr>::can_cast(it.kind())
+            })
+            == Some(node);
+        is_direct_arg.then_some(()).and_then(|()| ty.as_callable(sema.db))
+    });
+    ExpectedInfo { ty: ty.map(strip_refs), refs_level, name, func: expected_func }
 }
 
 fn classify_lifetime(
@@ -944,10 +1006,10 @@ fn classify_name_ref<'db>(
     let field_expr_handle = |receiver, node| {
         let receiver = find_opt_node_in_file(original_file, receiver);
         let receiver_is_ambiguous_float_literal = match &receiver {
-            Some(ast::Expr::Literal(l)) => matches! {
-                l.kind(),
-                ast::LiteralKind::FloatNumber { .. } if l.syntax().last_token().is_some_and(|it| it.text().ends_with('.'))
-            },
+            Some(ast::Expr::Literal(l)) => {
+                matches!(l.kind(), ast::LiteralKind::FloatNumber { .. })
+                    && l.syntax().last_token().is_some_and(|it| it.text().ends_with('.'))
+            }
             _ => false,
         };
 
@@ -987,7 +1049,7 @@ fn classify_name_ref<'db>(
         match parent {
             ast::PathSegment(segment) => segment,
             ast::FieldExpr(field) => {
-                return field_expr_handle(field.expr(), field.syntax());
+                return field_expr_handle(field.expr(), name_ref.syntax());
             },
             ast::ExternCrate(_) => {
                 let kind = NameRefKind::ExternCrate;
@@ -996,14 +1058,14 @@ fn classify_name_ref<'db>(
             ast::MethodCallExpr(method) => {
                 let receiver = find_opt_node_in_file(original_file, method.receiver());
                 let has_parens = has_parens(&method);
-                if !has_parens && let Some(res) = field_expr_handle(method.receiver(), method.syntax()) {
+                if !has_parens && let Some(res) = field_expr_handle(method.receiver(), name_ref.syntax()) {
                     return Some(res)
                 }
                 let kind = NameRefKind::DotAccess(DotAccess {
                     receiver_ty: receiver.as_ref().and_then(|it| sema.type_of_expr(it)),
                     kind: DotAccessKind::Method,
                     receiver,
-                    ctx: DotAccessExprCtx { in_block_expr: is_in_block(method.syntax()), in_breakable: is_in_breakable(method.syntax()).unzip().0 }
+                    ctx: DotAccessExprCtx { in_block_expr: is_in_block(name_ref.syntax()), in_breakable: is_in_breakable(name_ref.syntax()).unzip().0 }
                 });
                 return Some(make_res(kind));
             },
@@ -1061,25 +1123,6 @@ fn classify_name_ref<'db>(
             .filter(|next| next.kind() == SyntaxKind::ERROR)
             .and_then(|next| next.first_token())
             .is_some_and(|token| token.kind() == SyntaxKind::ELSE_KW)
-    };
-    let is_in_value = |it: &SyntaxNode| {
-        let Some(node) = it.parent() else { return false };
-        let kind = node.kind();
-        ast::LetStmt::can_cast(kind)
-            || ast::ArgList::can_cast(kind)
-            || ast::ArrayExpr::can_cast(kind)
-            || ast::ParenExpr::can_cast(kind)
-            || ast::BreakExpr::can_cast(kind)
-            || ast::ReturnExpr::can_cast(kind)
-            || ast::PrefixExpr::can_cast(kind)
-            || ast::FormatArgsArg::can_cast(kind)
-            || ast::RecordExprField::can_cast(kind)
-            || ast::BinExpr::cast(node.clone())
-                .and_then(|expr| expr.rhs())
-                .is_some_and(|expr| expr.syntax() == it)
-            || ast::IndexExpr::cast(node)
-                .and_then(|expr| expr.index())
-                .is_some_and(|expr| expr.syntax() == it)
     };
 
     // We do not want to generate path completions when we are sandwiched between an item decl signature and its body.
@@ -1139,7 +1182,7 @@ fn classify_name_ref<'db>(
                                     hir::ModuleDef::Adt(adt) => {
                                         sema.source(adt)?.value.generic_param_list()
                                     }
-                                    hir::ModuleDef::Variant(variant) => {
+                                    hir::ModuleDef::EnumVariant(variant) => {
                                         sema.source(variant.parent_enum(sema.db))?.value.generic_param_list()
                                     }
                                     hir::ModuleDef::Trait(trait_) => {
@@ -1148,18 +1191,16 @@ fn classify_name_ref<'db>(
                                             let arg_name = arg_name.text();
                                             for item in trait_.items_with_supertraits(sema.db) {
                                                 match item {
-                                                    hir::AssocItem::TypeAlias(assoc_ty) => {
-                                                        if assoc_ty.name(sema.db).as_str() == arg_name {
+                                                    hir::AssocItem::TypeAlias(assoc_ty)
+                                                        if assoc_ty.name(sema.db).as_str() == arg_name => {
                                                             override_location = Some(TypeLocation::AssocTypeEq);
                                                             return None;
-                                                        }
-                                                    },
-                                                    hir::AssocItem::Const(const_) => {
-                                                        if const_.name(sema.db)?.as_str() == arg_name {
+                                                        },
+                                                    hir::AssocItem::Const(const_)
+                                                        if const_.name(sema.db)?.as_str() == arg_name => {
                                                             override_location =  Some(TypeLocation::AssocConstEq);
                                                             return None;
-                                                        }
-                                                    },
+                                                        },
                                                     _ => (),
                                                 }
                                             }
@@ -1250,15 +1291,19 @@ fn classify_name_ref<'db>(
                     let original = ast::Const::cast(name.syntax().parent()?)?;
                     TypeLocation::TypeAscription(TypeAscriptionTarget::Const(original.body()))
                 },
-                ast::RetType(it) => {
-                    it.thin_arrow_token()?;
+                ast::Static(it) => {
+                    let name = find_opt_node_in_file(original_file, it.name())?;
+                    let original = ast::Static::cast(name.syntax().parent()?)?;
+                    TypeLocation::TypeAscription(TypeAscriptionTarget::Const(original.body()))
+                },
+                ast::RetType(_) => {
                     let parent = match ast::Fn::cast(parent.parent()?) {
                         Some(it) => it.param_list(),
                         None => ast::ClosureExpr::cast(parent.parent()?)?.param_list(),
                     };
 
                     let parent = find_opt_node_in_file(original_file, parent)?.syntax().parent()?;
-                    TypeLocation::TypeAscription(TypeAscriptionTarget::RetType(match_ast! {
+                    let body = match_ast! {
                         match parent {
                             ast::ClosureExpr(it) => {
                                 it.body()
@@ -1268,7 +1313,9 @@ fn classify_name_ref<'db>(
                             },
                             _ => return None,
                         }
-                    }))
+                    };
+                    let item = ast::Fn::cast(parent);
+                    TypeLocation::TypeAscription(TypeAscriptionTarget::RetType { body, item })
                 },
                 ast::Param(it) => {
                     it.colon_token()?;
@@ -1297,6 +1344,9 @@ fn classify_name_ref<'db>(
                     TypeLocation::GenericArg { args, of_trait: None, corresponding_param: None }
                 },
                 ast::TupleField(_) => TypeLocation::TupleField,
+                ast::TypeAnchor(it) if it.trait_()?.syntax() == node => {
+                    TypeLocation::AnchorTrait
+                },
                 _ => return None,
             }
         };
@@ -1305,14 +1355,14 @@ fn classify_name_ref<'db>(
 
     let make_path_kind_expr = |expr: ast::Expr| {
         let it = expr.syntax();
+        let prev_token = iter::successors(it.first_token(), |it| it.prev_token())
+            .skip(1)
+            .find(|it| !it.kind().is_trivia());
         let in_block_expr = is_in_block(it);
         let (in_loop_body, innermost_breakable) = is_in_breakable(it).unzip();
         let after_if_expr = is_after_if_expr(it.clone());
-        let ref_expr_parent =
-            path.as_single_name_ref().and_then(|_| it.parent()).and_then(ast::RefExpr::cast);
-        let after_amp = non_trivia_sibling(it.clone().into(), Direction::Prev)
-            .map(|it| it.kind() == SyntaxKind::AMP)
-            .unwrap_or(false);
+        let after_amp = prev_token.as_ref().is_some_and(|it| it.kind() == SyntaxKind::AMP);
+        let ref_expr_parent = prev_token.and_then(|it| it.parent()).and_then(ast::RefExpr::cast);
         let (innermost_ret_ty, self_param) = {
             let find_ret_ty = |it: SyntaxNode| {
                 if let Some(item) = ast::Item::cast(it.clone()) {
@@ -1332,7 +1382,7 @@ fn classify_name_ref<'db>(
                     Some(
                         callable
                             .and_then(|c| c.adjusted().as_callable(sema.db))
-                            .map(|it| it.return_type()),
+                            .map(|it| it.return_type(sema.db)),
                     )
                 }
             };
@@ -1344,7 +1394,7 @@ fn classify_name_ref<'db>(
                 }
                 sema.type_of_expr(&closure.into())
                     .and_then(|it| it.original.as_callable(sema.db))
-                    .and_then(|it| it.params().into_iter().next())
+                    .and_then(|it| it.params(sema.db).into_iter().next())
             };
             let find_fn_self_param = |it: SyntaxNode| {
                 match_ast! {
@@ -1390,16 +1440,17 @@ fn classify_name_ref<'db>(
             .find_map(ast::LetStmt::cast)
             .is_some_and(|it| it.semicolon_token().is_none())
             || after_incomplete_let && incomplete_expr_stmt.unwrap_or(true) && !before_else_kw;
-        let in_value = is_in_value(it);
+        let in_value = is_in_value(&expr);
         let impl_ = fetch_immediate_impl_or_trait(sema, original_file, expr.syntax())
             .and_then(Either::left);
 
-        let in_match_guard = match it.parent().and_then(ast::MatchArm::cast) {
-            Some(arm) => arm
-                .fat_arrow_token()
-                .is_none_or(|arrow| it.text_range().start() < arrow.text_range().start()),
-            None => false,
-        };
+        let before_match_arrow = it.parent().and_then(ast::MatchArm::cast).map(|arm| {
+            arm.fat_arrow_token()
+                .is_none_or(|arrow| it.text_range().start() < arrow.text_range().start())
+        });
+        let in_match_guard = before_match_arrow == Some(true);
+        let at_optional_block = before_match_arrow == Some(false)
+            || it.parent().and_then(ast::ClosureExpr::cast).is_some();
 
         PathKind::Expr {
             expr_ctx: PathExprCtx {
@@ -1419,6 +1470,7 @@ fn classify_name_ref<'db>(
                 after_incomplete_let,
                 impl_,
                 in_match_guard,
+                at_optional_block,
             },
         }
     };
@@ -1496,7 +1548,7 @@ fn classify_name_ref<'db>(
                         | SyntaxKind::RECORD_FIELD
                 )
             })
-            .and_then(|_| nameref.as_ref()?.syntax().ancestors().find_map(ast::Adt::cast))
+            .and_then(|_| find_node_at_offset::<ast::Adt>(original_file, original_offset))
             .and_then(|adt| sema.derive_helpers_in_scope(&adt))
             .unwrap_or_default();
         Some(PathKind::Attr { attr_ctx: AttrCtx { kind, annotated_item_kind, derive_helpers } })
@@ -1551,7 +1603,7 @@ fn classify_name_ref<'db>(
                     kind_macro_call(it)?
                 },
                 ast::Meta(meta) => make_path_kind_attr(meta)?,
-                ast::Visibility(it) => PathKind::Vis { has_in_token: it.in_token().is_some() },
+                ast::VisibilityInner(it) => PathKind::Vis { has_in_token: it.in_token().is_some() },
                 ast::UseTree(_) => PathKind::Use,
                 // completing inside a qualifier
                 ast::Path(parent) => {
@@ -1580,7 +1632,7 @@ fn classify_name_ref<'db>(
                                 kind_macro_call(it)?
                             },
                             ast::Meta(meta) => make_path_kind_attr(meta)?,
-                            ast::Visibility(it) => PathKind::Vis { has_in_token: it.in_token().is_some() },
+                            ast::VisibilityInner(it) => PathKind::Vis { has_in_token: it.in_token().is_some() },
                             ast::UseTree(_) => PathKind::Use,
                             ast::RecordExpr(it) => make_path_kind_expr(it.into()),
                             _ => return None,
@@ -1633,7 +1685,7 @@ fn classify_name_ref<'db>(
                     let res = sema.resolve_path(&qualifier);
 
                     // For understanding how and why super_chain_len is calculated the way it
-                    // is check the documentation at it's definition
+                    // is check the documentation at its definition
                     let mut segment_count = 0;
                     let super_count = iter::successors(Some(qualifier.clone()), |p| p.qualifier())
                         .take_while(|p| {
@@ -1695,12 +1747,14 @@ fn classify_name_ref<'db>(
                 qualifier_ctx.abi_node = error_node.children().find_map(ast::Abi::cast);
             }
 
+            let allowed_prev_kinds =
+                [T![;], T!['}'], T!['{'], T![']'], SyntaxKind::INNER_DOC_COMMENT];
             if let PathKind::Item { .. } = path_ctx.kind
                 && qualifier_ctx.none()
                 && let Some(t) = top.first_token()
                 && let Some(prev) =
                     t.prev_token().and_then(|t| syntax::algo::skip_trivia_token(t, Direction::Prev))
-                && ![T![;], T!['}'], T!['{'], T![']']].contains(&prev.kind())
+                && !allowed_prev_kinds.contains(&prev.kind())
             {
                 // This was inferred to be an item position path, but it seems
                 // to be part of some other broken node which leaked into an item
@@ -1810,7 +1864,7 @@ fn pattern_context_for(
                                         });
 
                                         (!variant_already_present).then_some(*variant)
-                                    }).collect::<Vec<Variant>>())
+                                    }).collect::<Vec<EnumVariant>>())
                         });
 
                         if let Some(missing_variants_) = missing_variants_opt {
@@ -1994,11 +2048,20 @@ fn is_in_breakable(node: &SyntaxNode) -> Option<(BreakableKind, SyntaxNode)> {
 }
 
 fn is_in_block(node: &SyntaxNode) -> bool {
-    if has_in_newline_expr_first(node) {
+    let in_rightside = ast::NameRef::can_cast(node.kind());
+    let sense_node = node.ancestors().nth(in_rightside.into()).unwrap_or_else(|| node.clone());
+    if has_in_newline_expr_first(node, &sense_node) {
         return true;
     };
-    node.parent()
-        .map(|node| ast::ExprStmt::can_cast(node.kind()) || ast::StmtList::can_cast(node.kind()))
+    sense_node
+        .parent()
+        .map(|node| {
+            ast::ExprStmt::can_cast(node.kind())
+                || ast::StmtList::can_cast(node.kind())
+                // Because `is_in_block` is only called in the context of an expression,
+                // there is no need to consider expanding it into a type or pattern
+                || ast::MacroStmts::can_cast(node.kind())
+        })
         .unwrap_or(false)
 }
 
@@ -2006,16 +2069,21 @@ fn is_in_block(node: &SyntaxNode) -> bool {
 ///
 /// Heuristic:
 ///
-/// If the `PathExpr` is left part of the `Expr` and there is a newline after the `PathExpr`,
-/// it is considered that the `PathExpr` is not part of the `Expr`.
-fn has_in_newline_expr_first(node: &SyntaxNode) -> bool {
-    if ast::PathExpr::can_cast(node.kind())
-        && let Some(NodeOrToken::Token(next)) = node.next_sibling_or_token()
+/// Check if `node` follows a newline and if the ancestors of `sense_node` can be split all the way to `StmtList`
+fn has_in_newline_expr_first(node: &SyntaxNode, sense_node: &SyntaxNode) -> bool {
+    let sense_mode = sense_node != node;
+    let is_splitable = |node: &SyntaxNode| {
+        let range = node.text_range();
+        let sense = sense_node.text_range();
+        range.start() == sense.start() || sense_mode && range.end() == sense.end()
+    };
+    if (ast::PathExpr::can_cast(node.kind()) || sense_mode)
+        && let Some(next) = node.last_token().and_then(|it| it.next_token())
         && next.kind() == SyntaxKind::WHITESPACE
         && next.text().contains('\n')
-        && let Some(stmt_like) = node
+        && let Some(stmt_like) = sense_node
             .ancestors()
-            .take_while(|it| it.text_range().start() == node.text_range().start())
+            .take_while(is_splitable)
             .filter_map(Either::<ast::ExprStmt, ast::Expr>::cast)
             .last()
     {
@@ -2030,9 +2098,10 @@ fn is_after_if_expr(node: SyntaxNode) -> bool {
         Some(stmt) => stmt.syntax().clone(),
         None => node,
     };
-    let prev_sibling =
-        non_trivia_sibling(node.into(), Direction::Prev).and_then(NodeOrToken::into_node);
-    iter::successors(prev_sibling, |it| it.last_child_or_token()?.into_node())
+    let Some(prev_token) = previous_non_trivia_token(node) else { return false };
+    prev_token
+        .parent_ancestors()
+        .take_while(|it| it.text_range().end() == prev_token.text_range().end())
         .find_map(ast::IfExpr::cast)
         .is_some()
 }
@@ -2054,12 +2123,12 @@ fn next_non_trivia_token(e: impl Into<SyntaxElement>) -> Option<SyntaxToken> {
 }
 
 fn next_non_trivia_sibling(ele: SyntaxElement) -> Option<SyntaxElement> {
-    let mut e = ele.next_sibling_or_token();
-    while let Some(inner) = e {
-        if !inner.kind().is_trivia() {
-            return Some(inner);
+    let mut e = ele;
+    while let Some(next) = e.next_sibling_or_token() {
+        if !next.kind().is_trivia() {
+            return Some(next);
         } else {
-            e = inner.next_sibling_or_token();
+            e = next;
         }
     }
     None

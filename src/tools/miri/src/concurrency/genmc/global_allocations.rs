@@ -62,7 +62,7 @@ impl GlobalStateInner {
         let entry = match self.base_addr.entry(alloc_id) {
             Entry::Occupied(occupied_entry) => {
                 // Looks like some other thread allocated this for us
-                // between when we released the read lock and aquired the write lock,
+                // between when we released the read lock and acquired the write lock,
                 // so we just return that value.
                 return interp_ok(*occupied_entry.get());
             }
@@ -89,8 +89,8 @@ pub(super) trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         global_allocation_handler: &GlobalAllocationHandler,
         alloc_id: AllocId,
     ) -> InterpResult<'tcx, u64> {
-        let this = self.eval_context_ref();
-        let info = this.get_alloc_info(alloc_id);
+        let ecx = self.eval_context_ref();
+        let info = ecx.get_alloc_info(alloc_id);
 
         let global_state = global_allocation_handler.0.read().unwrap();
         if let Some(base_addr) = global_state.base_addr.get(&alloc_id) {

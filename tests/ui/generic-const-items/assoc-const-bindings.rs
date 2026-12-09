@@ -1,39 +1,37 @@
 //@ check-pass
 
-#![feature(generic_const_items, min_generic_const_args)]
-#![feature(adt_const_params)]
-#![allow(incomplete_features)]
+#![feature(generic_const_items, gca_min_const_items)]
+#![feature(adt_const_params, const_param_ty_trait, generic_const_parameter_types)]
+#![expect(incomplete_features)]
+
+use std::gca;
+use std::marker::{ConstParamTy, ConstParamTy_};
 
 trait Owner {
-    #[type_const]
+    #[rustc_always_gca]
     const C<const N: u32>: u32;
-    #[type_const]
+    #[rustc_always_gca]
     const K<const N: u32>: u32;
-    // #[type_const]
-    // const Q<T>: Maybe<T>;
+    #[rustc_always_gca]
+    const Q<T: ConstParamTy_>: Maybe<T>;
 }
 
 impl Owner for () {
-    #[type_const]
-    const C<const N: u32>: u32 = N;
-    #[type_const]
-    const K<const N: u32>: u32 = const { 99 + 1 };
-    // FIXME(mgca): re-enable once we properly support ctors and generics on paths
-    // #[type_const]
-    // const Q<T>: Maybe<T> = Maybe::Nothing;
+    const C<const N: u32>: u32 = gca!(N);
+    const K<const N: u32>: u32 = gca!(const { 99 + 1 });
+    const Q<T: ConstParamTy_>: Maybe<T> = gca!(Maybe::Nothing::<T>);
 }
 
 fn take0<const N: u32>(_: impl Owner<C<N> = { N }>) {}
 fn take1(_: impl Owner<K<99> = 100>) {}
-// FIXME(mgca): re-enable once we properly support ctors and generics on paths
-// fn take2(_: impl Owner<Q<()> = { Maybe::Just(()) }>) {}
+fn take2(_: impl Owner<Q<()> = { Maybe::Just::<()>(()) }>) {}
 
 fn main() {
     take0::<128>(());
     take1(());
 }
 
-#[derive(PartialEq, Eq, std::marker::ConstParamTy)]
+#[derive(PartialEq, Eq, ConstParamTy)]
 enum Maybe<T> {
     Nothing,
     Just(T),

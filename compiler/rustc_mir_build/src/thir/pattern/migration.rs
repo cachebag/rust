@@ -1,9 +1,9 @@
 //! Automatic migration of Rust 2021 patterns to a form valid in both Editions 2021 and 2024.
 
 use rustc_data_structures::fx::FxIndexMap;
-use rustc_errors::{Applicability, Diag, EmissionGuarantee, MultiSpan, pluralize};
+use rustc_errors::{Applicability, Diag, MultiSpan, pluralize};
 use rustc_hir::{BindingMode, ByRef, HirId, Mutability};
-use rustc_lint as lint;
+use rustc_lint_defs::builtin::RUST_2024_INCOMPATIBLE_PAT;
 use rustc_middle::ty::{self, Rust2024IncompatiblePatInfo, TyCtxt};
 use rustc_span::{Ident, Span};
 
@@ -55,10 +55,15 @@ impl<'a> PatMigration<'a> {
             self.format_subdiagnostics(&mut err);
             err.emit();
         } else {
-            tcx.node_span_lint(lint::builtin::RUST_2024_INCOMPATIBLE_PAT, pat_id, spans, |diag| {
-                diag.primary_message(primary_message);
-                self.format_subdiagnostics(diag);
-            });
+            tcx.emit_node_span_lint(
+                RUST_2024_INCOMPATIBLE_PAT,
+                pat_id,
+                spans,
+                rustc_errors::DiagDecorator(|diag| {
+                    diag.primary_message(primary_message);
+                    self.format_subdiagnostics(diag);
+                }),
+            );
         }
     }
 
@@ -85,7 +90,7 @@ impl<'a> PatMigration<'a> {
         format!("cannot {verb1}{or_verb2} within an implicitly-borrowing pattern{in_rust_2024}")
     }
 
-    fn format_subdiagnostics(self, diag: &mut Diag<'_, impl EmissionGuarantee>) {
+    fn format_subdiagnostics(self, diag: &mut Diag<'_>) {
         // Format and emit explanatory notes about default binding modes. Reversing the spans' order
         // means if we have nested spans, the innermost ones will be visited first.
         for (span, def_br_mutbl) in self.default_mode_labels.into_iter().rev() {
@@ -129,7 +134,7 @@ impl<'a> PatMigration<'a> {
         // FIXME(dianne): for peace of mind, don't risk emitting a 0-part suggestion (that panics!)
         debug_assert!(!self.suggestion.is_empty());
         if !self.suggestion.is_empty() {
-            diag.multipart_suggestion_verbose(msg, self.suggestion, applicability);
+            diag.multipart_suggestion(msg, self.suggestion, applicability);
         }
     }
 
@@ -145,7 +150,7 @@ impl<'a> PatMigration<'a> {
         // Implicitly dereferencing references changes the default binding mode, but implicit derefs
         // of smart pointers do not. Thus, we only consider implicit derefs of reference types.
         let implicit_deref_mutbls = adjustments.iter().filter_map(|adjust| {
-            if let &ty::Ref(_, _, mutbl) = adjust.source.kind() { Some(mutbl) } else { None }
+            if let ty::Ref(_, _, mutbl) = adjust.source.kind() { Some(mutbl) } else { None }
         });
 
         if !self.info.suggest_eliding_modes {

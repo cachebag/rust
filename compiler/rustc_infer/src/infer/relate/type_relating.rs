@@ -2,12 +2,12 @@ use rustc_hir::def_id::DefId;
 use rustc_middle::traits::solve::Goal;
 use rustc_middle::ty::relate::combine::{combine_ty_args, super_combine_consts, super_combine_tys};
 use rustc_middle::ty::relate::{Relate, RelateResult, TypeRelation, relate_args_invariantly};
-use rustc_middle::ty::{self, DelayedSet, Ty, TyCtxt, TyVar};
+use rustc_middle::ty::{self, Ty, TyCtxt, TyVar, TypeVisitableExt};
 use rustc_span::Span;
 use tracing::{debug, instrument};
 
 use crate::infer::BoundRegionConversionTime::HigherRankedType;
-use crate::infer::relate::{PredicateEmittingRelation, StructurallyRelateAliases};
+use crate::infer::relate::PredicateEmittingRelation;
 use crate::infer::{DefineOpaqueTypes, InferCtxt, SubregionOrigin, TypeTrace};
 use crate::traits::{Obligation, PredicateObligations};
 
@@ -23,29 +23,6 @@ pub(crate) struct TypeRelating<'infcx, 'tcx> {
     // Mutable fields.
     ambient_variance: ty::Variance,
     obligations: PredicateObligations<'tcx>,
-    /// The cache only tracks the `ambient_variance` as it's the
-    /// only field which is mutable and which meaningfully changes
-    /// the result when relating types.
-    ///
-    /// The cache does not track whether the state of the
-    /// `InferCtxt` has been changed or whether we've added any
-    /// obligations to `self.goals`. Whether a goal is added
-    /// once or multiple times is not really meaningful.
-    ///
-    /// Changes in the inference state may delay some type inference to
-    /// the next fulfillment loop. Given that this loop is already
-    /// necessary, this is also not a meaningful change. Consider
-    /// the following three relations:
-    /// ```text
-    /// Vec<?0> sub Vec<?1>
-    /// ?0 eq u32
-    /// Vec<?0> sub Vec<?1>
-    /// ```
-    /// Without a cache, the second `Vec<?0> sub Vec<?1>` would eagerly
-    /// constrain `?1` to `u32`. When using the cache entry from the
-    /// first time we've related these types, this only happens when
-    /// later proving the `Subtype(?0, ?1)` goal from the first relation.
-    cache: DelayedSet<(ty::Variance, Ty<'tcx>, Ty<'tcx>)>,
 }
 
 impl<'infcx, 'tcx> TypeRelating<'infcx, 'tcx> {
@@ -64,7 +41,6 @@ impl<'infcx, 'tcx> TypeRelating<'infcx, 'tcx> {
             define_opaque_types,
             ambient_variance,
             obligations: PredicateObligations::new(),
-            cache: Default::default(),
         }
     }
 
@@ -83,9 +59,9 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
         a_ty: Ty<'tcx>,
         b_ty: Ty<'tcx>,
         def_id: DefId,
-        a_args: ty::GenericArgsRef<'tcx>,
-        b_args: ty::GenericArgsRef<'tcx>,
-        _: impl FnOnce(ty::GenericArgsRef<'tcx>) -> Ty<'tcx>,
+        a_args: ty::GenericArgs<'tcx>,
+        b_args: ty::GenericArgs<'tcx>,
+        _: impl FnOnce(ty::GenericArgs<'tcx>) -> Ty<'tcx>,
     ) -> RelateResult<'tcx, Ty<'tcx>> {
         if self.ambient_variance == ty::Invariant {
             // Avoid fetching the variance if we are in an invariant
@@ -118,6 +94,10 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
 
     #[instrument(skip(self), level = "trace")]
     fn tys(&mut self, a: Ty<'tcx>, b: Ty<'tcx>) -> RelateResult<'tcx, Ty<'tcx>> {
+        // We don't use the rigid marker in the old solver.
+        debug_assert!(!a.has_rigid_aliases());
+        debug_assert!(!b.has_rigid_aliases());
+
         if a == b {
             return Ok(a);
         }
@@ -126,12 +106,8 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
         let a = infcx.shallow_resolve(a);
         let b = infcx.shallow_resolve(b);
 
-        if self.cache.contains(&(self.ambient_variance, a, b)) {
-            return Ok(a);
-        }
-
         match (a.kind(), b.kind()) {
-            (&ty::Infer(TyVar(a_id)), &ty::Infer(TyVar(b_id))) => {
+            (ty::Infer(TyVar(a_id)), ty::Infer(TyVar(b_id))) => {
                 match self.ambient_variance {
                     ty::Covariant => {
                         // can't make progress on `A <: B` if both A and B are
@@ -170,10 +146,10 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
                 }
             }
 
-            (&ty::Infer(TyVar(a_vid)), _) => {
+            (ty::Infer(TyVar(a_vid)), _) => {
                 infcx.instantiate_ty_var(self, true, a_vid, self.ambient_variance, b)?;
             }
-            (_, &ty::Infer(TyVar(b_vid))) => {
+            (_, ty::Infer(TyVar(b_vid))) => {
                 infcx.instantiate_ty_var(
                     self,
                     false,
@@ -184,14 +160,14 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
             }
 
             (
-                &ty::Alias(ty::Opaque, ty::AliasTy { def_id: a_def_id, .. }),
-                &ty::Alias(ty::Opaque, ty::AliasTy { def_id: b_def_id, .. }),
+                ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id: a_def_id }, .. }),
+                ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id: b_def_id }, .. }),
             ) if a_def_id == b_def_id => {
                 super_combine_tys(infcx, self, a, b)?;
             }
 
-            (&ty::Alias(ty::Opaque, ty::AliasTy { def_id, .. }), _)
-            | (_, &ty::Alias(ty::Opaque, ty::AliasTy { def_id, .. }))
+            (ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. }), _)
+            | (_, ty::Alias(_, ty::AliasTy { kind: ty::Opaque { def_id }, .. }))
                 if self.define_opaque_types == DefineOpaqueTypes::Yes && def_id.is_local() =>
             {
                 self.register_goals(infcx.handle_opaque_type(
@@ -207,8 +183,6 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
             }
         }
 
-        assert!(self.cache.insert((self.ambient_variance, a, b)));
-
         Ok(a)
     }
 
@@ -223,26 +197,29 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
         match self.ambient_variance {
             // Subtype(&'a u8, &'b u8) => Outlives('a: 'b) => SubRegion('b, 'a)
             ty::Covariant => {
-                self.infcx
-                    .inner
-                    .borrow_mut()
-                    .unwrap_region_constraints()
-                    .make_subregion(origin, b, a);
+                self.infcx.inner.borrow_mut().unwrap_region_constraints().make_subregion(
+                    origin,
+                    b,
+                    a,
+                    ty::VisibleForLeakCheck::Yes,
+                );
             }
             // Suptype(&'a u8, &'b u8) => Outlives('b: 'a) => SubRegion('a, 'b)
             ty::Contravariant => {
-                self.infcx
-                    .inner
-                    .borrow_mut()
-                    .unwrap_region_constraints()
-                    .make_subregion(origin, a, b);
+                self.infcx.inner.borrow_mut().unwrap_region_constraints().make_subregion(
+                    origin,
+                    a,
+                    b,
+                    ty::VisibleForLeakCheck::Yes,
+                );
             }
             ty::Invariant => {
-                self.infcx
-                    .inner
-                    .borrow_mut()
-                    .unwrap_region_constraints()
-                    .make_eqregion(origin, a, b);
+                self.infcx.inner.borrow_mut().unwrap_region_constraints().make_eqregion(
+                    origin,
+                    a,
+                    b,
+                    ty::VisibleForLeakCheck::Yes,
+                );
             }
             ty::Bivariant => {
                 unreachable!("Expected bivariance to be handled in relate_with_variance")
@@ -258,6 +235,10 @@ impl<'tcx> TypeRelation<TyCtxt<'tcx>> for TypeRelating<'_, 'tcx> {
         a: ty::Const<'tcx>,
         b: ty::Const<'tcx>,
     ) -> RelateResult<'tcx, ty::Const<'tcx>> {
+        // We don't use the rigid marker in the old solver.
+        debug_assert!(!a.has_rigid_aliases());
+        debug_assert!(!b.has_rigid_aliases());
+
         super_combine_consts(self.infcx, self, a, b)
     }
 
@@ -349,10 +330,6 @@ impl<'tcx> PredicateEmittingRelation<InferCtxt<'tcx>> for TypeRelating<'_, 'tcx>
         self.param_env
     }
 
-    fn structurally_relate_aliases(&self) -> StructurallyRelateAliases {
-        StructurallyRelateAliases::No
-    }
-
     fn register_predicates(
         &mut self,
         preds: impl IntoIterator<Item: ty::Upcast<TyCtxt<'tcx>, ty::Predicate<'tcx>>>,
@@ -371,29 +348,5 @@ impl<'tcx> PredicateEmittingRelation<InferCtxt<'tcx>> for TypeRelating<'_, 'tcx>
                 goal.predicate,
             )
         }))
-    }
-
-    fn register_alias_relate_predicate(&mut self, a: Ty<'tcx>, b: Ty<'tcx>) {
-        self.register_predicates([ty::Binder::dummy(match self.ambient_variance {
-            ty::Covariant => ty::PredicateKind::AliasRelate(
-                a.into(),
-                b.into(),
-                ty::AliasRelationDirection::Subtype,
-            ),
-            // a :> b is b <: a
-            ty::Contravariant => ty::PredicateKind::AliasRelate(
-                b.into(),
-                a.into(),
-                ty::AliasRelationDirection::Subtype,
-            ),
-            ty::Invariant => ty::PredicateKind::AliasRelate(
-                a.into(),
-                b.into(),
-                ty::AliasRelationDirection::Equate,
-            ),
-            ty::Bivariant => {
-                unreachable!("Expected bivariance to be handled in relate_with_variance")
-            }
-        })]);
     }
 }

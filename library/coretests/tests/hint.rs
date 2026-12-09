@@ -1,9 +1,14 @@
+#![feature(const_cell_traits)]
+#![feature(const_destruct)]
+#![feature(const_select_unpredictable)]
+#![feature(const_trait_impl)]
+
 #[test]
 fn select_unpredictable_drop() {
     use core::cell::Cell;
 
     struct X<'a>(&'a Cell<bool>);
-    impl const Drop for X<'_> {
+    const impl Drop for X<'_> {
         fn drop(&mut self) {
             self.0.set(true);
         }

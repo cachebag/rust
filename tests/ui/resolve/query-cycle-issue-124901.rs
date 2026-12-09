@@ -1,4 +1,5 @@
-//~ ERROR: cycle detected when getting HIR ID of `Default`
+//~ ERROR: cycle when printing cycle detected
+//~^ ERROR: cycle detected
 trait Default {
     type Id;
 

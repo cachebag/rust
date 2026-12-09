@@ -1,12 +1,7 @@
 //@aux-build:proc_macro_derive.rs
 
-#![warn(clippy::shadow_same, clippy::shadow_reuse, clippy::shadow_unrelated)]
-#![allow(
-    clippy::let_unit_value,
-    clippy::needless_ifs,
-    clippy::redundant_guards,
-    clippy::redundant_locals
-)]
+#![warn(clippy::shadow_reuse, clippy::shadow_same, clippy::shadow_unrelated)]
+#![expect(clippy::let_unit_value, clippy::redundant_guards, clippy::redundant_locals)]
 
 extern crate proc_macro_derive;
 
@@ -180,6 +175,55 @@ fn issue14377() {
     let c;
     let d;
     S { c, d } = S { c: 1, d: 2 };
+}
+
+fn plain_same(x: u8) {
+    let x = x;
+    //~^ shadow_same
+}
+fn tuple_same((x,): (u8,)) {
+    let x = x;
+    //~^ shadow_same
+}
+
+fn plain_reuse(x: u8) {
+    let x = x + 1;
+    //~^ shadow_reuse
+}
+fn tuple_reuse((x,): (u8,)) {
+    let x = x + 1;
+    //~^ shadow_reuse
+}
+
+fn plain_unrelated(x: u8) {
+    let x = 1u8;
+    //~^ shadow_unrelated
+}
+fn tuple_unrelated((x,): (u8,)) {
+    let x = 1u8;
+    //~^ shadow_unrelated
+}
+
+unsafe extern "C" {
+    fn foreign(x: u8);
+}
+
+pub trait Trait {
+    fn required_method(x: u8);
+    fn provided_method(x: u8) {
+        let x = 1u8;
+        //~^ shadow_unrelated
+    }
+}
+
+fn nested() {
+    let x = 1u8;
+    let f = |x: u8| {};
+    //~^ shadow_unrelated
+
+    unsafe extern "C" {
+        fn foreign(x: u8);
+    }
 }
 
 fn main() {}

@@ -77,11 +77,11 @@ fn unsize_ptr<'tcx>(
     dst_layout: TyAndLayout<'tcx>,
     old_info: Option<Value>,
 ) -> (Value, Value) {
-    match (&src_layout.ty.kind(), &dst_layout.ty.kind()) {
-        (&ty::Ref(_, a, _), &ty::Ref(_, b, _))
-        | (&ty::Ref(_, a, _), &ty::RawPtr(b, _))
-        | (&ty::RawPtr(a, _), &ty::RawPtr(b, _)) => (src, unsized_info(fx, *a, *b, old_info)),
-        (&ty::Adt(def_a, _), &ty::Adt(def_b, _)) => {
+    match (src_layout.ty.kind(), dst_layout.ty.kind()) {
+        (ty::Ref(_, a, _), ty::Ref(_, b, _))
+        | (ty::Ref(_, a, _), ty::RawPtr(b, _))
+        | (ty::RawPtr(a, _), ty::RawPtr(b, _)) => (src, unsized_info(fx, a, b, old_info)),
+        (ty::Adt(def_a, _), ty::Adt(def_b, _)) => {
             assert_eq!(def_a, def_b);
 
             if src_layout == dst_layout {
@@ -190,7 +190,7 @@ pub(crate) fn size_and_align_of<'tcx>(
             // The info in this case is the length of the str, so the size is that
             // times the unit size.
             (
-                fx.bcx.ins().imul_imm(info.unwrap(), unit.size.bytes() as i64),
+                fx.bcx.ins().imul_imm_u(info.unwrap(), unit.size.bytes() as i64),
                 fx.bcx.ins().iconst(fx.pointer_type, unit.align.bytes() as i64),
             )
         }
@@ -282,7 +282,7 @@ pub(crate) fn size_and_align_of<'tcx>(
             // emulated via the semi-standard fast bit trick:
             //
             //   `(size + (align-1)) & -align`
-            let addend = fx.bcx.ins().iadd_imm(full_align, -1);
+            let addend = fx.bcx.ins().iadd_imm_s(full_align, -1);
             let add = fx.bcx.ins().iadd(full_size, addend);
             let neg = fx.bcx.ins().ineg(full_align);
             let full_size = fx.bcx.ins().band(add, neg);

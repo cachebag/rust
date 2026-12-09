@@ -1,54 +1,52 @@
 //@ revisions: nogate gate
-//@ [gate] check-fail
-// FIXME(generic_const_parameter_types): this should pass
-#![expect(incomplete_features)]
-#![feature(adt_const_params, unsized_const_params, min_generic_const_args, generic_const_items)]
+//@ [gate] check-pass
+#![feature(
+    adt_const_params,
+    gca_adts,
+    gca_min_const_items,
+    generic_const_items,
+    unsized_const_params
+)]
 #![cfg_attr(gate, feature(generic_const_parameter_types))]
 
-#[type_const]
-const FOO<T: core::marker::ConstParamTy_>: [T; 0] = const { [] };
-//[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
-//[gate]~^^ ERROR anonymous constants referencing generics are not yet supported
+use std::gca;
+use std::marker::ConstParamTy;
 
-#[type_const]
-const BAR<const N: usize>: [(); N] = const { [] };
-//[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
-//[gate]~^^ ERROR anonymous constants referencing generics are not yet supported
+#[derive(ConstParamTy, PartialEq, Eq, Debug)]
+struct StructWithConstParam<const N: usize>;
 
-#[type_const]
-const BAZ<'a>: [&'a (); 0] = const { [] };
+const FOO<T: core::marker::ConstParamTy_>: [T; 0] = gca!([]);
 //[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
-//[gate]~^^ ERROR anonymous constants with lifetimes in their type are not yet supported
+
+const BAR<const N: usize>: StructWithConstParam<N> = gca!(StructWithConstParam::<N>);
+//[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
+
+const BAZ<'a>: [&'a (); 0] = gca!([]);
+//[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
 
 trait Tr {
-    #[type_const]
+    #[rustc_always_gca]
     const ASSOC<T: core::marker::ConstParamTy_>: [T; 0];
     //[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
 
-    #[type_const]
-    const ASSOC_CONST<const N: usize>: [(); N];
+    #[rustc_always_gca]
+    const ASSOC_CONST<const N: usize>: StructWithConstParam<N>;
     //[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
 
-    #[type_const]
+    #[rustc_always_gca]
     const ASSOC_LT<'a>: [&'a (); 0];
     //[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
 }
 
 impl Tr for () {
-    #[type_const]
-    const ASSOC<T: core::marker::ConstParamTy_>: [T; 0] = const { [] };
+    const ASSOC<T: core::marker::ConstParamTy_>: [T; 0] = gca!([]);
     //[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
-    //[gate]~^^ ERROR anonymous constants referencing generics are not yet supported
 
-    #[type_const]
-    const ASSOC_CONST<const N: usize>: [(); N] = const { [] };
+    const ASSOC_CONST<const N: usize>: StructWithConstParam<N> = gca!(StructWithConstParam::<N>);
     //[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
-    //[gate]~^^ ERROR anonymous constants referencing generics are not yet supported
 
-    #[type_const]
-    const ASSOC_LT<'a>: [&'a (); 0] = const { [] };
+    const ASSOC_LT<'a>: [&'a (); 0] = gca!([]);
     //[nogate]~^ ERROR the type of const parameters must not depend on other generic parameters
-    //[gate]~^^ ERROR anonymous constants with lifetimes in their type are not yet supported
 }
 
 fn main() {}

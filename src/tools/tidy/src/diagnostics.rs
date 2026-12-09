@@ -2,8 +2,12 @@ use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use build_helper::ci::CiEnv;
+use build_helper::git::{GitConfig, get_closest_upstream_commit};
+use build_helper::stage0_parser::{Stage0Config, parse_stage0_file};
 use termcolor::Color;
 
 /// CLI flags used by tidy.
@@ -14,16 +18,8 @@ pub struct TidyFlags {
 }
 
 impl TidyFlags {
-    pub fn new(cfg_args: &[String]) -> Self {
-        let mut flags = Self::default();
-
-        for arg in cfg_args {
-            match arg.as_str() {
-                "--bless" => flags.bless = true,
-                _ => continue,
-            }
-        }
-        flags
+    pub fn new(bless: bool) -> Self {
+        Self { bless }
     }
 }
 
@@ -36,11 +32,24 @@ impl TidyFlags {
 pub struct TidyCtx {
     tidy_flags: TidyFlags,
     diag_ctx: Arc<Mutex<DiagCtxInner>>,
+    ci_env: CiEnv,
+    pub base_commit: Option<String>,
 }
 
 impl TidyCtx {
-    pub fn new(root_path: &Path, verbose: bool, tidy_flags: TidyFlags) -> Self {
-        Self {
+    pub fn new(
+        root_path: &Path,
+        verbose: bool,
+        ci_flag: Option<bool>,
+        tidy_flags: TidyFlags,
+    ) -> Self {
+        let ci_env = match ci_flag {
+            Some(true) => CiEnv::GitHubActions,
+            Some(false) => CiEnv::None,
+            None => CiEnv::current(),
+        };
+
+        let mut tidy_ctx = Self {
             diag_ctx: Arc::new(Mutex::new(DiagCtxInner {
                 running_checks: Default::default(),
                 finished_checks: Default::default(),
@@ -48,11 +57,20 @@ impl TidyCtx {
                 verbose,
             })),
             tidy_flags,
-        }
+            ci_env,
+            base_commit: None,
+        };
+        tidy_ctx.base_commit = find_base_commit(&tidy_ctx);
+
+        tidy_ctx
     }
 
     pub fn is_bless_enabled(&self) -> bool {
         self.tidy_flags.bless
+    }
+
+    pub fn is_running_on_ci(&self) -> bool {
+        self.ci_env.is_running_in_ci()
     }
 
     pub fn start_check<Id: Into<CheckId>>(&self, id: Id) -> RunningCheck {
@@ -69,10 +87,10 @@ impl TidyCtx {
         ctx.start_check(id.clone());
         RunningCheck {
             id,
-            bad: false,
+            bad: AtomicBool::new(false),
             ctx: self.diag_ctx.clone(),
             #[cfg(test)]
-            errors: vec![],
+            errors: Mutex::new(vec![]),
         }
     }
 
@@ -80,6 +98,46 @@ impl TidyCtx {
         let ctx = Arc::into_inner(self.diag_ctx).unwrap().into_inner().unwrap();
         assert!(ctx.running_checks.is_empty(), "Some checks are still running");
         ctx.finished_checks.into_iter().filter(|c| c.bad).collect()
+    }
+}
+
+fn find_base_commit(tidy_ctx: &TidyCtx) -> Option<String> {
+    let mut check = tidy_ctx.start_check("CI history");
+
+    let stage0 = parse_stage0_file();
+    let Stage0Config { nightly_branch, git_merge_commit_email, .. } = stage0.config;
+
+    let base_commit = match get_closest_upstream_commit(
+        None,
+        &GitConfig {
+            nightly_branch: &nightly_branch,
+            git_merge_commit_email: &git_merge_commit_email,
+        },
+        tidy_ctx.ci_env,
+    ) {
+        Ok(Some(commit)) => Some(commit),
+        Ok(None) => {
+            error_if_in_ci("no base commit found", tidy_ctx.is_running_on_ci(), &mut check);
+            None
+        }
+        Err(error) => {
+            error_if_in_ci(
+                &format!("failed to retrieve base commit: {error}"),
+                tidy_ctx.is_running_on_ci(),
+                &mut check,
+            );
+            None
+        }
+    };
+
+    base_commit
+}
+
+fn error_if_in_ci(msg: &str, is_ci: bool, check: &mut RunningCheck) {
+    if is_ci {
+        check.error(msg);
+    } else {
+        check.warning(format!("{msg}. Some checks will be skipped."));
     }
 }
 
@@ -171,10 +229,10 @@ impl FinishedCheck {
 /// Represents a single tidy check, identified by its `name`, running.
 pub struct RunningCheck {
     id: CheckId,
-    bad: bool,
+    bad: AtomicBool,
     ctx: Arc<Mutex<DiagCtxInner>>,
     #[cfg(test)]
-    errors: Vec<String>,
+    errors: Mutex<Vec<String>>,
 }
 
 impl RunningCheck {
@@ -183,31 +241,31 @@ impl RunningCheck {
     /// Useful if you want to run some functions from tidy without configuring
     /// diagnostics.
     pub fn new_noop() -> Self {
-        let ctx = TidyCtx::new(Path::new(""), false, TidyFlags::default());
+        let ctx = TidyCtx::new(Path::new(""), false, None, TidyFlags::default());
         ctx.start_check("noop")
     }
 
     /// Immediately output an error and mark the check as failed.
-    pub fn error<T: Display>(&mut self, msg: T) {
+    pub fn error<T: Display>(&self, msg: T) {
         self.mark_as_bad();
         let msg = msg.to_string();
         output_message(&msg, Some(&self.id), Some(COLOR_ERROR));
         #[cfg(test)]
-        self.errors.push(msg);
+        self.errors.lock().unwrap().push(msg);
     }
 
     /// Immediately output a warning.
-    pub fn warning<T: Display>(&mut self, msg: T) {
+    pub fn warning<T: Display>(&self, msg: T) {
         output_message(&msg.to_string(), Some(&self.id), Some(COLOR_WARNING));
     }
 
     /// Output an informational message
-    pub fn message<T: Display>(&mut self, msg: T) {
+    pub fn message<T: Display>(&self, msg: T) {
         output_message(&msg.to_string(), Some(&self.id), None);
     }
 
     /// Output a message only if verbose output is enabled.
-    pub fn verbose_msg<T: Display>(&mut self, msg: T) {
+    pub fn verbose_msg<T: Display>(&self, msg: T) {
         if self.is_verbose_enabled() {
             self.message(msg);
         }
@@ -215,7 +273,7 @@ impl RunningCheck {
 
     /// Has an error already occurred for this check?
     pub fn is_bad(&self) -> bool {
-        self.bad
+        self.bad.load(Ordering::Relaxed)
     }
 
     /// Is verbose output enabled?
@@ -225,17 +283,20 @@ impl RunningCheck {
 
     #[cfg(test)]
     pub fn get_errors(&self) -> Vec<String> {
-        self.errors.clone()
+        self.errors.lock().unwrap().clone()
     }
 
-    fn mark_as_bad(&mut self) {
-        self.bad = true;
+    fn mark_as_bad(&self) {
+        self.bad.store(true, Ordering::Relaxed);
     }
 }
 
 impl Drop for RunningCheck {
     fn drop(&mut self) {
-        self.ctx.lock().unwrap().finish_check(FinishedCheck { id: self.id.clone(), bad: self.bad })
+        self.ctx.lock().unwrap().finish_check(FinishedCheck {
+            id: self.id.clone(),
+            bad: self.bad.load(Ordering::Relaxed),
+        })
     }
 }
 

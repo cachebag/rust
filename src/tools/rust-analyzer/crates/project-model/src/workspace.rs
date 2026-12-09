@@ -28,7 +28,9 @@ use crate::{
     WorkspaceBuildScripts,
     build_dependencies::{BuildScriptOutput, ProcMacroDylibPath},
     cargo_config_file::CargoConfigFile,
-    cargo_workspace::{CargoMetadataConfig, DepKind, FetchMetadata, PackageData, RustLibSource},
+    cargo_workspace::{
+        CargoMetadataConfig, CargoMetadataKind, DepKind, FetchMetadata, PackageData, RustLibSource,
+    },
     env::{cargo_config_env, inject_cargo_env, inject_cargo_package_env, inject_rustc_tool_env},
     project_json::{Crate, CrateArrayIdx},
     sysroot::RustLibSrcWorkspace,
@@ -216,6 +218,8 @@ impl ProjectWorkspace {
             features,
             rustc_source,
             extra_args,
+            metadata_extra_args,
+            config_path,
             extra_env,
             set_test,
             cfg_overrides,
@@ -268,7 +272,8 @@ impl ProjectWorkspace {
 
         tracing::info!(workspace = %cargo_toml, src_root = ?sysroot.rust_lib_src_root(), root = ?sysroot.root(), "Using sysroot");
         progress("querying project metadata".to_owned());
-        let config_file = CargoConfigFile::load(cargo_toml, extra_env, &sysroot);
+        let config_file =
+            CargoConfigFile::load(cargo_toml, extra_env, &sysroot, config_path.as_deref());
         let config_file_ = config_file.clone();
         let toolchain_config = QueryConfig::Cargo(&sysroot, cargo_toml, &config_file_);
         let targets =
@@ -289,9 +294,11 @@ impl ProjectWorkspace {
                 features: features.clone(),
                 targets: targets.clone(),
                 extra_args: extra_args.clone(),
+                metadata_extra_args: metadata_extra_args.clone(),
+                config_path: config_path.clone(),
                 extra_env: extra_env.clone(),
                 toolchain_version: toolchain.clone(),
-                kind: "workspace",
+                kind: CargoMetadataKind::Workspace,
             },
             &sysroot,
             *no_deps,
@@ -311,13 +318,18 @@ impl ProjectWorkspace {
             let target_data = Builder::new()
                 .name("ProjectWorkspace::target_data".to_owned())
                 .spawn_scoped(s, || {
-                    target_data::get(toolchain_config, targets.first().map(Deref::deref), extra_env)
-                        .inspect_err(|e| {
-                            tracing::error!(%e,
-                                "failed fetching data layout for \
-                                {cargo_toml:?} workspace"
-                            )
-                        })
+                    target_data::get(
+                        toolchain_config,
+                        targets.first().map(Deref::deref),
+                        extra_env,
+                        toolchain.as_ref(),
+                    )
+                    .inspect_err(|e| {
+                        tracing::error!(%e,
+                            "failed fetching data layout for \
+                            {cargo_toml:?} workspace"
+                        )
+                    })
                 })
                 .expect("failed to spawn thread");
 
@@ -343,9 +355,11 @@ impl ProjectWorkspace {
                             features: crate::CargoFeatures::default(),
                             targets: targets.clone(),
                             extra_args: extra_args.clone(),
+                            metadata_extra_args: metadata_extra_args.clone(),
+                            config_path: config_path.clone(),
                             extra_env: extra_env.clone(),
                             toolchain_version: toolchain.clone(),
-                            kind: "rustc-dev"
+                            kind: CargoMetadataKind::Rustc
                         },
                         &sysroot,
                         *no_deps,
@@ -488,7 +502,12 @@ impl ProjectWorkspace {
                 rustc_cfg::get(query_config, targets.first().map(Deref::deref), &config.extra_env)
             });
             let data_layout = s.spawn(|| {
-                target_data::get(query_config, targets.first().map(Deref::deref), &config.extra_env)
+                target_data::get(
+                    query_config,
+                    targets.first().map(Deref::deref),
+                    &config.extra_env,
+                    toolchain.as_ref(),
+                )
             });
             let loaded_sysroot = s.spawn(|| {
                 if let Some(sysroot_project) = sysroot_project {
@@ -546,13 +565,19 @@ impl ProjectWorkspace {
             None => Sysroot::empty(),
         };
 
-        let config_file = CargoConfigFile::load(detached_file, &config.extra_env, &sysroot);
+        let config_file = CargoConfigFile::load(
+            detached_file,
+            &config.extra_env,
+            &sysroot,
+            config.config_path.as_deref(),
+        );
         let query_config = QueryConfig::Cargo(&sysroot, detached_file, &config_file);
         let toolchain = version::get(query_config, &config.extra_env).ok().flatten();
         let targets = target_tuple::get(query_config, config.target.as_deref(), &config.extra_env)
             .unwrap_or_default();
         let rustc_cfg = rustc_cfg::get(query_config, None, &config.extra_env);
-        let target_data = target_data::get(query_config, None, &config.extra_env);
+        let target_data =
+            target_data::get(query_config, None, &config.extra_env, toolchain.as_ref());
 
         let loaded_sysroot = sysroot.load_workspace(
             &RustSourceWorkspaceConfig::CargoMetadata(sysroot_metadata_config(
@@ -575,9 +600,11 @@ impl ProjectWorkspace {
                 features: config.features.clone(),
                 targets,
                 extra_args: config.extra_args.clone(),
+                metadata_extra_args: config.metadata_extra_args.clone(),
+                config_path: config.config_path.clone(),
                 extra_env: config.extra_env.clone(),
                 toolchain_version: toolchain.clone(),
-                kind: "detached-file",
+                kind: CargoMetadataKind::DetachedFile,
             },
             &sysroot,
             config.no_deps,
@@ -744,7 +771,7 @@ impl ProjectWorkspace {
                     .packages()
                     .filter_map(|pkg| {
                         if ws[pkg].is_local {
-                            // the local ones are included in the main `PackageRoot`` below
+                            // the local ones are included in the main `PackageRoot` below
                             return None;
                         }
                         let pkg_root = ws[pkg].manifest.parent().to_path_buf();
@@ -764,7 +791,7 @@ impl ProjectWorkspace {
                 RustLibSrcWorkspace::Json(project_json) => project_json
                     .crates()
                     .map(|(_, krate)| PackageRoot {
-                        is_local: false,
+                        is_local: krate.is_workspace_member,
                         include: krate.include.clone(),
                         exclude: krate.exclude.clone(),
                     })
@@ -807,6 +834,7 @@ impl ProjectWorkspace {
                     .packages()
                     .map(|pkg| {
                         let is_local = cargo[pkg].is_local;
+                        let is_member = cargo[pkg].is_member;
                         let pkg_root = cargo[pkg].manifest.parent().to_path_buf();
 
                         let mut include = vec![pkg_root.clone()];
@@ -840,9 +868,11 @@ impl ProjectWorkspace {
                         let mut exclude = vec![pkg_root.join(".git")];
                         if is_local {
                             include.extend(self.extra_includes.iter().cloned());
-
                             exclude.push(pkg_root.join("target"));
-                        } else {
+                        }
+                        if !is_member {
+                            // For non-workspace-members, we only resolve library targets,
+                            // so none of these need to be loaded into the VFS.
                             exclude.push(pkg_root.join("tests"));
                             exclude.push(pkg_root.join("examples"));
                             exclude.push(pkg_root.join("benches"));
@@ -853,10 +883,25 @@ impl ProjectWorkspace {
                     })
                     .chain(mk_sysroot())
                     .chain(rustc.iter().map(|a| a.as_ref()).flat_map(|(rustc, _)| {
-                        rustc.packages().map(move |krate| PackageRoot {
-                            is_local: false,
-                            include: vec![rustc[krate].manifest.parent().to_path_buf()],
-                            exclude: Vec::new(),
+                        rustc.packages().map(move |krate| {
+                            let krate = &rustc[krate];
+                            let include = if krate.name == "rustc_proc_macro" {
+                                // rustc_proc_macro sets its root to ../../library/proc_macro, so we need to include both the manifest
+                                // and the root separately.
+                                vec![
+                                    krate.manifest.parent().to_path_buf(),
+                                    rustc[krate.targets[0]]
+                                        .root
+                                        .parent()
+                                        .unwrap()
+                                        .parent()
+                                        .unwrap()
+                                        .to_path_buf(),
+                                ]
+                            } else {
+                                vec![krate.manifest.parent().to_path_buf()]
+                            };
+                            PackageRoot { is_local: false, include, exclude: Vec::new() }
                         })
                     }))
                     .collect()
@@ -870,6 +915,7 @@ impl ProjectWorkspace {
                 .chain(cargo_script.iter().flat_map(|(cargo, build_scripts, _)| {
                     cargo.packages().map(|pkg| {
                         let is_local = cargo[pkg].is_local;
+                        let is_member = cargo[pkg].is_member;
                         let pkg_root = cargo[pkg].manifest.parent().to_path_buf();
 
                         let mut include = vec![pkg_root.clone()];
@@ -905,7 +951,10 @@ impl ProjectWorkspace {
                             include.extend(self.extra_includes.iter().cloned());
 
                             exclude.push(pkg_root.join("target"));
-                        } else {
+                        }
+                        if !is_member {
+                            // For non-workspace-members, we only resolve library targets,
+                            // so none of these need to be loaded into the VFS.
                             exclude.push(pkg_root.join("tests"));
                             exclude.push(pkg_root.join("examples"));
                             exclude.push(pkg_root.join("benches"));
@@ -1161,11 +1210,13 @@ fn project_json_to_crate_graph(
                                 name: Some(name.canonical_name().to_owned()),
                             }
                         }
+                    } else if is_sysroot {
+                        CrateOrigin::Lang(LangCrateOrigin::Dependency)
                     } else {
                         CrateOrigin::Local { repo: None, name: None }
                     },
                     crate_attrs.clone(),
-                    *is_proc_macro,
+                    TargetKind::Lib { is_proc_macro: *is_proc_macro },
                     match proc_macro_cwd {
                         Some(path) => Arc::new(path.clone()),
                         None => project_root.clone(),
@@ -1294,6 +1345,8 @@ fn cargo_to_crate_graph(
                             name: Some(Symbol::intern(&pkg_data.name)),
                         }
                     }
+                } else if cargo.is_sysroot() {
+                    CrateOrigin::Lang(LangCrateOrigin::Dependency)
                 } else {
                     CrateOrigin::Library {
                         repo: pkg_data.repository.clone(),
@@ -1470,7 +1523,7 @@ fn detached_file_to_crate_graph(
             name: display_name.map(|n| n.canonical_name().to_owned()),
         },
         Vec::new(),
-        false,
+        TargetKind::Lib { is_proc_macro: false },
         Arc::new(detached_file.parent().to_path_buf()),
         crate_ws_data,
     );
@@ -1651,7 +1704,7 @@ fn add_target_crate_root(
         env,
         origin,
         Vec::new(),
-        matches!(kind, TargetKind::Lib { is_proc_macro: true }),
+        kind,
         proc_macro_cwd,
         crate_ws_data,
     );
@@ -1717,7 +1770,7 @@ fn extend_crate_graph_with_sysroot(
                     !matches!(lang_crate, LangCrateOrigin::Test | LangCrateOrigin::Alloc),
                 )),
                 LangCrateOrigin::ProcMacro => libproc_macro = Some(cid),
-                LangCrateOrigin::Other => (),
+                LangCrateOrigin::Other | LangCrateOrigin::Dependency => (),
             }
         }
     }
@@ -1827,7 +1880,7 @@ fn sysroot_to_crate_graph(
                     let display_name = CrateDisplayName::from_canonical_name(&stitched[krate].name);
                     let crate_id = crate_graph.add_crate_root(
                         file_id,
-                        Edition::CURRENT_FIXME,
+                        stitched.edition,
                         Some(display_name),
                         None,
                         cfg_options.clone(),
@@ -1835,7 +1888,7 @@ fn sysroot_to_crate_graph(
                         Env::default(),
                         CrateOrigin::Lang(LangCrateOrigin::from(&*stitched[krate].name)),
                         Vec::new(),
-                        false,
+                        TargetKind::Lib { is_proc_macro: false },
                         Arc::new(stitched[krate].root.parent().to_path_buf()),
                         crate_ws_data.clone(),
                     );
@@ -1937,9 +1990,17 @@ fn sysroot_metadata_config(
     CargoMetadataConfig {
         features: Default::default(),
         targets,
+        // NOTE: Not passing extra_args / metadata_extra_args / config_path here is very
+        // intentional. The sysroot config has nothing to do with the workspace's config, so it's
+        // very unlikely to do the right thing (e.g. it'd could try to use vendored dependencies in
+        // the project's config for libstd or what not).
         extra_args: Default::default(),
+        metadata_extra_args: Default::default(),
+        config_path: Default::default(),
+        // FIXME: Passing extra_env is somewhat dubious here, for the same reason we don't pass
+        // extra_args.
         extra_env: config.extra_env.clone(),
         toolchain_version,
-        kind: "sysroot",
+        kind: CargoMetadataKind::Sysroot,
     }
 }

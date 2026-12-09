@@ -1,5 +1,7 @@
 //@ normalize-stderr: "\d+ bits" -> "N bits"
-
+//@ revisions: current next
+//@ ignore-compare-mode-next-solver (explicit revisions)
+//@ [next] compile-flags: -Znext-solver
 // Tests that `transmute` cannot be called on types of different size.
 
 #![allow(warnings)]
@@ -45,6 +47,38 @@ pub struct PtrAndEmptyArray<T: ?Sized> {
 }
 pub unsafe fn shouldnt_work2<T: ?Sized>(from: *mut T) -> PtrAndEmptyArray<T> {
     std::mem::transmute(from)
+    //~^ ERROR cannot transmute between types of different sizes, or dependently-sized types
+}
+
+#[repr(align(16))]
+struct OverAlignWrap<T>(T);
+
+fn shouldnt_work3<T: ?Sized>(x: OverAlignWrap<*const T>) -> *const T {
+    unsafe { transmute(x) }
+    //~^ ERROR cannot transmute between types of different sizes, or dependently-sized types
+}
+
+// With `repr(C)`, this type has a disriminant, so it does not have the same size as `T`.
+#[repr(C)]
+enum NotANewtype<T> {
+    SingleVariant(T),
+}
+
+fn shouldnt_work4<T: ?Sized>(x: &T) -> NotANewtype<&T> {
+    unsafe { transmute(x) }
+    //~^ ERROR cannot transmute between types of different sizes, or dependently-sized types
+}
+
+// With `repr(C)`, this type has a disriminant; NPO does not kick in.
+// Therefore this is always bigger than `T`.
+#[repr(C)]
+enum NotNullPointerOptimized<T> {
+    Some(T),
+    None
+}
+
+fn shouldnt_work5<T: ?Sized>(x: &T) -> NotNullPointerOptimized<&T> {
+    unsafe { transmute(x) }
     //~^ ERROR cannot transmute between types of different sizes, or dependently-sized types
 }
 

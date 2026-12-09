@@ -2,22 +2,23 @@
 //! `Machine` trait.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::{fmt, process};
 
 use rand::rngs::StdRng;
-use rand::{Rng, SeedableRng};
+use rand::{RngExt, SeedableRng};
 use rustc_abi::{Align, ExternAbi, Size};
 use rustc_apfloat::{Float, FloatConvert};
+use rustc_ast::Mutability;
 use rustc_ast::expand::allocator::{self, SpecialAllocatorMethod};
+use rustc_attr_ir::{InlineAttr, Linkage};
 use rustc_data_structures::either::Either;
 use rustc_data_structures::fx::{FxHashMap, FxHashSet};
 #[allow(unused)]
 use rustc_data_structures::static_assert_size;
-use rustc_hir::attrs::InlineAttr;
+use rustc_hir::def::DefKind;
 use rustc_log::tracing;
 use rustc_middle::middle::codegen_fn_attrs::TargetFeatureKind;
 use rustc_middle::mir;
@@ -25,21 +26,22 @@ use rustc_middle::query::TyCtxtAt;
 use rustc_middle::ty::layout::{
     HasTyCtxt, HasTypingEnv, LayoutCx, LayoutError, LayoutOf, TyAndLayout,
 };
-use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
+use rustc_middle::ty::{self, AtomicOrdering, Instance, Ty, TyCtxt};
 use rustc_session::config::InliningThreshold;
 use rustc_span::def_id::{CrateNum, DefId};
-use rustc_span::{Span, SpanData, Symbol};
+use rustc_span::{Span, Symbol};
 use rustc_symbol_mangling::mangle_internal_symbol;
 use rustc_target::callconv::FnAbi;
 use rustc_target::spec::{Arch, Os};
 
 use crate::alloc_addresses::EvalContextExt;
-use crate::concurrency::cpu_affinity::{self, CpuAffinityMask};
 use crate::concurrency::data_race::{self, NaReadType, NaWriteType};
-use crate::concurrency::sync::SyncObj;
+use crate::concurrency::scheduler::DelayedCallbacks;
 use crate::concurrency::{
     AllocDataRaceHandler, GenmcCtx, GenmcEvalContextExt as _, GlobalDataRaceHandler, weak_memory,
 };
+use crate::data_structures::range_object_map::RangeObjectMap;
+use crate::helpers::is_no_core;
 use crate::*;
 
 /// First real-time signal.
@@ -202,8 +204,10 @@ pub enum MiriMemoryKind {
     /// Memory for thread-local statics.
     /// This memory may leak.
     Tls,
-    /// Memory mapped directly by the program
+    /// Memory mapped directly by the program.
     Mmap,
+    /// Memory allocated for `getaddrinfo` result.
+    SocketAddress,
 }
 
 impl From<MiriMemoryKind> for MemoryKind {
@@ -219,7 +223,7 @@ impl MayLeak for MiriMemoryKind {
         use self::MiriMemoryKind::*;
         match self {
             Rust | Miri | C | WinHeap | WinLocal | Runtime => false,
-            Machine | Global | ExternStatic | Tls | Mmap => true,
+            Machine | Global | ExternStatic | Tls | Mmap | SocketAddress => true,
         }
     }
 }
@@ -232,7 +236,7 @@ impl MiriMemoryKind {
             // Heap allocations are fine since the `Allocation` is created immediately.
             Rust | Miri | C | WinHeap | WinLocal | Mmap => true,
             // Everything else is unclear, let's not show potentially confusing spans.
-            Machine | Global | ExternStatic | Tls | Runtime => false,
+            Machine | Global | ExternStatic | Tls | Runtime | SocketAddress => false,
         }
     }
 }
@@ -252,6 +256,7 @@ impl fmt::Display for MiriMemoryKind {
             ExternStatic => write!(f, "extern static"),
             Tls => write!(f, "thread-local static"),
             Mmap => write!(f, "mmap"),
+            SocketAddress => write!(f, "socket address"),
         }
     }
 }
@@ -300,7 +305,8 @@ pub enum ProvenanceExtra {
 
 #[cfg(target_pointer_width = "64")]
 static_assert_size!(StrictPointer, 24);
-// FIXME: this would with in 24bytes but layout optimizations are not smart enough
+// Pointer does not fit as the layout algorithm isn't smart enough (but also, we tried using
+// pattern types to get a larger niche that makes this fit and it didn't improve performance).
 // #[cfg(target_pointer_width = "64")]
 //static_assert_size!(Pointer, 24);
 #[cfg(target_pointer_width = "64")]
@@ -385,11 +391,9 @@ pub struct AllocExtra<'tcx> {
     /// if this allocation is leakable. The backtrace is not
     /// pruned yet; that should be done before printing it.
     pub backtrace: Option<Vec<FrameInfo<'tcx>>>,
-    /// Synchronization objects like to attach extra data to particular addresses. We store that
-    /// inside the relevant allocation, to ensure that everything is removed when the allocation is
-    /// freed.
-    /// This maps offsets to synchronization-primitive-specific data.
-    pub sync_objs: BTreeMap<Size, Box<dyn SyncObj>>,
+    /// Some shims implement APIs that manipulate opaque data stored in memory, or that attach
+    /// extra data to particular memory locations. This is where we store that data.
+    pub meta_objs: RangeObjectMap<Box<dyn MetaObj>>,
 }
 
 // We need a `Clone` impl because the machine passes `Allocation` through `Cow`...
@@ -402,7 +406,7 @@ impl<'tcx> Clone for AllocExtra<'tcx> {
 
 impl VisitProvenance for AllocExtra<'_> {
     fn visit_provenance(&self, visit: &mut VisitWith<'_>) {
-        let AllocExtra { borrow_tracker, data_race, backtrace: _, sync_objs: _ } = self;
+        let AllocExtra { borrow_tracker, data_race, backtrace: _, meta_objs: _ } = self;
 
         borrow_tracker.visit_provenance(visit);
         data_race.visit_provenance(visit);
@@ -425,15 +429,33 @@ pub struct PrimitiveLayouts<'tcx> {
     pub u128: TyAndLayout<'tcx>,
     pub usize: TyAndLayout<'tcx>,
     pub bool: TyAndLayout<'tcx>,
-    pub mut_raw_ptr: TyAndLayout<'tcx>,   // *mut ()
-    pub const_raw_ptr: TyAndLayout<'tcx>, // *const ()
+    pub unit_ptr_mut: TyAndLayout<'tcx>,   // *mut ()
+    pub unit_ptr_const: TyAndLayout<'tcx>, // *const ()
+    pub void_ptr_mut: TyAndLayout<'tcx>,   // *mut c_void
+    pub void_ptr_const: TyAndLayout<'tcx>, // *const c_void
+    pub fn_ptr: TyAndLayout<'tcx>,         // extern "C" fn()
 }
 
 impl<'tcx> PrimitiveLayouts<'tcx> {
     fn new(layout_cx: LayoutCx<'tcx>) -> Result<Self, &'tcx LayoutError<'tcx>> {
         let tcx = layout_cx.tcx();
-        let mut_raw_ptr = Ty::new_mut_ptr(tcx, tcx.types.unit);
-        let const_raw_ptr = Ty::new_imm_ptr(tcx, tcx.types.unit);
+
+        let unit_ptr_mut = Ty::new_mut_ptr(tcx, tcx.types.unit);
+        let unit_ptr_const = Ty::new_imm_ptr(tcx, tcx.types.unit);
+        // We fall back to `()` if the lang item is missing, so `no_core` works better with Miri.
+        let c_void = match tcx.lang_items().c_void() {
+            Some(c_void) => ty::Instance::mono(tcx, c_void).ty(tcx, layout_cx.typing_env),
+            None => tcx.types.unit,
+        };
+        let void_ptr_mut = Ty::new_mut_ptr(tcx, c_void);
+        let void_ptr_const = Ty::new_imm_ptr(tcx, c_void);
+
+        let sig_kind = ty::FnSigKind::default()
+            .set_abi(ExternAbi::C { unwind: false })
+            .set_safety(rustc_hir::Safety::Safe);
+        let fn_ptr =
+            Ty::new_fn_ptr(tcx, ty::Binder::dummy(tcx.mk_fn_sig([], tcx.types.unit, sig_kind)));
+
         Ok(Self {
             unit: layout_cx.layout_of(tcx.types.unit)?,
             i8: layout_cx.layout_of(tcx.types.i8)?,
@@ -449,8 +471,11 @@ impl<'tcx> PrimitiveLayouts<'tcx> {
             u128: layout_cx.layout_of(tcx.types.u128)?,
             usize: layout_cx.layout_of(tcx.types.usize)?,
             bool: layout_cx.layout_of(tcx.types.bool)?,
-            mut_raw_ptr: layout_cx.layout_of(mut_raw_ptr)?,
-            const_raw_ptr: layout_cx.layout_of(const_raw_ptr)?,
+            unit_ptr_mut: layout_cx.layout_of(unit_ptr_mut)?,
+            unit_ptr_const: layout_cx.layout_of(unit_ptr_const)?,
+            void_ptr_mut: layout_cx.layout_of(void_ptr_mut)?,
+            void_ptr_const: layout_cx.layout_of(void_ptr_const)?,
+            fn_ptr: layout_cx.layout_of(fn_ptr)?,
         })
     }
 
@@ -510,6 +535,8 @@ pub struct MiriMachine<'tcx> {
     pub(crate) argc: Option<Pointer>,
     pub(crate) argv: Option<Pointer>,
     pub(crate) cmd_line: Option<Pointer>,
+    /// The binary we pretend to be.
+    pub(crate) current_exe: Option<PathBuf>,
 
     /// TLS state.
     pub(crate) tls: TlsData<'tcx>,
@@ -527,8 +554,8 @@ pub struct MiriMachine<'tcx> {
     /// The table of directory descriptors.
     pub(crate) dirs: shims::DirTable,
 
-    /// The list of all EpollEventInterest.
-    pub(crate) epoll_interests: shims::EpollInterestTable,
+    /// Managing file descriptors whose readiness needs to be updated.
+    pub(crate) delayed_callbacks: Rc<DelayedCallbacks>,
 
     /// This machine's monotone clock.
     pub(crate) monotonic_clock: MonotonicClock,
@@ -536,10 +563,14 @@ pub struct MiriMachine<'tcx> {
     /// The set of threads.
     pub(crate) threads: ThreadManager<'tcx>,
 
+    /// Handles blocking I/O and polling for completion.
+    pub(crate) blocking_io: BlockingIoManager,
+
     /// Stores which thread is eligible to run on which CPUs.
     /// This has no effect at all, it is just tracked to produce the correct result
     /// in `sched_getaffinity`
-    pub(crate) thread_cpu_affinity: FxHashMap<ThreadId, CpuAffinityMask>,
+    /// This will be `None` when running `#![no_core]` crates.
+    pub(crate) thread_cpu_affinity: Option<FxHashMap<ThreadId, shims::CpuAffinityMask>>,
 
     /// Precomputed `TyLayout`s for primitive data types that are commonly used inside Miri.
     pub(crate) layouts: PrimitiveLayouts<'tcx>,
@@ -556,7 +587,7 @@ pub struct MiriMachine<'tcx> {
 
     /// Cache of `Instance` exported under the given `Symbol` name.
     /// `None` means no `Instance` exported under the given name is found.
-    pub(crate) exported_symbols_cache: FxHashMap<Symbol, Option<Instance<'tcx>>>,
+    pub(crate) exported_symbols_cache: RefCell<FxHashMap<Symbol, Option<Instance<'tcx>>>>,
 
     /// Equivalent setting as RUST_BACKTRACE on encountering an error.
     pub(crate) backtrace_style: BacktraceStyle,
@@ -565,7 +596,12 @@ pub struct MiriMachine<'tcx> {
     pub(crate) user_relevant_crates: Vec<CrateNum>,
 
     /// Mapping extern static names to their pointer.
-    extern_statics: FxHashMap<Symbol, StrictPointer>,
+    pub(crate) extern_statics: FxHashMap<Symbol, StrictPointer>,
+    /// Statics with `import_linkage` have an extra indirection
+    /// (<https://github.com/rust-lang/rust/issues/156468>) so we keep them in a separate table.
+    pub(crate) extern_statics_imports: FxHashMap<Symbol, StrictPointer>,
+    /// A pointer to the allocation we provide for non-existent weak symbols.
+    pub(crate) extern_static_weak_import_default: Option<StrictPointer>,
 
     /// The random number generator used for resolving non-determinism.
     /// Needs to be queried by ptr_to_int, hence needs interior mutability.
@@ -595,13 +631,13 @@ pub struct MiriMachine<'tcx> {
     pub(crate) basic_block_count: u64,
 
     /// Handle of the optional shared object file for native functions.
-    #[cfg(all(unix, feature = "native-lib"))]
+    #[cfg(all(feature = "native-lib", unix))]
     pub native_lib: Vec<(libloading::Library, std::path::PathBuf)>,
-    #[cfg(not(all(unix, feature = "native-lib")))]
+    #[cfg(not(all(feature = "native-lib", unix)))]
     pub native_lib: Vec<!>,
     /// A memory location for exchanging the current `ecx` pointer with native code.
-    #[cfg(all(unix, feature = "native-lib"))]
-    pub native_lib_ecx_interchange: &'static Cell<usize>,
+    #[cfg(all(feature = "native-lib", unix))]
+    pub native_lib_ecx_interchange: &'static std::cell::Cell<usize>,
 
     /// Run a garbage collector for BorTags every N basic blocks.
     pub(crate) gc_interval: u32,
@@ -634,11 +670,6 @@ pub struct MiriMachine<'tcx> {
     /// A cache of "data range" computations for unions (i.e., the offsets of non-padding bytes).
     union_data_ranges: FxHashMap<Ty<'tcx>, RangeSet>,
 
-    /// Caches the sanity-checks for various pthread primitives.
-    pub(crate) pthread_mutex_sanity: Cell<bool>,
-    pub(crate) pthread_rwlock_sanity: Cell<bool>,
-    pub(crate) pthread_condvar_sanity: Cell<bool>,
-
     /// (Foreign) symbols that are synthesized as part of the allocator shim: the key indicates the
     /// name of the symbol being synthesized; the value indicates whether this should invoke some
     /// other symbol or whether this has special allocator semantics.
@@ -646,16 +677,20 @@ pub struct MiriMachine<'tcx> {
     /// Cache for `mangle_internal_symbol`.
     pub(crate) mangle_internal_symbol_cache: FxHashMap<&'static str, String>,
 
-    /// Always prefer the intrinsic fallback body over the native Miri implementation.
-    pub force_intrinsic_fallback: bool,
-
     /// Whether floating-point operations can behave non-deterministically.
     pub float_nondet: bool,
     /// Whether floating-point operations can have a non-deterministic rounding error.
     pub float_rounding_error: FloatRoundingErrorMode,
 
-    /// Whether Miri artifically introduces short reads/writes on file descriptors.
+    /// Whether Miri artificially introduces short reads/writes on file descriptors.
     pub short_fd_operations: bool,
+
+    /// Whether `exit` has been called (or, equivalently, `main` has returned).
+    /// It is UB to call `exit` again.
+    pub exit_called: bool,
+
+    /// Whether to error when encountering an unknown weak symbol, `dlsym`, or syscall.
+    pub error_on_unknown_optional_symbols: bool,
 }
 
 impl<'tcx> MiriMachine<'tcx> {
@@ -702,15 +737,11 @@ impl<'tcx> MiriMachine<'tcx> {
             let target = &tcx.sess.target;
             match target.arch {
                 Arch::Wasm32 | Arch::Wasm64 => 64 * 1024, // https://webassembly.github.io/spec/core/exec/runtime.html#memory-instances
-                Arch::AArch64 => {
-                    if target.is_like_darwin {
-                        // No "definitive" source, but see:
-                        // https://www.wwdcnotes.com/notes/wwdc20/10214/
-                        // https://github.com/ziglang/zig/issues/11308 etc.
-                        16 * 1024
-                    } else {
-                        4 * 1024
-                    }
+                Arch::AArch64 if target.is_like_darwin => {
+                    // No "definitive" source, but see:
+                    // https://www.wwdcnotes.com/notes/wwdc20/10214/
+                    // https://github.com/ziglang/zig/issues/11308 etc.
+                    16 * 1024
                 }
                 _ => 4 * 1024,
             }
@@ -720,19 +751,30 @@ impl<'tcx> MiriMachine<'tcx> {
         let stack_size =
             if tcx.pointer_size().bits() < 32 { page_size * 4 } else { page_size * 16 };
         assert!(
-            usize::try_from(config.num_cpus).unwrap() <= cpu_affinity::MAX_CPUS,
+            usize::try_from(config.num_cpus).unwrap() <= shims::cpu_affinity::MAX_CPUS,
             "miri only supports up to {} CPUs, but {} were configured",
-            cpu_affinity::MAX_CPUS,
+            shims::cpu_affinity::MAX_CPUS,
             config.num_cpus
         );
         let threads = ThreadManager::new(config);
-        let mut thread_cpu_affinity = FxHashMap::default();
-        if matches!(&tcx.sess.target.os, Os::Linux | Os::FreeBsd | Os::Android) {
-            thread_cpu_affinity
-                .insert(threads.active_thread(), CpuAffinityMask::new(&layout_cx, config.num_cpus));
-        }
+        let thread_cpu_affinity =
+            if matches!(&tcx.sess.target.os, Os::Linux | Os::FreeBsd | Os::Android)
+                && !is_no_core(tcx)
+            {
+                let mut affinity = FxHashMap::default();
+                affinity.insert(
+                    threads.active_thread(),
+                    shims::CpuAffinityMask::new(&layout_cx, config.num_cpus),
+                );
+                Some(affinity)
+            } else {
+                None
+            };
+        let blocking_io = BlockingIoManager::new(config.isolated_op == IsolatedOp::Allow)
+            .expect("Couldn't create poll instance");
         let alloc_addresses =
             RefCell::new(alloc_addresses::GlobalStateInner::new(config, stack_addr, tcx));
+
         MiriMachine {
             tcx,
             borrow_tracker,
@@ -744,22 +786,26 @@ impl<'tcx> MiriMachine<'tcx> {
             argc: None,
             argv: None,
             cmd_line: None,
+            current_exe: config.current_exe.clone(),
             tls: TlsData::default(),
             isolated_op: config.isolated_op,
             validation: config.validation,
             fds: shims::FdTable::init(config.mute_stdout_stderr),
-            epoll_interests: shims::EpollInterestTable::new(),
+            delayed_callbacks: Rc::new(DelayedCallbacks::default()),
             dirs: Default::default(),
             layouts,
             threads,
             thread_cpu_affinity,
+            blocking_io,
             static_roots: Vec::new(),
             profiler,
             string_cache: Default::default(),
-            exported_symbols_cache: FxHashMap::default(),
+            exported_symbols_cache: RefCell::new(FxHashMap::default()),
             backtrace_style: config.backtrace_style,
             user_relevant_crates,
             extern_statics: FxHashMap::default(),
+            extern_statics_imports: FxHashMap::default(),
+            extern_static_weak_import_default: None,
             rng: RefCell::new(rng),
             allocator: (!config.native_lib.is_empty())
                 .then(|| Rc::new(RefCell::new(crate::alloc::isolated_alloc::IsolatedAlloc::new()))),
@@ -771,7 +817,7 @@ impl<'tcx> MiriMachine<'tcx> {
             report_progress: config.report_progress,
             basic_block_count: 0,
             monotonic_clock: MonotonicClock::new(config.isolated_op == IsolatedOp::Allow),
-            #[cfg(all(unix, feature = "native-lib"))]
+            #[cfg(all(feature = "native-lib", unix))]
             native_lib: config.native_lib.iter().map(|lib_file_path| {
                 let host_triple = rustc_session::config::host_tuple();
                 let target_triple = tcx.sess.opts.target_triple.tuple();
@@ -793,9 +839,9 @@ impl<'tcx> MiriMachine<'tcx> {
                     lib_file_path.clone(),
                 )
             }).collect(),
-            #[cfg(all(unix, feature = "native-lib"))]
-            native_lib_ecx_interchange: Box::leak(Box::new(Cell::new(0))),
-            #[cfg(not(all(unix, feature = "native-lib")))]
+            #[cfg(all(feature = "native-lib", unix))]
+            native_lib_ecx_interchange: Box::leak(Box::new(std::cell::Cell::new(0))),
+            #[cfg(not(all(feature = "native-lib", unix)))]
             native_lib: config.native_lib.iter().map(|_| {
                 panic!("calling functions from native libraries via FFI is not supported in this build of Miri")
             }).collect(),
@@ -809,15 +855,13 @@ impl<'tcx> MiriMachine<'tcx> {
             allocation_spans: RefCell::new(FxHashMap::default()),
             symbolic_alignment: RefCell::new(FxHashMap::default()),
             union_data_ranges: FxHashMap::default(),
-            pthread_mutex_sanity: Cell::new(false),
-            pthread_rwlock_sanity: Cell::new(false),
-            pthread_condvar_sanity: Cell::new(false),
             allocator_shim_symbols: Self::allocator_shim_symbols(tcx),
             mangle_internal_symbol_cache: Default::default(),
-            force_intrinsic_fallback: config.force_intrinsic_fallback,
             float_nondet: config.float_nondet,
             float_rounding_error: config.float_rounding_error,
             short_fd_operations: config.short_fd_operations,
+            exit_called: false,
+            error_on_unknown_optional_symbols: config.error_on_unknown_optional_symbols,
         }
     }
 
@@ -885,12 +929,6 @@ impl<'tcx> MiriMachine<'tcx> {
         interp_ok(())
     }
 
-    pub(crate) fn add_extern_static(ecx: &mut MiriInterpCx<'tcx>, name: &str, ptr: Pointer) {
-        // This got just allocated, so there definitely is a pointer here.
-        let ptr = ptr.into_pointer_or_addr().unwrap();
-        ecx.machine.extern_statics.try_insert(Symbol::intern(name), ptr).unwrap();
-    }
-
     pub(crate) fn communicate(&self) -> bool {
         self.isolated_op == IsolatedOp::Allow
     }
@@ -914,19 +952,15 @@ impl<'tcx> MiriMachine<'tcx> {
         Align::from_bytes(self.page_size).unwrap()
     }
 
-    pub(crate) fn allocated_span(&self, alloc_id: AllocId) -> Option<SpanData> {
-        self.allocation_spans
-            .borrow()
-            .get(&alloc_id)
-            .map(|(allocated, _deallocated)| allocated.data())
+    pub(crate) fn allocated_span(&self, alloc_id: AllocId) -> Option<Span> {
+        self.allocation_spans.borrow().get(&alloc_id).map(|(allocated, _deallocated)| *allocated)
     }
 
-    pub(crate) fn deallocated_span(&self, alloc_id: AllocId) -> Option<SpanData> {
+    pub(crate) fn deallocated_span(&self, alloc_id: AllocId) -> Option<Span> {
         self.allocation_spans
             .borrow()
             .get(&alloc_id)
             .and_then(|(_allocated, deallocated)| *deallocated)
-            .map(Span::data)
     }
 
     fn init_allocation(
@@ -986,7 +1020,7 @@ impl<'tcx> MiriMachine<'tcx> {
             borrow_tracker,
             data_race,
             backtrace,
-            sync_objs: BTreeMap::default(),
+            meta_objs: RangeObjectMap::new(),
         })
     }
 }
@@ -1003,13 +1037,17 @@ impl VisitProvenance for MiriMachine<'_> {
             argc,
             argv,
             cmd_line,
+            current_exe: _,
             extern_statics,
+            extern_statics_imports,
+            extern_static_weak_import_default,
             dirs,
             borrow_tracker,
             data_race,
             alloc_addresses,
             fds,
-            epoll_interests:_,
+            blocking_io:_,
+            delayed_callbacks: _,
             tcx: _,
             isolated_op: _,
             validation: _,
@@ -1031,7 +1069,7 @@ impl VisitProvenance for MiriMachine<'_> {
             report_progress: _,
             basic_block_count: _,
             native_lib: _,
-            #[cfg(all(unix, feature = "native-lib"))]
+            #[cfg(all(feature = "native-lib", unix))]
             native_lib_ecx_interchange: _,
             gc_interval: _,
             since_gc: _,
@@ -1043,15 +1081,13 @@ impl VisitProvenance for MiriMachine<'_> {
             allocation_spans: _,
             symbolic_alignment: _,
             union_data_ranges: _,
-            pthread_mutex_sanity: _,
-            pthread_rwlock_sanity: _,
-            pthread_condvar_sanity: _,
             allocator_shim_symbols: _,
             mangle_internal_symbol_cache: _,
-            force_intrinsic_fallback: _,
             float_nondet: _,
             float_rounding_error: _,
             short_fd_operations: _,
+            exit_called: _,
+            error_on_unknown_optional_symbols: _,
         } = self;
 
         threads.visit_provenance(visit);
@@ -1066,9 +1102,9 @@ impl VisitProvenance for MiriMachine<'_> {
         argc.visit_provenance(visit);
         argv.visit_provenance(visit);
         cmd_line.visit_provenance(visit);
-        for ptr in extern_statics.values() {
-            ptr.visit_provenance(visit);
-        }
+        extern_static_weak_import_default.visit_provenance(visit);
+        extern_statics.visit_provenance(visit);
+        extern_statics_imports.visit_provenance(visit);
     }
 }
 
@@ -1186,14 +1222,14 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         if attrs
             .target_features
             .iter()
-            .any(|feature| !ecx.tcx.sess.target_features.contains(&feature.name))
+            .any(|feature| !ecx.tcx.sess.rust_target_features.contains(&feature.name))
         {
             let unavailable = attrs
                 .target_features
                 .iter()
                 .filter(|&feature| {
                     feature.kind != TargetFeatureKind::Implied
-                        && !ecx.tcx.sess.target_features.contains(&feature.name)
+                        && !ecx.tcx.sess.rust_target_features.contains(&feature.name)
                 })
                 .fold(String::new(), |mut s, feature| {
                     if !s.is_empty() {
@@ -1235,7 +1271,7 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
             // to run extra MIR), and Ok(Some(body)) if we found MIR to run for the
             // foreign function
             // Any needed call to `goto_block` will be performed by `emulate_foreign_item`.
-            let args = ecx.copy_fn_args(args); // FIXME: Should `InPlace` arguments be reset to uninit?
+            let args = MiriInterpCx::copy_fn_args(args); // FIXME: Should `InPlace` arguments be reset to uninit?
             let link_name = Symbol::intern(ecx.tcx.symbol_name(instance).name);
             return ecx.emulate_foreign_item(link_name, abi, &args, dest, ret, unwind);
         }
@@ -1262,7 +1298,7 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         ret: Option<mir::BasicBlock>,
         unwind: mir::UnwindAction,
     ) -> InterpResult<'tcx> {
-        let args = ecx.copy_fn_args(args); // FIXME: Should `InPlace` arguments be reset to uninit?
+        let args = MiriInterpCx::copy_fn_args(args); // FIXME: Should `InPlace` arguments be reset to uninit?
         ecx.emulate_dyn_sym(fn_val, abi, &args, dest, ret, unwind)
     }
 
@@ -1276,6 +1312,17 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         unwind: mir::UnwindAction,
     ) -> InterpResult<'tcx, Option<ty::Instance<'tcx>>> {
         ecx.call_intrinsic(instance, args, dest, ret, unwind)
+    }
+
+    #[inline(always)]
+    fn call_llvm_intrinsic(
+        ecx: &mut MiriInterpCx<'tcx>,
+        instance: ty::Instance<'tcx>,
+        args: &[OpTy<'tcx>],
+        dest: &PlaceTy<'tcx>,
+        ret: Option<mir::BasicBlock>,
+    ) -> InterpResult<'tcx, ()> {
+        ecx.call_llvm_intrinsic(instance, args, dest, ret)
     }
 
     #[inline(always)]
@@ -1316,6 +1363,64 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         right: &ImmTy<'tcx>,
     ) -> InterpResult<'tcx, ImmTy<'tcx>> {
         ecx.binary_ptr_op(bin_op, left, right)
+    }
+
+    fn atomic_load(
+        ecx: &MiriInterpCx<'tcx>,
+        place: &MPlaceTy<'tcx>,
+        ordering: AtomicOrdering,
+    ) -> InterpResult<'tcx, Scalar> {
+        ecx.read_scalar_atomic(place, AtomicReadOrd::from(ordering))
+    }
+
+    fn atomic_store(
+        ecx: &mut MiriInterpCx<'tcx>,
+        place: &MPlaceTy<'tcx>,
+        val: &ImmTy<'tcx>,
+        ordering: AtomicOrdering,
+    ) -> InterpResult<'tcx> {
+        ecx.write_scalar_atomic(val.to_scalar(), place, AtomicWriteOrd::from(ordering))
+    }
+
+    fn atomic_rmw(
+        ecx: &mut MiriInterpCx<'tcx>,
+        place: &MPlaceTy<'tcx>,
+        op: AtomicRmwOp,
+        operand: &ImmTy<'tcx>,
+        ordering: AtomicOrdering,
+    ) -> InterpResult<'tcx, Scalar> {
+        ecx.atomic_rmw(place, operand, op, AtomicRwOrd::from(ordering))
+    }
+
+    fn atomic_compare_exchange(
+        ecx: &mut MiriInterpCx<'tcx>,
+        place: &MPlaceTy<'tcx>,
+        expected_old: &ImmTy<'tcx>,
+        new: &ImmTy<'tcx>,
+        can_fail_spuriously: bool,
+        success_ordering: AtomicOrdering,
+        failure_ordering: AtomicOrdering,
+    ) -> InterpResult<'tcx, (Scalar, bool)> {
+        ecx.atomic_compare_exchange(
+            place,
+            expected_old,
+            new.to_scalar(),
+            AtomicRwOrd::from(success_ordering),
+            AtomicReadOrd::from(failure_ordering),
+            can_fail_spuriously,
+        )
+    }
+
+    fn atomic_fence(
+        ecx: &MiriInterpCx<'tcx>,
+        ordering: AtomicOrdering,
+        singlethread: bool,
+    ) -> InterpResult<'tcx> {
+        if singlethread {
+            // We don't support signal handlers or interrupts so this is a NOP.
+            return interp_ok(());
+        }
+        ecx.atomic_fence(AtomicFenceOrd::from(ordering))
     }
 
     #[inline(always)]
@@ -1365,7 +1470,18 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         def_id: DefId,
     ) -> InterpResult<'tcx, StrictPointer> {
         let link_name = Symbol::intern(ecx.tcx.symbol_name(Instance::mono(*ecx.tcx, def_id)).name);
-        if let Some(&ptr) = ecx.machine.extern_statics.get(&link_name) {
+        let def_ty = ecx.tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+        let extern_decl_layout =
+            ecx.tcx.layout_of(ecx.typing_env().as_query_input(def_ty)).unwrap();
+
+        // Look up the `ptr` in the right map, depending on whether this is an "import"
+        // static or a real one.
+        let ptr = match ecx.tcx.codegen_fn_attrs(def_id).import_linkage {
+            None => ecx.machine.extern_statics.get(&link_name),
+            Some(_) => ecx.machine.extern_statics_imports.get(&link_name),
+        };
+        if let Some(&ptr) = ptr {
+            ecx.check_shim_symbol_clash(link_name)?;
             // Various parts of the engine rely on `get_alloc_info` for size and alignment
             // information. That uses the type information of this static.
             // Make sure it matches the Miri allocation for this.
@@ -1373,11 +1489,8 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
                 panic!("extern_statics cannot contain wildcards")
             };
             let info = ecx.get_alloc_info(alloc_id);
-            let def_ty = ecx.tcx.type_of(def_id).instantiate_identity();
-            let extern_decl_layout =
-                ecx.tcx.layout_of(ecx.typing_env().as_query_input(def_ty)).unwrap();
-            if extern_decl_layout.size != info.size || extern_decl_layout.align.abi != info.align {
-                throw_unsup_format!(
+            if extern_decl_layout.size > info.size || extern_decl_layout.align > info.align {
+                throw_ub_format!(
                     "extern static `{link_name}` has been declared as `{krate}::{name}` \
                     with a size of {decl_size} bytes and alignment of {decl_align} bytes, \
                     but Miri emulates it via an extern static shim \
@@ -1391,8 +1504,85 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
                 )
             }
             interp_ok(ptr)
+        } else if let Some(linkage) = ecx.tcx.codegen_fn_attrs(def_id).import_linkage {
+            if linkage != Linkage::ExternalWeak || ecx.machine.error_on_unknown_optional_symbols {
+                throw_unsup_format!(
+                    "encountered unknown symbol {link_name} with linkage {linkage:?}"
+                );
+            }
+            // Symbols with weak linkage default to null if they are not defined. However we can't
+            // create new allocations here. On the plus side we know rustc rejects non-ptr-sized
+            // weak statics so we can just use a single global "null" allocation for all of them.
+            // The memory we are assigning this address to is anyway somewhat "fake", it's an
+            // indirection introduced by how Rust represents external symbols with linkage (see
+            // <https://github.com/rust-lang/rust/issues/156468>). So we can just specify that such
+            // memory does not have unique addresses, despite being technically a `static`.
+            assert_eq!(
+                extern_decl_layout.size,
+                ecx.tcx.data_layout.pointer_size(),
+                "non-pointer-sized weak static"
+            );
+            interp_ok(
+                ecx.machine
+                    .extern_static_weak_import_default
+                    .expect("`missing_weak_symbol` should have been initialized"),
+            )
         } else {
-            throw_unsup_format!("extern static `{link_name}` is not supported by Miri",)
+            // Look for a Rust static with this symbol name in the crate graph.
+            let Some(instance) = ecx.lookup_exported_static(link_name)? else {
+                throw_unsup_format!("extern static `{link_name}` is not supported by Miri");
+            };
+            // Evaluate the static to get its allocation.
+            let place = ecx.eval_global(instance)?;
+            let static_ptr = place.ptr().into_pointer_or_addr().unwrap();
+            // Validate the allocation matches the declared size and alignment.
+            let alloc_id = static_ptr.provenance.get_alloc_id().unwrap();
+            let info = ecx.get_alloc_info(alloc_id);
+            if extern_decl_layout.size > info.size || extern_decl_layout.align > info.align {
+                throw_ub_format!(
+                    "extern static `{link_name}` has been declared as `{krate}::{name}` \
+                    with a size of {decl_size} bytes and alignment of {decl_align} bytes, \
+                    but the exported static with that name has a size of {shim_size} bytes and \
+                    alignment of {shim_align} bytes",
+                    name = ecx.tcx.def_path_str(def_id),
+                    krate = ecx.tcx.crate_name(def_id.krate),
+                    decl_size = extern_decl_layout.size.bytes(),
+                    decl_align = extern_decl_layout.align.bytes(),
+                    shim_size = info.size.bytes(),
+                    shim_align = info.align.bytes(),
+                )
+            }
+            // Check that the mutability of the declared static matches that of the backing.
+            // If the backing static can be modified (because it is a `static mut`, or because
+            // it is a `static` whose type has interior mutability) while the declaration here
+            // is a non-mut `static` with a `Freeze` type, then the compiler's assumption that
+            // the value never changes may be violated, so this may cause UB.
+            // This is somehow defensive, as the allocation might be mutable but no mutation
+            // ever happens, but this is probably the most precise thing we can do.
+            // Specially, the second case is very defensive and we may be able to lift it.
+            let DefKind::Static { mutability, .. } = ecx.tcx.def_kind(def_id) else {
+                unreachable!("`{def_id:?}` is not a static");
+            };
+            let decl_is_mut =
+                !(mutability == Mutability::Not && ecx.type_is_freeze(extern_decl_layout.ty));
+            let backing_is_mut = ecx.get_alloc_mutability(alloc_id)? == Mutability::Mut;
+            if !decl_is_mut && backing_is_mut {
+                throw_ub_format!(
+                    "extern static `{krate}::{name}` is declared as an immutable `static`, \
+                    but the backing static is mutable",
+                    name = ecx.tcx.def_path_str(def_id),
+                    krate = ecx.tcx.crate_name(def_id.krate),
+                )
+            }
+            if decl_is_mut && !backing_is_mut {
+                throw_ub_format!(
+                    "extern static `{krate}::{name}` is declared as an mutable `static`, \
+                    but the backing static is immutable",
+                    name = ecx.tcx.def_path_str(def_id),
+                    krate = ecx.tcx.crate_name(def_id.krate),
+                )
+            }
+            interp_ok(static_ptr)
         }
     }
 
@@ -1467,16 +1657,16 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
     fn ptr_get_alloc(
         ecx: &MiriInterpCx<'tcx>,
         ptr: StrictPointer,
-        size: i64,
+        begin_at_ptr: bool,
     ) -> Option<(AllocId, Size, Self::ProvenanceExtra)> {
-        let rel = ecx.ptr_get_alloc(ptr, size);
+        let rel = ecx.ptr_get_alloc(ptr, begin_at_ptr);
 
-        rel.map(|(alloc_id, size)| {
+        rel.map(|(alloc_id, offset)| {
             let tag = match ptr.provenance {
                 Provenance::Concrete { tag, .. } => ProvenanceExtra::Concrete(tag),
                 Provenance::Wildcard => ProvenanceExtra::Wildcard,
             };
-            (alloc_id, size, tag)
+            (alloc_id, offset, tag)
         })
     }
 
@@ -1538,8 +1728,8 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
             borrow_tracker.before_memory_read(alloc_id, prov_extra, range, machine)?;
         }
         // Check if there are any sync objects that would like to prevent reading this memory.
-        for (_offset, obj) in alloc_extra.sync_objs.range(range.start..range.end()) {
-            obj.on_access(concurrency::sync::AccessKind::Read)?;
+        for obj in alloc_extra.meta_objs.range(range) {
+            obj.on_access()?;
         }
 
         interp_ok(())
@@ -1584,17 +1774,13 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         }
         // Delete sync objects that don't like writes.
         // Most of the time, we can just skip this.
-        if !alloc_extra.sync_objs.is_empty() {
-            let mut to_delete = vec![];
-            for (offset, obj) in alloc_extra.sync_objs.range(range.start..range.end()) {
-                obj.on_access(concurrency::sync::AccessKind::Write)?;
-                if obj.delete_on_write() {
-                    to_delete.push(*offset);
-                }
+        if !alloc_extra.meta_objs.is_empty() {
+            // First inform them about the access.
+            for obj in alloc_extra.meta_objs.range(range) {
+                obj.on_access()?;
             }
-            for offset in to_delete {
-                alloc_extra.sync_objs.remove(&offset);
-            }
+            // Then remove the opaque objects.
+            alloc_extra.meta_objs.remove_range_if(range, |obj| obj.opaque());
         }
         interp_ok(())
     }
@@ -1633,8 +1819,8 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
             borrow_tracker.before_memory_deallocation(alloc_id, prove_extra, size, machine)?;
         }
         // Check if there are any sync objects that would like to prevent freeing this memory.
-        for obj in alloc_extra.sync_objs.values() {
-            obj.on_access(concurrency::sync::AccessKind::Dealloc)?;
+        for obj in alloc_extra.meta_objs.range(AllocRange { start: Size::ZERO, size }) {
+            obj.on_access()?;
         }
 
         if let Some((_, deallocated_at)) = machine.allocation_spans.borrow_mut().get_mut(&alloc_id)
@@ -1648,26 +1834,23 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
     #[inline(always)]
     fn retag_ptr_value(
         ecx: &mut InterpCx<'tcx, Self>,
-        kind: mir::RetagKind,
         val: &ImmTy<'tcx>,
-    ) -> InterpResult<'tcx, ImmTy<'tcx>> {
+        ty: Ty<'tcx>,
+    ) -> InterpResult<'tcx, Option<ImmTy<'tcx>>> {
         if ecx.machine.borrow_tracker.is_some() {
-            ecx.retag_ptr_value(kind, val)
+            ecx.retag_ptr_value(val, ty)
         } else {
-            interp_ok(val.clone())
+            interp_ok(None)
         }
     }
 
     #[inline(always)]
-    fn retag_place_contents(
+    fn with_retag_mode<T>(
         ecx: &mut InterpCx<'tcx, Self>,
-        kind: mir::RetagKind,
-        place: &PlaceTy<'tcx>,
-    ) -> InterpResult<'tcx> {
-        if ecx.machine.borrow_tracker.is_some() {
-            ecx.retag_place_contents(kind, place)?;
-        }
-        interp_ok(())
+        mode: RetagMode,
+        f: impl FnOnce(&mut InterpCx<'tcx, Self>) -> InterpResult<'tcx, T>,
+    ) -> InterpResult<'tcx, T> {
+        if ecx.machine.borrow_tracker.is_some() { ecx.with_retag_mode(mode, f) } else { f(ecx) }
     }
 
     fn protect_in_place_function_argument(
@@ -1753,12 +1936,14 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         }
 
         // Search for BorTags to find all live pointers, then remove all other tags from borrow
-        // stacks.
+        // stacks. Also clean up dropped readiness watchers from the global readiness interest
+        // table and closed source file descriptions in the blocking I/O manager.
         // When debug assertions are enabled, run the GC as often as possible so that any cases
         // where it mistakenly removes an important tag become visible.
         if ecx.machine.gc_interval > 0 && ecx.machine.since_gc >= ecx.machine.gc_interval {
             ecx.machine.since_gc = 0;
             ecx.run_provenance_gc();
+            ecx.machine.blocking_io.run_gc();
         }
 
         // These are our preemption points.
@@ -1802,7 +1987,7 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
             // We have to skip the frame that is just being popped.
             ecx.active_thread_mut().recompute_top_user_relevant_frame(/* skip */ 1);
         }
-        // tracing-tree can autoamtically annotate scope changes, but it gets very confused by our
+        // tracing-tree can automatically annotate scope changes, but it gets very confused by our
         // concurrency and what it prints is just plain wrong. So we print our own information
         // instead. (Cc https://github.com/rust-lang/miri/issues/2266)
         info!("Leaving {}", ecx.frame().instance());
@@ -1833,12 +2018,8 @@ impl<'tcx> Machine<'tcx> for MiriMachine<'tcx> {
         res
     }
 
-    fn after_local_read(
-        ecx: &InterpCx<'tcx, Self>,
-        frame: &Frame<'tcx, Provenance, FrameExtra<'tcx>>,
-        local: mir::Local,
-    ) -> InterpResult<'tcx> {
-        if let Some(data_race) = &frame.extra.data_race {
+    fn after_local_read(ecx: &InterpCx<'tcx, Self>, local: mir::Local) -> InterpResult<'tcx> {
+        if let Some(data_race) = &ecx.frame().extra.data_race {
             let _trace = enter_trace_span!(data_race::after_local_read);
             data_race.local_read(local, &ecx.machine);
         }
@@ -1977,7 +2158,7 @@ pub type DynMachineCallback<'tcx, T> = Box<dyn MachineCallback<'tcx, T> + 'tcx>;
 ///         var1: Ty1,
 ///         var2: Ty2<'tcx>,
 ///     }
-///     |this, arg: ArgTy| {
+///     |ecx, arg: ArgTy| {
 ///         // Implement the callback here.
 ///         todo!()
 ///     }
@@ -1989,7 +2170,7 @@ pub type DynMachineCallback<'tcx, T> = Box<dyn MachineCallback<'tcx, T> + 'tcx>;
 macro_rules! callback {
     (@capture<$tcx:lifetime $(,)? $($lft:lifetime),*>
         { $($name:ident: $type:ty),* $(,)? }
-     |$this:ident, $arg:ident: $arg_ty:ty| $body:expr $(,)?) => {{
+     |$ecx:ident, $arg:ident: $arg_ty:ty| $body:expr $(,)?) => {{
         struct Callback<$tcx, $($lft),*> {
             $($name: $type,)*
             _phantom: std::marker::PhantomData<&$tcx ()>,
@@ -1998,7 +2179,7 @@ macro_rules! callback {
         impl<$tcx, $($lft),*> VisitProvenance for Callback<$tcx, $($lft),*> {
             fn visit_provenance(&self, _visit: &mut VisitWith<'_>) {
                 $(
-                    self.$name.visit_provenance(_visit);
+                    VisitProvenance::visit_provenance(&self.$name, _visit);
                 )*
             }
         }
@@ -2006,7 +2187,7 @@ macro_rules! callback {
         impl<$tcx, $($lft),*> MachineCallback<$tcx, $arg_ty> for Callback<$tcx, $($lft),*> {
             fn call(
                 self: Box<Self>,
-                $this: &mut MiriInterpCx<$tcx>,
+                $ecx: &mut MiriInterpCx<$tcx>,
                 $arg: $arg_ty
             ) -> InterpResult<$tcx> {
                 #[allow(unused_variables)]

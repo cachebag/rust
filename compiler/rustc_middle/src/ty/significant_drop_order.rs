@@ -5,7 +5,7 @@ use rustc_span::Span;
 use smallvec::{SmallVec, smallvec};
 use tracing::{debug, instrument};
 
-use crate::ty::{self, Ty, TyCtxt};
+use crate::ty::{self, Ty, TyCtxt, Unnormalized};
 
 /// An additional filter to exclude well-known types from the ecosystem
 /// because their drops are trivial.
@@ -46,7 +46,7 @@ fn true_significant_drop_ty<'tcx>(
             // These are important types from Rust ecosystem
             ["tracing", "instrument", "Instrumented"] | ["bytes", "Bytes"] => Some(smallvec![]),
             ["hashbrown", "raw", "RawTable" | "RawIntoIter"] => {
-                if let [ty, ..] = &***args
+                if let [ty, ..] = args.as_slice()
                     && let Some(ty) = ty.as_type()
                 {
                     Some(smallvec![ty])
@@ -55,7 +55,7 @@ fn true_significant_drop_ty<'tcx>(
                 }
             }
             ["hashbrown", "raw", "RawDrain"] => {
-                if let [_, ty, ..] = &***args
+                if let [_, ty, ..] = args.as_slice()
                     && let Some(ty) = ty.as_type()
                 {
                     Some(smallvec![ty])
@@ -80,7 +80,7 @@ pub fn extract_component_raw<'tcx>(
     ty_seen: &mut UnordSet<Ty<'tcx>>,
 ) -> SmallVec<[Ty<'tcx>; 4]> {
     // Droppiness does not depend on regions, so let us erase them.
-    let ty = tcx.try_normalize_erasing_regions(typing_env, ty).unwrap_or(ty);
+    let ty = tcx.try_normalize_erasing_regions(typing_env, Unnormalized::new_wip(ty)).unwrap_or(ty);
 
     let tys = tcx.list_significant_drop_tys(typing_env.as_query_input(ty));
     debug!(?ty, "components");
@@ -156,5 +156,8 @@ pub fn ty_dtor_span<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Span> {
         | ty::FnDef(did, _)
         | ty::Foreign(did) => Some(tcx.def_span(did)),
         ty::Param(_) => None,
+
+        // FIXME(scrabsha)
+        ty::View(..) => unimplemented!(),
     }
 }

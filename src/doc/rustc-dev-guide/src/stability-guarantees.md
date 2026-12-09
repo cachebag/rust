@@ -14,13 +14,13 @@ This page gives an overview of our stability guarantees.
 ## rustc-dev-guide links
 
 * [Stabilizing library features](./stability.md)
-* [Stabilizing language features](./stabilization_guide.md)
+* [Stabilizing language features](./stabilization-guide.md)
 * [What qualifies as a bug fix?](./bug-fix-procedure.md#what-qualifies-as-a-bug-fix)
 
 ## Exemptions
 
 Even if some of our infrastructure can be used by others, it is still considered
-internal and comes without stability guarantees. This is a non-exhaustive list
-of components without stability guarantees:
+internal and comes without stability guarantees.
+This is a non-exhaustive list of components without stability guarantees:
 
 * The CLIs and environment variables used by `remote-test-client` / `remote-test-server`

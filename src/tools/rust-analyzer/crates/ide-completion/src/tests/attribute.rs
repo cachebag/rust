@@ -1,7 +1,8 @@
 //! Completion tests for attributes.
 use expect_test::expect;
 
-use crate::tests::{check, check_edit};
+use crate::CompletionConfig;
+use crate::tests::{TEST_CONFIG, check, check_edit, check_edit_with_config};
 
 #[test]
 fn derive_helpers() {
@@ -28,7 +29,6 @@ pub struct Foo(#[m$0] i32);
             at cold
             at deny(…)
             at deprecated
-            at derive                                  macro derive
             at derive(…)
             at diagnostic::do_not_recommend
             at diagnostic::on_unimplemented
@@ -64,11 +64,74 @@ pub struct Foo(#[m$0] i32);
             at unsafe(…)
             at used
             at warn(…)
-            md mac
+            md mac::
             kw crate::
             kw self::
         "#]],
-    )
+    );
+    check(
+        r#"
+//- /mac.rs crate:mac
+#![crate_type = "proc-macro"]
+
+#[proc_macro_derive(MyDerive, attributes(my_cool_helper_attribute))]
+pub fn my_derive() {}
+
+//- /lib.rs crate:lib deps:mac
+#[rustc_builtin_macro]
+pub macro derive($item:item) {}
+
+#[derive(mac::MyDerive)]
+pub struct Foo(#[$0] i32);
+"#,
+        expect![[r#"
+            at allow(…)
+            at automatically_derived
+            at cfg(…)
+            at cfg_attr(…)
+            at cold
+            at deny(…)
+            at deprecated
+            at derive(…)
+            at diagnostic::do_not_recommend
+            at diagnostic::on_unimplemented
+            at doc = "…"
+            at doc = include_str!("…")
+            at doc(alias = "…")
+            at doc(hidden)
+            at expect(…)
+            at export_name = "…"
+            at forbid(…)
+            at global_allocator
+            at ignore = "…"
+            at inline
+            at link
+            at link_name = "…"
+            at link_section = "…"
+            at macro_export
+            at macro_use
+            at must_use
+            at my_cool_helper_attribute derive helper of `MyDerive`
+            at no_mangle
+            at non_exhaustive
+            at panic_handler
+            at path = "…"
+            at proc_macro
+            at proc_macro_attribute
+            at proc_macro_derive(…)
+            at repr(…)
+            at should_panic
+            at target_feature(enable = "…")
+            at test
+            at track_caller
+            at unsafe(…)
+            at used
+            at warn(…)
+            md mac::
+            kw crate::
+            kw self::
+        "#]],
+    );
 }
 
 #[test]
@@ -76,6 +139,7 @@ fn proc_macros() {
     check(
         r#"
 //- proc_macros: identity
+//- minicore: derive
 #[$0]
 struct Foo;
 "#,
@@ -86,6 +150,7 @@ struct Foo;
             at deny(…)
             at deprecated
             at derive(…)
+            at derive_const macro derive_const
             at doc = "…"
             at doc = include_str!("…")
             at doc(alias = "…")
@@ -98,7 +163,8 @@ struct Foo;
             at repr(…)
             at unsafe(…)
             at warn(…)
-            md proc_macros
+            md core::
+            md proc_macros::
             kw crate::
             kw self::
         "#]],
@@ -384,7 +450,6 @@ struct Foo;
             at cfg_attr(…)
             at deny(…)
             at deprecated
-            at derive             macro derive
             at derive(…)
             at derive_const macro derive_const
             at doc = "…"
@@ -399,7 +464,7 @@ struct Foo;
             at repr(…)
             at unsafe(…)
             at warn(…)
-            md core
+            md core::
             kw crate::
             kw self::
         "#]],
@@ -860,6 +925,52 @@ struct Foo;
 }
 
 #[test]
+fn attr_before_arg() {
+    check_edit("allow", r#"#[$0()] fn main() {}"#, r#"#[allow()] fn main() {}"#);
+    check_edit("cfg_attr", r#"#[c$0(test)] fn main() {}"#, r#"#[cfg_attr(test)] fn main() {}"#);
+}
+
+#[test]
+fn attr_without_snippet() {
+    check_edit_with_config(
+        CompletionConfig { snippet_cap: None, ..TEST_CONFIG },
+        "derive",
+        r#"#[$0]"#,
+        r#"#[derive]"#,
+    );
+    check_edit_with_config(
+        CompletionConfig { snippet_cap: None, ..TEST_CONFIG },
+        "allow",
+        r#"#[$0]"#,
+        r#"#[allow]"#,
+    );
+    check_edit_with_config(
+        CompletionConfig { snippet_cap: None, ..TEST_CONFIG },
+        "doc",
+        r#"#![$0]"#,
+        r#"#![doc = ]"#,
+    );
+    check_edit_with_config(
+        CompletionConfig { snippet_cap: None, ..TEST_CONFIG },
+        "type_length_limit",
+        r#"#![$0]"#,
+        r#"#![type_length_limit = ]"#,
+    );
+    check_edit_with_config(
+        CompletionConfig { snippet_cap: None, ..TEST_CONFIG },
+        "docinclude",
+        r#"#[$0]"#,
+        r#"#[doc = include_str!()]"#,
+    );
+    check_edit_with_config(
+        CompletionConfig { snippet_cap: None, ..TEST_CONFIG },
+        "automatically_derived",
+        r#"#[$0]"#,
+        r#"#[automatically_derived]"#,
+    );
+}
+
+#[test]
 fn issue_17479() {
     check(
         r#"
@@ -895,6 +1006,7 @@ mod cfg {
                 ba all
                 ba any
                 ba dbg
+                ba false
                 ba not
                 ba opt_level
                 ba test
@@ -910,6 +1022,7 @@ mod cfg {
                 ba all
                 ba any
                 ba dbg
+                ba false
                 ba not
                 ba opt_level
                 ba test
@@ -929,6 +1042,7 @@ mod cfg {
                 ba all
                 ba any
                 ba dbg
+                ba false
                 ba not
                 ba opt_level
                 ba test
@@ -944,6 +1058,7 @@ mod cfg {
                 ba all
                 ba any
                 ba dbg
+                ba false
                 ba not
                 ba opt_level
                 ba test
@@ -959,6 +1074,7 @@ mod cfg {
                 ba all
                 ba any
                 ba dbg
+                ba false
                 ba not
                 ba opt_level
                 ba test
@@ -974,9 +1090,30 @@ mod cfg {
                 ba all
                 ba any
                 ba dbg
+                ba false
                 ba not
                 ba opt_level
                 ba test
+                ba true
+            "#]],
+        );
+    }
+
+    #[test]
+    fn inside_cfg_attr_gating_attr_macro() {
+        check(
+            r#"
+//- proc_macros: identity
+//- /main.rs cfg:feature=on
+#[cfg_attr(feat$0ure = "on", proc_macros::identity)]
+fn f() {}
+"#,
+            expect![[r#"
+                ba all
+                ba any
+                ba false
+                ba feature
+                ba not
                 ba true
             "#]],
         );
@@ -1005,7 +1142,7 @@ mod cfg {
 #[cfg($0)]
 "#,
             r#"
-#[cfg(opt_level = $0)]
+#[cfg(opt_level = "$1")]
 "#,
         );
     }
@@ -1026,6 +1163,16 @@ mod cfg {
                 ba little
             "#]],
         );
+        check(
+            r#"#[cfg(target_endian = "$0""#,
+            expect![[r#"
+                ba big
+                ba little
+            "#]],
+        );
+
+        check_edit("big", r#"#[cfg(target_endian = b$0"#, r#"#[cfg(target_endian = "big""#);
+        check_edit("big", r#"#[cfg(target_endian = "b$0""#, r#"#[cfg(target_endian = "big""#);
     }
 
     #[test]
@@ -1073,7 +1220,8 @@ mod derive {
                 de PartialEq, Eq
                 de PartialEq, Eq, PartialOrd, Ord
                 de PartialEq, PartialOrd
-                md core
+                md core::
+                md panic::
                 kw crate::
                 kw self::
             "#]],
@@ -1095,7 +1243,8 @@ mod derive {
                 de Eq
                 de Eq, PartialOrd, Ord
                 de PartialOrd
-                md core
+                md core::
+                md panic::
                 kw crate::
                 kw self::
             "#]],
@@ -1117,7 +1266,8 @@ mod derive {
                 de Eq
                 de Eq, PartialOrd, Ord
                 de PartialOrd
-                md core
+                md core::
+                md panic::
                 kw crate::
                 kw self::
             "#]],
@@ -1138,7 +1288,8 @@ mod derive {
                 de Default macro Default
                 de PartialOrd
                 de PartialOrd, Ord
-                md core
+                md core::
+                md panic::
                 kw crate::
                 kw self::
             "#]],
@@ -1155,8 +1306,8 @@ mod derive {
 "#,
             expect![[r#"
                 de DeriveIdentity (use proc_macros::DeriveIdentity) proc_macro DeriveIdentity
-                md core
-                md proc_macros
+                md core::
+                md proc_macros::
                 kw crate::
                 kw self::
             "#]],
@@ -1170,8 +1321,8 @@ use proc_macros::DeriveIdentity;
 "#,
             expect![[r#"
                 de DeriveIdentity proc_macro DeriveIdentity
-                md core
-                md proc_macros
+                md core::
+                md proc_macros::
                 kw crate::
                 kw self::
             "#]],
@@ -1253,9 +1404,9 @@ mod lint {
     #[test]
     fn lint_feature() {
         check_edit(
-            "box_patterns",
-            r#"#[feature(box_$0)] struct Test;"#,
-            r#"#[feature(box_patterns)] struct Test;"#,
+            "deref_patterns",
+            r#"#[feature(deref_$0)] struct Test;"#,
+            r#"#[feature(deref_patterns)] struct Test;"#,
         )
     }
 
@@ -1325,8 +1476,8 @@ mod repr {
             expect![[r#"
                 ba C
                 ba align($0)
+                ba i128
                 ba i16
-                ba i28
                 ba i32
                 ba i64
                 ba i8
@@ -1354,13 +1505,12 @@ mod repr {
             r#"#[repr(align(1), $0)] struct Test;"#,
             expect![[r#"
                 ba C
+                ba i128
                 ba i16
-                ba i28
                 ba i32
                 ba i64
                 ba i8
                 ba isize
-                ba transparent
                 ba u128
                 ba u16
                 ba u32
@@ -1377,13 +1527,12 @@ mod repr {
             r#"#[repr(packed, $0)] struct Test;"#,
             expect![[r#"
                 ba C
+                ba i128
                 ba i16
-                ba i28
                 ba i32
                 ba i64
                 ba i8
                 ba isize
-                ba transparent
                 ba u128
                 ba u16
                 ba u32
@@ -1400,8 +1549,8 @@ mod repr {
             r#"#[repr(C, $0)] struct Test;"#,
             expect![[r#"
                 ba align($0)
+                ba i128
                 ba i16
-                ba i28
                 ba i32
                 ba i64
                 ba i8

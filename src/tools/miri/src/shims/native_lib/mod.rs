@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::os::raw::c_void;
 use std::ptr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic;
 
 use libffi::low::CodePtr;
 use libffi::middle::Type as FfiType;
@@ -99,15 +99,15 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
         args: &mut [OwnedArg],
         ret: (FfiType, Size),
     ) -> InterpResult<'tcx, (Box<[u8]>, Option<MemEvents>)> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         #[cfg(target_os = "linux")]
-        let alloc = this.machine.allocator.as_ref().unwrap().clone();
+        let alloc = ecx.machine.allocator.as_ref().unwrap().clone();
         #[cfg(not(target_os = "linux"))]
         // Placeholder value.
         let alloc = ();
 
         // Expose InterpCx for use by closure callbacks.
-        this.machine.native_lib_ecx_interchange.set(ptr::from_mut(this).expose_provenance());
+        ecx.machine.native_lib_ecx_interchange.set(ptr::from_mut(ecx).expose_provenance());
 
         let res = trace::Supervisor::do_ffi(&alloc, || {
             use libffi::middle::{Arg, Cif, Ret};
@@ -120,7 +120,7 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
             ret.into()
         });
 
-        this.machine.native_lib_ecx_interchange.set(0);
+        ecx.machine.native_lib_ecx_interchange.set(0);
 
         res
     }
@@ -129,9 +129,9 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// if it exists. The function must be in one of the shared object files specified:
     /// we do *not* return pointers to functions in dependencies of libraries.
     fn get_func_ptr_explicitly_from_lib(&mut self, link_name: Symbol) -> Option<CodePtr> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         // Try getting the function from one of the shared libraries.
-        for (lib, lib_path) in &this.machine.native_lib {
+        for (lib, lib_path) in &ecx.machine.native_lib {
             let Ok(func): Result<libloading::Symbol<'_, unsafe extern "C" fn()>, _> =
                 (unsafe { lib.get(link_name.as_str().as_bytes()) })
             else {
@@ -179,7 +179,7 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// ordered sequentially by when the accesses happened, and the sizes are
     /// assumed to be exact.
     fn tracing_apply_accesses(&mut self, events: MemEvents) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
 
         for evt in events.acc_events {
             let evt_rg = evt.get_range();
@@ -188,11 +188,11 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
             let mut rg = evt_rg.addr..evt_rg.end();
             while let Some(curr) = rg.next() {
                 let Some(alloc_id) =
-                    this.alloc_id_from_addr(curr.to_u64(), rg.len().try_into().unwrap())
+                    ecx.alloc_id_from_addr(curr.to_u64(), /* begin_at_addr */ true)
                 else {
                     throw_ub_format!("Foreign code did an out-of-bounds access!")
                 };
-                let alloc = this.get_alloc_raw(alloc_id)?;
+                let alloc = ecx.get_alloc_raw(alloc_id)?;
                 // The logical and physical address of the allocation coincide, so we can use
                 // this instead of `addr_from_alloc_id`.
                 let alloc_addr = alloc.get_bytes_unchecked_raw().addr();
@@ -211,17 +211,16 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 match evt {
                     AccessEvent::Read(_) => {
                         // If a provenance was read by the foreign code, expose it.
-                        for (_prov_range, prov) in
-                            alloc.provenance().get_range(overlap.into(), this)
+                        for (_prov_range, prov) in alloc.provenance().get_range(overlap.into(), ecx)
                         {
-                            this.expose_provenance(prov)?;
+                            ecx.expose_provenance(prov)?;
                         }
                     }
                     AccessEvent::Write(_, certain) => {
                         // Sometimes we aren't certain if a write happened, in which case we
                         // only initialise that data if the allocation is mutable.
                         if certain || alloc.mutability.is_mut() {
-                            let (alloc, cx) = this.get_alloc_raw_mut(alloc_id)?;
+                            let (alloc, cx) = ecx.get_alloc_raw_mut(alloc_id)?;
                             alloc.process_native_write(
                                 &cx.tcx,
                                 Some(AllocRange {
@@ -241,21 +240,23 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// Extract the value from the result of reading an operand from the machine
     /// and convert it to a `OwnedArg`.
     fn op_to_ffi_arg(&self, v: &OpTy<'tcx>, tracing: bool) -> InterpResult<'tcx, OwnedArg> {
-        let this = self.eval_context_ref();
+        let ecx = self.eval_context_ref();
 
         // This should go first so that we emit unsupported before doing a bunch
         // of extra work for types that aren't supported yet.
-        let ty = this.ty_to_ffitype(v.layout)?;
+        let ty = ecx
+            .ty_to_ffitype(v.layout)
+            .map_err(|ty| err_unsup_format!("unsupported argument type for native call: {ty}"))?;
 
         // Helper to print a warning when a pointer is shared with the native code.
         let expose = |prov: Provenance| -> InterpResult<'tcx> {
-            static DEDUP: AtomicBool = AtomicBool::new(false);
-            if !DEDUP.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            static DEDUP: atomic::AtomicBool = atomic::AtomicBool::new(false);
+            if !DEDUP.swap(true, atomic::Ordering::Relaxed) {
                 // Newly set, so first time we get here.
-                this.emit_diagnostic(NonHaltingDiagnostic::NativeCallSharedMem { tracing });
+                ecx.emit_diagnostic(NonHaltingDiagnostic::NativeCallSharedMem { tracing });
             }
 
-            this.expose_provenance(prov)?;
+            ecx.expose_provenance(prov)?;
             interp_ok(())
         };
 
@@ -272,14 +273,13 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 if sz == 0 {
                     throw_unsup_format!("attempting to pass a ZST over FFI");
                 }
-                let (id, ofs, _) = this.ptr_get_alloc_id(mplace.ptr(), sz.try_into().unwrap())?;
+                let (id, ofs, _) = ecx.ptr_get_alloc_id(mplace.ptr())?;
                 let ofs = ofs.bytes_usize();
                 let range = ofs..ofs.strict_add(sz);
                 // Expose all provenances in the allocation within the byte range of the struct, if
                 // any. These pointers are being directly passed to native code by-value.
-                let alloc = this.get_alloc_raw(id)?;
-                for (_prov_range, prov) in alloc.provenance().get_range(range.clone().into(), this)
-                {
+                let alloc = ecx.get_alloc_raw(id)?;
+                for (_prov_range, prov) in alloc.provenance().get_range(range.clone().into(), ecx) {
                     expose(prov)?;
                 }
                 // Read the bytes that make up this argument. We cannot use the normal getter as
@@ -291,13 +291,13 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 let mut bytes: Box<[u8]> = vec![0; imm.layout.size.bytes_usize()].into();
 
                 // A little helper to write scalars to our byte array.
-                let mut write_scalar = |this: &MiriInterpCx<'tcx>, sc: Scalar, pos: usize| {
+                let mut write_scalar = |ecx: &MiriInterpCx<'tcx>, sc: Scalar, pos: usize| {
                     // If a scalar is a pointer, then expose its provenance.
                     if let interpret::Scalar::Ptr(p, _) = sc {
                         expose(p.provenance)?;
                     }
                     write_target_uint(
-                        this.data_layout().endian,
+                        ecx.data_layout().endian,
                         &mut bytes[pos..][..sc.size().bytes_usize()],
                         sc.to_scalar_int()?.to_bits_unchecked(),
                     )
@@ -307,23 +307,24 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
                 // Write the scalar into the `bytes` buffer.
                 match *imm {
-                    Immediate::Scalar(sc) => write_scalar(this, sc, 0)?,
+                    Immediate::Scalar(sc) => write_scalar(ecx, sc, 0)?,
                     Immediate::ScalarPair(sc_first, sc_second) => {
                         // The first scalar has an offset of zero; compute the offset of the 2nd.
                         let ofs_second = {
-                            let rustc_abi::BackendRepr::ScalarPair(a, b) = imm.layout.backend_repr
+                            let rustc_abi::BackendRepr::ScalarPair { a: _, b: _, b_offset } =
+                                imm.layout.backend_repr
                             else {
                                 span_bug!(
-                                    this.cur_span(),
+                                    ecx.cur_span(),
                                     "op_to_ffi_arg: invalid scalar pair layout: {:#?}",
                                     imm.layout
                                 )
                             };
-                            a.size(this).align_to(b.align(this).abi).bytes_usize()
+                            b_offset.bytes_usize()
                         };
 
-                        write_scalar(this, sc_first, 0)?;
-                        write_scalar(this, sc_second, ofs_second)?;
+                        write_scalar(ecx, sc_first, 0)?;
+                        write_scalar(ecx, sc_second, ofs_second)?;
                     }
                     Immediate::Uninit => {
                         // Nothing to write.
@@ -337,23 +338,23 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
     }
 
     fn ffi_ret_to_mem(&mut self, v: Box<[u8]>, dest: &MPlaceTy<'tcx>) -> InterpResult<'tcx> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         let len = v.len();
-        this.write_bytes_ptr(dest.ptr(), v)?;
+        ecx.write_bytes_ptr(dest.ptr(), v)?;
         if len == 0 {
             return interp_ok(());
         }
         // We have no idea which provenance these bytes have, so we reset it to wildcard.
-        let tcx = this.tcx;
-        let (alloc_id, offset, _) = this.ptr_try_get_alloc_id(dest.ptr(), 0).unwrap();
-        let alloc = this.get_alloc_raw_mut(alloc_id)?.0;
+        let tcx = ecx.tcx;
+        let (alloc_id, offset, _) = ecx.ptr_try_get_alloc_id(dest.ptr()).unwrap();
+        let alloc = ecx.get_alloc_raw_mut(alloc_id)?.0;
         alloc.process_native_write(&tcx, Some(alloc_range(offset, dest.layout.size)));
         // Run the validation that would usually be part of `return`, also to reset
         // any provenance and padding that would not survive the return.
-        if MiriMachine::enforce_validity(this, dest.layout) {
-            this.validate_operand(
+        if MiriMachine::enforce_validity(ecx, dest.layout) {
+            ecx.validate_place(
                 &dest.clone().into(),
-                MiriMachine::enforce_validity_recursively(this, dest.layout),
+                MiriMachine::enforce_validity_recursively(ecx, dest.layout),
                 /*reset_provenance_and_padding*/ true,
             )?;
         }
@@ -363,40 +364,43 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
     /// Parses an ADT to construct the matching libffi type.
     fn adt_to_ffitype(
         &self,
-        orig_ty: Ty<'_>,
+        orig_ty: Ty<'tcx>,
         adt_def: ty::AdtDef<'tcx>,
-        args: &'tcx ty::List<ty::GenericArg<'tcx>>,
-    ) -> InterpResult<'tcx, FfiType> {
-        let this = self.eval_context_ref();
+        args: ty::GenericArgs<'tcx>,
+    ) -> Result<FfiType, Ty<'tcx>> {
+        let ecx = self.eval_context_ref();
         // TODO: unions, etc.
         if !adt_def.is_struct() {
-            throw_unsup_format!("passing an enum or union over FFI: {orig_ty}");
+            return Err(orig_ty);
         }
         // TODO: Certain non-C reprs should be okay also.
         if !adt_def.repr().c() {
-            throw_unsup_format!("passing a non-#[repr(C)] {} over FFI: {orig_ty}", adt_def.descr())
+            return Err(orig_ty);
         }
 
         let mut fields = vec![];
         for field in &adt_def.non_enum_variant().fields {
-            let layout = this.layout_of(field.ty(*this.tcx, args))?;
-            fields.push(this.ty_to_ffitype(layout)?);
+            let layout =
+                ecx.layout_of(field.ty(*ecx.tcx, args).skip_norm_wip()).map_err(|_err| orig_ty)?;
+            fields.push(ecx.ty_to_ffitype(layout)?);
         }
 
-        interp_ok(FfiType::structure(fields))
+        Ok(FfiType::structure(fields))
     }
 
     /// Gets the matching libffi type for a given Ty.
-    fn ty_to_ffitype(&self, layout: TyAndLayout<'tcx>) -> InterpResult<'tcx, FfiType> {
+    fn ty_to_ffitype(&self, layout: TyAndLayout<'tcx>) -> Result<FfiType, Ty<'tcx>> {
         use rustc_abi::{AddressSpace, BackendRepr, Float, Integer, Primitive};
 
         // `BackendRepr::Scalar` is also a signal to pass this type as a scalar in the ABI. This
         // matches what codegen does. This does mean that we support some types whose ABI is not
         // stable, but that's fine -- we are anyway quite conservative in native-lib mode.
         if let BackendRepr::Scalar(s) = layout.backend_repr {
-            // Simple sanity-check: this cannot be `repr(C)`.
-            assert!(!layout.ty.ty_adt_def().is_some_and(|adt| adt.repr().c()));
-            return interp_ok(match s.primitive() {
+            // Simple sanity-check: this cannot be a `repr(C)` struct or union. (It could be a
+            // repr(C) enum. Those indeed behave like integers in the ABI.)
+            assert!(!layout.ty.ty_adt_def().is_some_and(|adt| !adt.is_enum() && adt.repr().c()));
+            return Ok(match s.primitive() {
+                Primitive::Bool => FfiType::u8(),
                 Primitive::Int(Integer::I8, /* signed */ true) => FfiType::i8(),
                 Primitive::Int(Integer::I16, /* signed */ true) => FfiType::i16(),
                 Primitive::Int(Integer::I32, /* signed */ true) => FfiType::i32(),
@@ -408,17 +412,15 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 Primitive::Float(Float::F32) => FfiType::f32(),
                 Primitive::Float(Float::F64) => FfiType::f64(),
                 Primitive::Pointer(AddressSpace::ZERO) => FfiType::pointer(),
-                _ => throw_unsup_format!("unsupported scalar type for native call: {}", layout.ty),
+                _ => return Err(layout.ty),
             });
         }
-        interp_ok(match layout.ty.kind() {
+        Ok(match layout.ty.kind() {
             // Scalar types have already been handled above.
-            ty::Adt(adt_def, args) => self.adt_to_ffitype(layout.ty, *adt_def, args)?,
+            ty::Adt(adt_def, args) => self.adt_to_ffitype(layout.ty, adt_def, args)?,
             // Rust uses `()` as return type for `void` function, which becomes `Tuple([])`.
             ty::Tuple(t_list) if t_list.len() == 0 => FfiType::void(),
-            _ => {
-                throw_unsup_format!("unsupported type for native call: {}", layout.ty)
-            }
+            _ => return Err(layout.ty),
         })
     }
 }
@@ -427,6 +429,7 @@ trait EvalContextExtPriv<'tcx>: crate::MiriInterpCxExt<'tcx> {
 /// native code.
 struct LibffiClosureData<'tcx> {
     ecx_interchange: &'static Cell<usize>,
+    unsupported: bool,
     marker: PhantomData<MiriInterpCx<'tcx>>,
 }
 
@@ -436,27 +439,37 @@ struct LibffiClosureData<'tcx> {
 /// Calling this function leaks the data passed into the libffi closure as
 /// these need to be available until the execution terminates as the native
 /// code side could store a function pointer and only call it at a later point.
-pub fn build_libffi_closure<'tcx, 'this>(
-    this: &'this MiriInterpCx<'tcx>,
+pub fn build_libffi_closure<'tcx>(
+    ecx: &MiriInterpCx<'tcx>,
     fn_sig: rustc_middle::ty::FnSig<'tcx>,
 ) -> InterpResult<'tcx, unsafe extern "C" fn()> {
     // Compute argument and return types in libffi representation.
-    let mut args = Vec::new();
-    for input in fn_sig.inputs().iter() {
-        let layout = this.layout_of(*input)?;
-        let ty = this.ty_to_ffitype(layout)?;
-        args.push(ty);
-    }
-    let res_type = fn_sig.output();
-    let res_type = {
-        let layout = this.layout_of(res_type)?;
-        this.ty_to_ffitype(layout)?
+    let closure_builder = try {
+        let mut closure_builder = libffi::middle::Builder::new();
+        for &input in fn_sig.inputs().iter() {
+            let layout = ecx.layout_of(input).map_err(|_| input)?;
+            let ty = ecx.ty_to_ffitype(layout)?;
+            closure_builder = closure_builder.arg(ty);
+        }
+        let res_type = fn_sig.output();
+        let res_type = {
+            let layout = ecx.layout_of(res_type).map_err(|_| res_type)?;
+            ecx.ty_to_ffitype(layout)?
+        };
+        closure_builder.res(res_type)
     };
+    let mut unsupported = false;
+    let closure_builder = closure_builder.unwrap_or_else(|_| {
+        unsupported = true;
+        // We hope that a closure which aborts execution is works correctly even if we don't
+        // set its signature.
+        libffi::middle::Builder::new()
+    });
 
     // Build the actual closure.
-    let closure_builder = libffi::middle::Builder::new().args(args).res(res_type);
     let data = LibffiClosureData {
-        ecx_interchange: this.machine.native_lib_ecx_interchange,
+        ecx_interchange: ecx.machine.native_lib_ecx_interchange,
+        unsupported,
         marker: PhantomData,
     };
     let data = Box::leak(Box::new(data));
@@ -486,7 +499,13 @@ unsafe extern "C" fn libffi_closure_callback<'tcx>(
             .as_mut()
             .expect("libffi closure called while no FFI call is active")
     };
-    let err = err_unsup_format!("calling a function pointer through the FFI boundary");
+    let err = if data.unsupported {
+        err_unsup_format!(
+            "calling a function pointer with unsupported argument/return type through the FFI boundary"
+        )
+    } else {
+        err_unsup_format!("calling a function pointer through the FFI boundary")
+    };
 
     crate::diagnostics::report_result(ecx, err.into());
     // We abort the execution at this point as we cannot return the
@@ -509,9 +528,9 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         dest: &MPlaceTy<'tcx>,
         args: &[OpTy<'tcx>],
     ) -> InterpResult<'tcx, bool> {
-        let this = self.eval_context_mut();
+        let ecx = self.eval_context_mut();
         // Get the pointer to the function in the shared object file if it exists.
-        let Some(code_ptr) = this.get_func_ptr_explicitly_from_lib(link_name) else {
+        let Some(code_ptr) = ecx.get_func_ptr_explicitly_from_lib(link_name) else {
             // Shared object file does not export this function -- try the shims next.
             return interp_ok(false);
         };
@@ -522,21 +541,23 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
         // Get the function arguments, copy them, and prepare the type descriptions.
         let mut libffi_args = Vec::<OwnedArg>::with_capacity(args.len());
         for arg in args.iter() {
-            libffi_args.push(this.op_to_ffi_arg(arg, tracing)?);
+            libffi_args.push(ecx.op_to_ffi_arg(arg, tracing)?);
         }
-        let ret_ty = this.ty_to_ffitype(dest.layout)?;
+        let ret_ty = ecx
+            .ty_to_ffitype(dest.layout)
+            .map_err(|ty| err_unsup_format!("unsupported return type for native call: {ty}"))?;
 
         // Prepare all exposed memory (both previously exposed, and just newly exposed since a
         // pointer was passed as argument). Uninitialised memory is left as-is, but any data
         // exposed this way is garbage anyway.
-        this.visit_reachable_allocs(this.exposed_allocs(), |this, alloc_id, info| {
+        ecx.visit_reachable_allocs(ecx.exposed_allocs(), |ecx, alloc_id, info| {
             // If there is no data behind this pointer, skip this.
             if !matches!(info.kind, AllocKind::LiveData) {
                 return interp_ok(());
             }
             // It's okay to get raw access, what we do does not correspond to any actual
             // AM operation, it just approximates the state to account for the native call.
-            let alloc = this.get_alloc_raw(alloc_id)?;
+            let alloc = ecx.get_alloc_raw(alloc_id)?;
             // Also expose the provenance of the interpreter-level allocation, so it can
             // be read by FFI. The `black_box` is defensive programming as LLVM likes
             // to (incorrectly) optimize away ptr2int casts whose result is unused.
@@ -547,13 +568,13 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
                 // $whatever. Can be skipped when tracing; in that case we'll expose just the
                 // actually-read parts later.
                 for prov in alloc.provenance().provenances() {
-                    this.expose_provenance(prov)?;
+                    ecx.expose_provenance(prov)?;
                 }
             }
 
             // Prepare for possible write from native code if mutable.
             if info.mutbl.is_mut() {
-                let (alloc, cx) = this.get_alloc_raw_mut(alloc_id)?;
+                let (alloc, cx) = ecx.get_alloc_raw_mut(alloc_id)?;
                 // These writes could initialize everything and wreck havoc with the pointers.
                 // We can skip that when tracing; in that case we'll later do that only for the
                 // memory that got actually written.
@@ -569,11 +590,11 @@ pub trait EvalContextExt<'tcx>: crate::MiriInterpCxExt<'tcx> {
 
         // Call the function and store its output.
         let (ret, maybe_memevents) =
-            this.call_native_raw(code_ptr, &mut libffi_args, (ret_ty, dest.layout.size))?;
+            ecx.call_native_raw(code_ptr, &mut libffi_args, (ret_ty, dest.layout.size))?;
         if tracing {
-            this.tracing_apply_accesses(maybe_memevents.unwrap())?;
+            ecx.tracing_apply_accesses(maybe_memevents.unwrap())?;
         }
-        this.ffi_ret_to_mem(ret, dest)?;
+        ecx.ffi_ret_to_mem(ret, dest)?;
         interp_ok(true)
     }
 }

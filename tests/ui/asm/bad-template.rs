@@ -62,3 +62,9 @@ global_asm!("{:foo}", const FOO);
 //~^ ERROR asm template modifier must be a single character
 global_asm!("", const FOO, const FOO);
 //~^ ERROR multiple unused asm arguments
+
+//@ reference: asm.template-modifiers.only-one
+//@ reference: asm.ts-args.at-least-once
+//@ reference: asm.ts-args.no-implicit
+//@ reference: asm.ts-args.order
+//@ reference: asm.ts-args.register-operands
